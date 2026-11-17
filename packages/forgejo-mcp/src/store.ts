@@ -1,9 +1,6 @@
 import { Database } from "bun:sqlite";
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import type { NewTask, TaskChange, TaskOwner, TaskRecord, TaskStatus, TaskStore } from "./tasks";
-
-export const hash = (value: string) => createHash("sha256").update(value).digest("hex");
-export const randomToken = () => randomBytes(32).toString("base64url");
 
 /** AES-256-GCM with the row identity as associated data, so ciphertext cannot be moved between rows. */
 function seal(key: Buffer, aad: string, value: unknown): string {
@@ -23,66 +20,54 @@ function unseal<T>(key: Buffer, aad: string, sealed: string): T {
   ) as T;
 }
 
-/** All OAuth state is encrypted, including pending login details and upstream credentials. */
-export class OAuthStore {
+/** Persistent SQLite storage for encrypted MCP tasks. */
+export class TaskDatabase {
   private readonly db: Database;
-  private readonly key: Buffer;
-  /** MCP tasks, kept in the same encrypted database as the OAuth state. */
   readonly tasks: TaskStore;
   constructor(path: string, encryptionKey: string) {
-    this.key = Buffer.from(encryptionKey, "base64");
-    if (this.key.length !== 32)
+    const key = Buffer.from(encryptionKey, "base64");
+    if (key.length !== 32)
       throw new Error("MCP_ENCRYPTION_KEY must encode exactly 32 bytes in base64");
     this.db = new Database(path, { create: true, strict: true });
-    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
-    this.db.exec(
-      "CREATE TABLE IF NOT EXISTS oauth_state (kind TEXT NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(kind, id))",
-    );
-    this.db.exec(
-      "CREATE TABLE IF NOT EXISTS ci_tasks (id TEXT PRIMARY KEY, identity_id TEXT NOT NULL, client_id TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL, result TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, deadline INTEGER NOT NULL, ttl_ms INTEGER NOT NULL, expires_at INTEGER NOT NULL)",
-    );
-    this.tasks = new SqliteTaskStore(this.db, this.key);
-    // Fail early on a lost/changed encryption key, before issuing new state into the same database.
     try {
-      const marker = this.get<{ ok: boolean }>("metadata", "key-check");
-      if (!marker) this.put("metadata", "key-check", { ok: true }, Number.MAX_SAFE_INTEGER);
+      this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
+      this.db.exec(
+        "CREATE TABLE IF NOT EXISTS ci_tasks (id TEXT PRIMARY KEY, identity_id TEXT NOT NULL, client_id TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL, result TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, deadline INTEGER NOT NULL, ttl_ms INTEGER NOT NULL, expires_at INTEGER NOT NULL)",
+      );
+      this.db.exec(
+        "CREATE TABLE IF NOT EXISTS task_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+      );
+      const marker = this.db
+        .query<{ value: string }, []>("SELECT value FROM task_metadata WHERE key = 'key-check'")
+        .get();
+      if (marker) {
+        unseal(key, "metadata:key-check", marker.value);
+      } else {
+        // Fail on the wrong key before writing to an existing task database.
+        const task = this.db
+          .query<{ id: string; identity_id: string; client_id: string; payload: string }, []>(
+            "SELECT id, identity_id, client_id, payload FROM ci_tasks LIMIT 1",
+          )
+          .get();
+        if (task)
+          unseal(
+            key,
+            aad("payload", task.id, { identityId: task.identity_id, clientId: task.client_id }),
+            task.payload,
+          );
+        this.db
+          .query("INSERT OR IGNORE INTO task_metadata VALUES ('key-check', ?)")
+          .run(seal(key, "metadata:key-check", { ok: true }));
+      }
+      this.tasks = new SqliteTaskStore(this.db, key);
     } catch (error) {
       this.db.close();
       throw error;
     }
   }
-  put(kind: string, id: string, value: unknown, expires: number): void {
-    const encrypted = seal(this.key, `${kind}:${id}`, value);
-    this.db
-      .query("INSERT OR REPLACE INTO oauth_state VALUES (?, ?, ?, ?)")
-      .run(kind, id, encrypted, expires);
-  }
-  get<T>(kind: string, id: string): T | undefined {
-    const row = this.db
-      .query<{ value: string; expires: number }, [string, string]>(
-        "SELECT value, expires FROM oauth_state WHERE kind = ? AND id = ?",
-      )
-      .get(kind, id);
-    if (!row || row.expires <= Date.now()) return undefined;
-    return unseal<T>(this.key, `${kind}:${id}`, row.value);
-  }
-  /** Atomically consume codes/refresh tokens so concurrent requests cannot replay them. */
-  take<T>(kind: string, id: string): T | undefined {
-    return this.db
-      .transaction(() => {
-        const value = this.get<T>(kind, id);
-        if (value) this.remove(kind, id);
-        return value;
-      })
-      .immediate();
-  }
-  remove(kind: string, id: string): void {
-    this.db.query("DELETE FROM oauth_state WHERE kind = ? AND id = ?").run(kind, id);
-  }
+
   prune(): void {
-    const now = Date.now();
-    this.db.query("DELETE FROM oauth_state WHERE expires <= ?").run(now);
-    this.db.query("DELETE FROM ci_tasks WHERE expires_at <= ?").run(now);
+    this.db.query("DELETE FROM ci_tasks WHERE expires_at <= ?").run(Date.now());
   }
   close(): void {
     this.db.close();

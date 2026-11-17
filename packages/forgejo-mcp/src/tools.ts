@@ -7,7 +7,7 @@ import {
 } from "@wyattjoh/forgejo";
 import { Server, type CallToolResult, type Tool } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import type { AuthenticatedUser } from "./oauth";
+import type { AuthenticatedUser } from "./auth";
 import { cacheSwagger } from "./swagger-cache";
 import { exploreTools, toolResult } from "./explore";
 import type { McpConfig } from "./config";
@@ -38,6 +38,11 @@ const omitted = new Set([
   "auth status",
   "smoke echo",
   "repo clone",
+  // These need Forgejo's write:user or write:organization scope (POST /user/repos sits in the
+  // /user route group; DELETE /repos/{owner}/{repo} checks the owner's category), which would
+  // also let an exchanged token add SSH keys or OAuth apps. The CLI still offers them.
+  "repo create",
+  "repo delete",
   "pr checkout",
   "pr diff",
   "run download",
@@ -65,17 +70,35 @@ function objectSchema(schema: z.ZodType<Record<string, unknown>>): z.ZodObject {
 function inputSchema(schema: z.ZodType): Tool["inputSchema"] {
   return z.toJSONSchema(schema, { target: "draft-2020-12", io: "input" }) as Tool["inputSchema"];
 }
-export function mcpCatalog(config: McpConfig, scopes: string[]): CommandDefinition[] {
+/**
+ * The commands exposed as MCP tools. Mutations are listed whenever writes are enabled; calling one
+ * without `forgejo:write` triggers a step-up challenge before dispatch.
+ *
+ * @param config Deployment configuration; `readOnly` hides every mutation.
+ * @returns The exposed command definitions.
+ */
+export function mcpCatalog(config: McpConfig): CommandDefinition[] {
   return createCommandCatalog().filter(
-    (definition) =>
-      !omitted.has(definition.name) &&
-      (!definition.mutation || (!config.readOnly && scopes.includes("forgejo:write"))),
+    (definition) => !omitted.has(definition.name) && (!definition.mutation || !config.readOnly),
   );
 }
-/** Sign existing runtime grants with the user's OAuth grant so approval cannot cross identities. */
+/**
+ * Tool names of the exposed mutations, as MCP clients call them.
+ *
+ * @param config Deployment configuration.
+ * @returns Mutation tool names.
+ */
+export function mutationToolNames(config: McpConfig): Set<string> {
+  return new Set(
+    mcpCatalog(config)
+      .filter((definition) => definition.mutation)
+      .map((definition) => definition.name.replaceAll(" ", "_")),
+  );
+}
+/** Sign existing runtime grants with the user and client so approval cannot cross identities. */
 function approvalMac(raw: string, user: AuthenticatedUser, key: string): string {
   return createHmac("sha256", Buffer.from(key, "base64"))
-    .update(`${user.grantId}:${user.clientId}:${raw}`)
+    .update(`${user.subject}:${user.clientId}:${raw}`)
     .digest("base64url");
 }
 function unwrapApproval(
@@ -133,7 +156,8 @@ export function createMcpServer(
   const connected = async () => {
     client ??= connect({ host: config.forgejoHost, token: user.forgejoToken, signal });
     const ready = await client;
-    if (ready.profile.identity?.id !== user.identity.id) throw new Error("OAuth identity changed");
+    if (ready.profile.identity?.id !== user.identity.id)
+      throw new Error("Forgejo identity changed");
     return ready;
   };
   const owner: TaskOwner = { identityId: user.identity.id, clientId: user.clientId };
@@ -143,7 +167,7 @@ export function createMcpServer(
     inputSchema: inputSchema(watchPrSchema),
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
   };
-  const catalogTools = mcpCatalog(config, user.scopes).map((definition) => {
+  const catalogTools = mcpCatalog(config).map((definition) => {
     const shape = Object.fromEntries(
       Object.entries(objectSchema(definition.input).shape).filter(
         ([name]) => !localFields.has(name),
@@ -167,7 +191,7 @@ export function createMcpServer(
           approval: unwrapApproval(
             typeof _approval === "string" ? _approval : undefined,
             user,
-            config.encryptionKey,
+            config.approvalKey,
           ),
           dryRun: _dry_run === true,
         });
@@ -267,7 +291,7 @@ export function createMcpServer(
       const outcome = await entry.run(await connected(), parsed.data);
       for (const step of outcome.next_steps) {
         if (step.action === "approve") {
-          step.grant = `${step.grant}.${approvalMac(step.grant, user, config.encryptionKey)}`;
+          step.grant = `${step.grant}.${approvalMac(step.grant, user, config.approvalKey)}`;
           if (outcome.error?.code === "approval.required")
             outcome.error.details.approve = { _approval: step.grant };
         }

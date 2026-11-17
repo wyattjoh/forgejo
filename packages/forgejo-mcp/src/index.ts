@@ -8,8 +8,9 @@ export {
   type CiResult,
 } from "./ci";
 export { readConfig, type McpConfig } from "./config";
-export { ForgejoOAuth, type AuthenticatedUser } from "./oauth";
-export { OAuthStore } from "./store";
+export { AuthFailure, type AuthFailureKind, type AuthenticatedUser, type McpAuth } from "./auth";
+export { ClerkAuth, readScope, writeScope } from "./clerk-auth";
+export { TaskDatabase } from "./store";
 export { cacheSwagger } from "./swagger-cache";
 export { createMcpServer, mcpCatalog, type McpServerOptions } from "./tools";
 export {

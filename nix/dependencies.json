@@ -1,5 +1,5 @@
 {
-  "lockHash": "26dc2744404fe17d868b2d32b6c4cd8550e05d6eda284aff856ff0fcc53f4eee",
+  "lockHash": "dac93201a94b077316026f11c5adfab208bc2f17368ff003c4f8c0fc29e93295",
   "workspaces": [
     {
       "path": "packages/forgejo",
@@ -54,6 +54,11 @@
       "location": "fast-wrap-ansi",
       "url": "https://registry.npmjs.org/fast-wrap-ansi/-/fast-wrap-ansi-0.2.2.tgz",
       "hash": "sha512-7F2Fl+TjRSenLqlU3UjSH0iyqopqoZIu7eZVpEirP2g1GtWa2G/ecEmBdgz31+Mxr+ELclgg6sokpSFIQiZ02Q=="
+    },
+    {
+      "location": "jose",
+      "url": "https://registry.npmjs.org/jose/-/jose-6.2.19.tgz",
+      "hash": "sha512-NnThKzdK4dJTUQOBoMB0bF3Xmw4EtbFTo4xzeLaoBwcuOdBVDQcKB3/86DUTWjVMXkZOdaqZVo2OU6DllhS+9Q=="
     },
     {
       "location": "sisteransi",

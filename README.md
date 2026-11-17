@@ -46,33 +46,32 @@ bunx --no-install -p @wyattjoh/forgejo-cli@0.4.0 forgejo issue list # cache only
 The [agent skill](skills/forgejo/SKILL.md) uses the same pinned `bunx` invocation when `forgejo`
 is not on `PATH`.
 
-## HTTP MCP with Forgejo OAuth
+## HTTP MCP with Clerk OAuth
 
-The MCP deployment connects to one configured Forgejo instance. Users sign in and consent on
-Forgejo; each MCP client receives separate tokens bound to this MCP deployment. The server stores
-Forgejo access and refresh tokens encrypted in SQLite. MCP requests use the signed-in user's
-Forgejo permissions. No shared personal access token is required.
+The MCP deployment connects to one configured Forgejo instance and is an OAuth protected resource
+for a Clerk application. Clients log in to Clerk; the server exchanges each client token with Clerk
+for a short-lived Forgejo-audience token and stores no user credentials. Forgejo must accept those
+Clerk-issued tokens and map Clerk users to linked Forgejo accounts.
 
-1. Register a **confidential OAuth2 application** on your Forgejo instance under
-   `/user/settings/applications`. Register one callback, for example
-   `https://forgejo-mcp.example.com/oauth/callback`.
-2. Copy [.env.example](.env.example) to `.env`. Set the instance URL, public MCP URL, application
-   client ID and secret, and a persistent random 32-byte encryption key encoded as base64.
-   The environment file and database are ignored by Git.
+1. In Clerk, define the scopes `forgejo:read` and `forgejo:write`, a resource for your Forgejo URL
+   (with a trailing slash), and a **confidential OAuth application** with token exchange enabled,
+   audience `https://forgejo-mcp.example.com/mcp`, and Forgejo as its target resource.
+2. Copy [.env.example](.env.example) to `.env`. Set the instance URL, public MCP URL, Clerk Frontend
+   API and publishable key, the application's client ID and secret, and a random 32-byte approval
+   key encoded as base64. The environment file is ignored by Git.
 3. Run `bun run mcp`, or use the [Docker deployment instructions](docs/mcp-deployment.md).
-4. Configure your MCP client to connect to `https://forgejo-mcp.example.com/mcp` and start its
-   OAuth login flow. The server advertises OAuth discovery metadata and dynamic public-client
-   registration. Each login includes consent, PKCE with S256, and validated redirects.
+4. Configure your MCP client to connect to `https://forgejo-mcp.example.com/mcp`. It discovers
+   Clerk from the protected-resource metadata and runs Clerk's login.
 
-Forgejo OAuth tokens currently lack permission scopes. The server therefore enforces its own MCP
-read/write policy. **Read-only is the default.** Set `MCP_READ_ONLY=false` to enable write tools;
-clients must also request `forgejo:write`. Writes preserve the CLI's two-call approval protocol,
-with MCP approval grants signed and bound to that user's OAuth grant and client.
+**Read-only is the default.** Set `MCP_READ_ONLY=false` to enable write tools. A write needs the
+client's `forgejo:write` scope, which the server requests through a step-up challenge. Writes keep
+the CLI's two-call approval protocol, with MCP approval grants signed and bound to that user and
+client.
 
 The HTTP MCP exposes the remote repository, issue, pull-request, Actions, and dispatch commands.
 CLI authentication, local Git/filesystem commands, diffs/logs/artifact delivery, and the raw `api`
-escape hatch are excluded from HTTP tools. `repo create` and `repo fork` expose only their remote
-fields. The complete CLI surface remains available in the CLI package.
+escape hatch are excluded from HTTP tools. `repo fork` exposes only its remote fields;
+`repo create` and `repo delete` are CLI-only. The complete CLI surface remains available in the CLI package.
 
 ## Validation and builds
 

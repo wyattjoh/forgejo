@@ -1,7 +1,7 @@
 {
   "name": "@wyattjoh/forgejo-mcp",
   "version": "0.4.0",
-  "description": "Unofficial Forgejo MCP server over Streamable HTTP with per-user Forgejo OAuth login.",
+  "description": "Unofficial Forgejo MCP server over Streamable HTTP, a Clerk OAuth resource server using token exchange.",
   "keywords": [
     "codeberg",
     "forgejo",
@@ -31,6 +31,7 @@
   "dependencies": {
     "@modelcontextprotocol/server": "2.4.0",
     "@wyattjoh/forgejo": "workspace:*",
+    "jose": "6.2.17",
     "zod": "4.6.7"
   },
   "engines": {

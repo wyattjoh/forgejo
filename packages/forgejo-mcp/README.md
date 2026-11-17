@@ -4,26 +4,37 @@ Run `bun run mcp` at the workspace root after configuring [.env.example](../../.
 The server exposes stateless Streamable HTTP with JSON responses at `/mcp` and a minimal
 `/healthz` endpoint. It uses the MCP TypeScript SDK's Web Standard HTTP transport on Bun.
 
-The OAuth broker exposes protected-resource metadata and authorization-server metadata,
-`/oauth/register`, `/oauth/authorize`, `/oauth/consent`, `/oauth/callback`, `/oauth/token`, and
-`/oauth/revoke`. Forgejo provides the native user login and account authorization. The broker
-provides MCP resource tokens and manages Forgejo token refresh server-side.
+The server is an OAuth 2.0 protected resource; Clerk is its authorization server. It serves only
+RFC 9728 metadata at `/.well-known/oauth-protected-resource` (and `…/mcp`), naming the Clerk
+Frontend API. Clients register with and log in to Clerk, requesting the resource
+`MCP_PUBLIC_URL/mcp`.
 
-MCP access tokens expire after one hour. Refresh tokens rotate on every exchange and expire
-after 30 days. Reusing a consumed refresh token invalidates its entire grant.
-Authorization codes expire after one minute and are consumed atomically. Pending
-browser login state expires after five minutes. All persisted OAuth state is encrypted with
-AES-256-GCM; presented MCP tokens and codes are indexed by their hashes. Revoking a token removes
-the associated grant and invalidates its other access and refresh tokens.
+Each request is authenticated in three steps:
 
-The SDK transport is stateless, but authorization needs persistent storage. This implementation
-supports **one server process with its SQLite volume**. Run one replica. Multiple replicas require
-a shared store and a distributed lock around Forgejo's rotating refresh-token exchange.
+1. The client's access token is verified offline against Clerk's JWKS: RS256, `typ: at+jwt`, the
+   Clerk issuer, this server's resource as audience, and a `forgejo:read` scope.
+2. Clerk exchanges it (RFC 8693, using this server's confidential client) for a Forgejo-audience
+   token of at most five minutes, with no refresh token. Exchanged tokens are cached in memory per
+   client token and scope set until 30 seconds before expiry, and concurrent exchanges are
+   deduplicated. Exchanges are limited to 60 per user per minute.
+3. The exchanged token resolves the Forgejo account through `/api/v1/user`, and
+   `MCP_ALLOWED_USERS` is checked on every request.
 
-Read tools are always available to authorized clients. Writes require `MCP_READ_ONLY=false` and
-the client's `forgejo:write` scope. Schemas derive from the core catalog; strict HTTP schemas
-exclude local filesystem and host-selector fields. Full catalog refinements still run in core.
-Tool responses include both JSON text and `structuredContent` with the shared `CommandOutcome`.
+The server does not persist OAuth state or access tokens. CI tasks use their own encrypted
+SQLite storage. Forgejo must accept Clerk-issued access tokens for its own resource and map
+Clerk's `sub` to a linked account.
+
+Responses: no token, 401 with a `resource_metadata` and `scope` challenge; an invalid, expired or
+revoked token, 401 `invalid_token`; a missing scope, 403 `insufficient_scope` naming the scopes to
+request; a user who is not allowed or not linked, a plain 403; a JWKS or Clerk outage, 500.
+
+Read tools need `forgejo:read`. Writes require `MCP_READ_ONLY=false`. Mutation tools are always
+listed, but a `tools/call` for one without `forgejo:write` gets the step-up challenge before
+dispatch. `repo create` and `repo delete` are not exposed, because they need Forgejo's
+`write:user` or `write:organization` scope, which also allows adding SSH keys and OAuth apps.
+Schemas derive from the core catalog; strict HTTP schemas exclude local filesystem and
+host-selector fields. Tool responses include both JSON text and `structuredContent` with the
+shared `CommandOutcome`.
 
 Five read-only exploration tools sit outside the core catalog: `repo_branches`, `repo_tags`,
 `repo_ls` (one directory), `repo_tree` (recursive listing, paged up to 1000 entries), and
@@ -63,7 +74,7 @@ the unfinished ones. A red CI is a completed result with `isError: false`; `isEr
 a tool problem such as an unknown pull request or invalid input.
 `tasks/cancel` marks a working task cancelled.
 
-Tasks live in an encrypted `ci_tasks` table of the OAuth database, so they survive restarts. Each
+Tasks live in an encrypted `ci_tasks` table in the task database, so they survive restarts. Each
 task belongs to the Forgejo identity and OAuth client that created it, so it keeps working across
 access-token rotation, and another user's task ID reads as unknown (-32602).
 
@@ -77,11 +88,8 @@ maintenance deletes the row.
 
 For a mutation, inspect `effects` and the `approve` step in `next_steps`. Repeat the identical
 tool arguments with the returned grant in `_approval`. `_dry_run` previews mutation effects.
-OAuth consent and command execution approval are separate decisions.
-
-The server uses a dedicated encrypted database and rejects opening it with a different encryption
-key, Forgejo host, OAuth application ID, or public issuer URL. Use a fresh database for a different
-deployment. Keep the key with your deployment secrets and back it up alongside the database.
+Grants are signed with `MCP_APPROVAL_KEY` and bound to the Clerk user and MCP client. OAuth
+consent and command execution approval are separate decisions.
 
 See [deployment and proxy setup](../../docs/mcp-deployment.md). Browser clients may require their
 origin to be added to `MCP_ALLOWED_ORIGINS`. CLI and desktop MCP clients normally omit Origin.

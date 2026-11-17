@@ -1,24 +1,28 @@
 # Deploying the HTTP MCP server
 
-Register a confidential OAuth2 application under the configured Forgejo instance's
-`/user/settings/applications`. Use the exact redirect URI
-`https://YOUR-MCP-HOST/oauth/callback`. Save the client ID and secret in `.env` or your deployment's
-secret store. No credentials are committed to this workspace.
+Configure Clerk as described in the README: the `forgejo:read` and `forgejo:write` scopes, a
+resource for the Forgejo URL with a trailing slash, and a confidential OAuth application with token
+exchange, audience `https://YOUR-MCP-HOST/mcp`, and Forgejo as its target resource. Save its
+client ID and secret in `.env` or your deployment's secret store. No credentials are committed to
+this workspace.
 
-Set `MCP_PUBLIC_URL` to the external HTTPS origin, and `FORGEJO_HOST` to the one Forgejo deployment.
-Generate `MCP_ENCRYPTION_KEY` once with `openssl rand -base64 32`. Preserve this key and the database
-across updates. Set `MCP_ALLOWED_USERS` if the deployment should accept only selected usernames.
-Read-only tools are enabled by default; set `MCP_READ_ONLY=false` to expose mutations.
+Set `MCP_PUBLIC_URL` to the external HTTPS origin, `FORGEJO_HOST` to the one Forgejo deployment,
+and `CLERK_FRONTEND_API` and `CLERK_PUBLISHABLE_KEY` to the Clerk instance. Generate
+`MCP_APPROVAL_KEY` once with `openssl rand -base64 32`; rotating it only invalidates pending
+mutation approvals. Set `MCP_ALLOWED_USERS` if the deployment should accept only selected
+usernames. Read-only tools are enabled by default; set `MCP_READ_ONLY=false` to expose mutations.
+Generate `MCP_ENCRYPTION_KEY` separately with `openssl rand -base64 32` to encrypt CI task data.
 
 ```sh
 docker compose up --build -d
 ```
 
-Compose binds the server on loopback port 3000 and mounts a persistent named volume for SQLite.
+Compose binds the server on loopback port 3000 and persists CI tasks in a named volume.
 Put an HTTPS reverse proxy in front of it. Forward the original public `Host` header; the server
-validates it against `MCP_PUBLIC_URL`. Do not cache OAuth endpoints or MCP responses. Apply proxy
-request timeouts appropriate to the `run watch` and `pr checks` durations you use. MCP requests
-use JSON responses, so SSE buffering settings are not required.
+validates it against `MCP_PUBLIC_URL`. Do not cache metadata or MCP responses. Apply proxy request
+timeouts appropriate to the `run watch` and `pr checks` durations you use. MCP requests use JSON
+responses, so SSE buffering settings are not required. The server needs outbound HTTPS to the
+Clerk Frontend API and to Forgejo.
 
 Example Caddy configuration:
 
@@ -29,10 +33,9 @@ forgejo-mcp.example.com {
 ```
 
 Connect clients to `https://forgejo-mcp.example.com/mcp`. An unauthenticated request returns HTTP
-401 with a `WWW-Authenticate` discovery challenge. Compatible clients register themselves and
-open the OAuth consent/login flow. This server uses dynamic public-client registration; clients
-must support that flow or allow preconfiguring a registered client ID and exact redirect URI.
-For browser MCP clients, add the browser application's origin to `MCP_ALLOWED_ORIGINS`.
+401 with a `WWW-Authenticate` challenge naming the protected-resource metadata, which points
+clients at Clerk for registration and login. For browser MCP clients, add the browser
+application's origin to `MCP_ALLOWED_ORIGINS`.
 
 ### Claude Code and CI watches
 
@@ -50,22 +53,14 @@ idle. Bridges that negotiate 2025-11-25 only, such as Executor, keep every other
 see `watch_pr`. See the [MCP package README](../packages/forgejo-mcp/README.md) for the
 `watch_pr` contract.
 
-Task polls are short JSON requests, so long CI runs need no special proxy timeouts. Tasks are
-stored in the same SQLite database as the OAuth state; back them up and keep the encryption key
-together as described below.
+Task polls are short JSON requests, so long CI runs need no special proxy timeouts. Keep
+`MCP_DATABASE_PATH` on a persistent volume and back it up with `MCP_ENCRYPTION_KEY`. Run a
+single replica so each task poll sees the same SQLite database. The exchanged-token cache
+and per-user exchange limit are local to the process.
 
-The application rate-limits each OAuth route by its actual socket peer. Behind a reverse proxy
-all clients may share the proxy's address, so proxy-level limits are useful for public exposure.
-The application intentionally does not trust forwarded-IP headers.
-
-Run one replica. SQLite provides persistent OAuth state, and upstream refresh deduplication is
-local to that process. Scaling requires replacing the store and introducing a distributed lock.
-Back up the SQLite database consistently and retain its encryption key separately. Deleting the
-database ends all MCP sessions; users can sign in again.
-
-The local test suite exercises the protocol against a fake Forgejo host. Before wider use,
-complete a real login with your deployed callback and target MCP client, confirm refresh and
-logout behavior, and verify the intended read/write policy.
+The local test suite exercises the protocol against a fake Clerk and a fake Forgejo. Before wider
+use, connect your target MCP client, confirm the step-up to `forgejo:write` works, and verify the
+intended read/write policy.
 
 ## Native Nix packaging
 

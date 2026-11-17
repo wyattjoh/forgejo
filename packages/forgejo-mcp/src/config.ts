@@ -1,11 +1,29 @@
-import { normalizeDeploymentUrl } from "@wyattjoh/forgejo";
 import { resolve } from "node:path";
+import { normalizeDeploymentUrl } from "@wyattjoh/forgejo";
 
+/**
+ * Deployment configuration for the HTTP MCP server, read once at startup.
+ */
 export type McpConfig = {
   forgejoHost: string;
   publicUrl: string;
-  clientId: string;
-  clientSecret: string;
+  /**
+   * Clerk Frontend API origin; the authorization server and token issuer.
+   */
+  clerkFrontendApi: string;
+  /**
+   * Clerk publishable key; checked to name the same Frontend API.
+   */
+  clerkPublishableKey: string;
+  /**
+   * Confidential Clerk OAuth application used for token exchange.
+   */
+  clerkClientId: string;
+  clerkClientSecret: string;
+  /**
+   * Base64 HMAC key (at least 32 bytes) signing mutation approval grants.
+   */
+  approvalKey: string;
   encryptionKey: string;
   databasePath: string;
   listenHost: string;
@@ -15,6 +33,22 @@ export type McpConfig = {
   readOnly: boolean;
 };
 
+/**
+ * Decodes the Frontend API host embedded in a Clerk publishable key (`pk_<env>_<base64(host$)>`).
+ */
+function publishableKeyHost(key: string): string | undefined {
+  const match = key.match(/^pk_(?:test|live)_([A-Za-z0-9+/=_-]+)$/);
+  if (!match) return undefined;
+  const decoded = Buffer.from(match[1]!, "base64").toString("utf8");
+  return decoded.endsWith("$") ? decoded.slice(0, -1) : undefined;
+}
+
+/**
+ * Reads and validates the configuration from environment variables.
+ *
+ * @param environment Variables to read; defaults to the process environment.
+ * @returns The validated configuration.
+ */
 export function readConfig(
   environment: Record<string, string | undefined> = process.env,
 ): McpConfig {
@@ -26,6 +60,16 @@ export function readConfig(
   const publicUrl = normalizeDeploymentUrl(required("MCP_PUBLIC_URL"));
   if (new URL(publicUrl).pathname !== "/")
     throw new Error("MCP_PUBLIC_URL must have no path prefix");
+  const clerkFrontendApi = normalizeDeploymentUrl(required("CLERK_FRONTEND_API"));
+  const frontendUrl = new URL(clerkFrontendApi);
+  if (frontendUrl.protocol !== "https:" || frontendUrl.pathname !== "/")
+    throw new Error("CLERK_FRONTEND_API must be an https origin");
+  const clerkPublishableKey = required("CLERK_PUBLISHABLE_KEY");
+  if (publishableKeyHost(clerkPublishableKey) !== frontendUrl.host)
+    throw new Error("CLERK_PUBLISHABLE_KEY does not match CLERK_FRONTEND_API");
+  const approvalKey = required("MCP_APPROVAL_KEY");
+  if (Buffer.from(approvalKey, "base64").byteLength < 32)
+    throw new Error("MCP_APPROVAL_KEY must be at least 32 base64-encoded bytes");
   const port = Number(environment.MCP_PORT ?? "3000");
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid MCP_PORT");
   const allowedOrigins = [
@@ -40,8 +84,11 @@ export function readConfig(
   return {
     forgejoHost: normalizeDeploymentUrl(required("FORGEJO_HOST")),
     publicUrl,
-    clientId: required("FORGEJO_OAUTH_CLIENT_ID"),
-    clientSecret: required("FORGEJO_OAUTH_CLIENT_SECRET"),
+    clerkFrontendApi,
+    clerkPublishableKey,
+    clerkClientId: required("CLERK_OAUTH_CLIENT_ID"),
+    clerkClientSecret: required("CLERK_OAUTH_CLIENT_SECRET"),
+    approvalKey,
     encryptionKey: required("MCP_ENCRYPTION_KEY"),
     databasePath: resolve(environment.MCP_DATABASE_PATH ?? "data/oauth.sqlite"),
     listenHost: environment.MCP_LISTEN_HOST ?? "127.0.0.1",

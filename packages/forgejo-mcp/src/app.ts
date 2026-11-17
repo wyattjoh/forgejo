@@ -6,26 +6,46 @@ import {
   type Server,
 } from "@modelcontextprotocol/server";
 import type { McpConfig } from "./config";
-import { ForgejoOAuth, type AuthenticatedUser } from "./oauth";
+import { AuthFailure, type AuthenticatedUser, type McpAuth } from "./auth";
 import type { TaskStore } from "./tasks";
-import { createMcpServer } from "./tools";
+import { createMcpServer, mutationToolNames } from "./tools";
+
+/**
+ * Whether a JSON-RPC body (single message or batch) calls one of the mutation tools.
+ */
+function callsMutation(body: Uint8Array, mutations: Set<string>): boolean {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(body));
+  } catch {
+    return false;
+  }
+  return (Array.isArray(parsed) ? parsed : [parsed]).some((message) => {
+    const call = message as { method?: unknown; params?: { name?: unknown } } | null;
+    return (
+      call?.method === "tools/call" &&
+      typeof call.params?.name === "string" &&
+      mutations.has(call.params.name)
+    );
+  });
+}
 
 export type ServerFactory = (
   config: McpConfig,
   user: AuthenticatedUser,
   signal: AbortSignal,
-  tasks: TaskStore,
+  tasks: TaskStore | undefined,
 ) => Server;
 
 /** Fetch handler separated from the listening socket for protocol-level integration tests. */
 export function createApp(
   config: McpConfig,
-  oauth: ForgejoOAuth,
+  auth: McpAuth,
+  tasks?: TaskStore,
   serverFactory: ServerFactory = (options, user, signal, tasks) =>
     createMcpServer(options, user, signal, { tasks }),
 ) {
-  const tasks = oauth.store.tasks;
-  const limits = new Map<string, { start: number; count: number }>();
+  const mutations = mutationToolNames(config);
   // 2026-07-28 traffic goes through the SDK entry, which builds a fresh server per request and
   // owns discovery, envelope and routing-header validation. JSON responses keep each call a
   // single exchange.
@@ -51,7 +71,7 @@ export function createApp(
       await server.close();
     }
   };
-  return async (request: Request, peer = "unknown"): Promise<Response> => {
+  return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
     if (
       url.host !== new URL(config.publicUrl).host ||
@@ -85,24 +105,9 @@ export function createApp(
         }),
       );
     if (url.pathname === "/healthz") return respond(Response.json({ status: "ok" }));
-    // Bound registration/authorization abuse before it creates persistent rows. Forwarded IPs
-    // are deliberately ignored; the caller supplies only its actual peer address.
-    if (url.pathname.startsWith("/oauth/")) {
-      const key = `${peer}:${url.pathname}`,
-        now = Date.now();
-      if (limits.size > 10_000)
-        for (const [id, state] of limits) if (now - state.start > 60_000) limits.delete(id);
-      const previous = limits.get(key),
-        state = previous && now - previous.start < 60_000 ? previous : { start: now, count: 0 };
-      state.count++;
-      limits.set(key, state);
-      if (state.count > 30)
-        return respond(
-          new Response("Rate limit exceeded", { status: 429, headers: { "Retry-After": "60" } }),
-        );
-    }
+    let write = false;
     if (request.method === "POST") {
-      // Reading the bounded body here also protects the SDK's JSON parser and OAuth handlers.
+      // Reading the bounded body here also protects the SDK's JSON parser.
       const reader = request.body?.getReader();
       let size = 0;
       const chunks: Uint8Array[] = [];
@@ -124,20 +129,20 @@ export function createApp(
         body.set(chunk, offset);
         offset += chunk.byteLength;
       }
-      request = new Request(request, { method: "POST", body });
+      request = new Request(request, { method: "POST", body, signal: request.signal });
+      write = callsMutation(body, mutations);
     }
-    const oauthResponse = await oauth.handle(request);
-    if (oauthResponse) return respond(oauthResponse);
+    const authResponse = await auth.handle(request);
+    if (authResponse) return respond(authResponse);
     if (url.pathname !== "/mcp") return respond(new Response("Not found", { status: 404 }));
     let user;
     try {
-      user = await oauth.authenticate(request);
-    } catch {
-      return respond(oauth.challenge());
+      user = await auth.authenticate(request, { write });
+    } catch (error) {
+      return respond(
+        auth.challenge(error instanceof AuthFailure ? error : new AuthFailure("unavailable")),
+      );
     }
-    if (!user) return respond(oauth.challenge());
-    if (!user.scopes.includes("forgejo:read") && !user.scopes.includes("forgejo:write"))
-      return respond(new Response("Insufficient scope", { status: 403 }));
     if (request.method !== "POST")
       return respond(
         new Response("Method not allowed", { status: 405, headers: { Allow: "POST" } }),
