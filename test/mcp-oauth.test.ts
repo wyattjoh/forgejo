@@ -529,6 +529,9 @@ test("invalid client tokens get an invalid_token challenge", async () => {
     expect(response.headers.get("www-authenticate")).toStartWith('Bearer error="invalid_token"');
   }
   expect(f.state.exchanges).toBe(0);
+  const malformed = await f.get("/mcp", { authorization: "Basic dXNlcjpwYXNz" });
+  expect(malformed.status).toBe(401);
+  expect(malformed.headers.get("www-authenticate")).toStartWith("Bearer resource_metadata=");
 });
 
 test("Forgejo only ever receives exchanged tokens, never the client's token", async () => {
@@ -612,9 +615,11 @@ test("a write tool without forgejo:write steps up before dispatch", async () => 
   expect(batch.status).toBe(403);
   expect(f.state.writes).toBe(0);
   // A token without even forgejo:read is told to request it.
-  const none = await f.rpcResponse(await mint({ scope: "profile" }), "tools/list");
+  const none = await f.rpcResponse(await mint({ scope: "profile offline_access" }), "tools/list");
   expect(none.status).toBe(403);
-  expect(none.headers.get("www-authenticate")).toContain('scope="forgejo:read"');
+  expect(none.headers.get("www-authenticate")).toContain(
+    'scope="profile offline_access forgejo:read"',
+  );
 });
 
 test("Clerk exchange failures map to re-authorization, step-up or an outage", async () => {
@@ -903,7 +908,7 @@ test("exchanges are rate limited per user", async () => {
   expect((await f.rpcResponse(await mint({ sub: "user_bob" }), "tools/list")).status).toBe(200);
 });
 
-// Mirrors oauth2.EXTERNAL_BEARER_POLICIES scope_map in strix-nixos modules/services/forgejo.nix.
+// The Clerk-scope to Forgejo-scope map the deployment's Forgejo bearer policy must apply.
 const scopeMap = {
   "forgejo:read": ["read:repository", "read:issue", "read:user", "read:organization"],
   "forgejo:write": ["write:repository", "write:issue"],
@@ -911,6 +916,8 @@ const scopeMap = {
 /** Forgejo 16 route-group scope categories (routers/api/v1/api.go) for the paths the core calls. */
 function requiredForgejoScopes(method: string, path: string): string[] {
   const level = method === "GET" ? "read" : "write";
+  // The unscoped misc group, including the Actions rerun extension's discovery route.
+  if (path === "/version" || path === "/actions/extensions/rerun") return [];
   if (method === "DELETE" && path === "/repos/{owner}/{repo}")
     return [`${level}:user|organization`];
   if (path.startsWith("/user/repos") || path.startsWith("/users/"))
@@ -937,7 +944,17 @@ test("the forgejo:read/forgejo:write scope map covers every operation the MCP ca
     method === "GET"
       ? scopeMap["forgejo:read"]
       : [...scopeMap["forgejo:read"], ...scopeMap["forgejo:write"]];
-  for (const operation of [...selectedOperations, { method: "GET", path: "/user" }]) {
+  // Paths the gateways call outside the generated operation list (host inspection and the
+  // Actions rerun extension).
+  const extra = [
+    { method: "GET", path: "/user" },
+    { method: "GET", path: "/version" },
+    { method: "GET", path: "/actions/extensions/rerun" },
+    { method: "POST", path: "/repos/{owner}/{repo}/actions/runs/{run_id}/rerun" },
+    { method: "POST", path: "/repos/{owner}/{repo}/actions/runs/{run_id}/jobs/{job_id}/rerun" },
+    { method: "GET", path: "/repos/{owner}/{repo}/actions/jobs/{job_id}/logs" },
+  ];
+  for (const operation of [...selectedOperations, ...extra]) {
     const key = `${operation.method} ${operation.path}`;
     if (unreachable.has(key)) continue;
     for (const scope of requiredForgejoScopes(operation.method, operation.path))

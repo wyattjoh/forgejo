@@ -164,7 +164,8 @@ export class ClerkAuth implements McpAuth {
     const header = request.headers.get("authorization");
     if (!header) throw new AuthFailure("unauthenticated");
     const match = header.match(/^Bearer ([A-Za-z0-9._~+/-]+=*)$/i);
-    if (!match) throw new AuthFailure("invalid_token");
+    // A malformed header is treated like a missing token (RFC 6750 §3.1: no error code).
+    if (!match) throw new AuthFailure("unauthenticated");
     const verified = await this.verify(match[1]!);
     if (!verified.scopes.includes(readScope))
       throw new AuthFailure("insufficient_scope", this.union(verified.scopes, [readScope]));
@@ -186,8 +187,10 @@ export class ClerkAuth implements McpAuth {
     };
   }
 
+  // Granted scopes first, then the missing ones, so re-authorization keeps existing access
+  // (including non-Forgejo scopes such as offline_access).
   private union(granted: string[], required: string[]): string[] {
-    return supportedScopes.filter((scope) => granted.includes(scope) || required.includes(scope));
+    return [...granted, ...required.filter((scope) => !granted.includes(scope))];
   }
 
   private async verify(token: string): Promise<Verified> {
