@@ -16,6 +16,12 @@ Save the caller's client ID and secret as `FORGEJO_EXCHANGE_CLIENT_ID` and
 `FORGEJO_EXCHANGE_CLIENT_SECRET`, and the auth source name as `FORGEJO_EXCHANGE_SOURCE`, in `.env`
 or your deployment's secret store. No credentials are committed to this workspace.
 
+Forgejo verifies Clerk tokens offline, so revoking a token or signing a user out in Clerk does
+not stop access until that Clerk token expires, plus up to `max_lifetime` for any token already
+exchanged. Keep Clerk's access-token lifetime short. To cut off a user at once, remove their
+account link, the policy or the caller application in Forgejo; Forgejo rechecks all three on every
+API call.
+
 Set `MCP_PUBLIC_URL` to the external HTTPS origin, `FORGEJO_HOST` to the one Forgejo deployment,
 and `CLERK_FRONTEND_API` and `CLERK_PUBLISHABLE_KEY` to the Clerk instance. Generate
 `MCP_APPROVAL_KEY` once with `openssl rand -base64 32`; rotating it only invalidates pending
