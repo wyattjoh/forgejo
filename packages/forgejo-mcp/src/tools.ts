@@ -9,6 +9,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import type { AuthenticatedUser } from "./oauth";
+import { exploreTools } from "./explore";
 import type { McpConfig } from "./config";
 import packageJson from "../package.json";
 
@@ -81,7 +82,7 @@ export function createMcpServer(
     { capabilities: { tools: {} } },
   );
   let client: Promise<ForgejoClient> | undefined;
-  const tools = mcpCatalog(config, user.scopes).map((definition) => {
+  const catalogTools = mcpCatalog(config, user.scopes).map((definition) => {
     const shape = Object.fromEntries(
       Object.entries(objectSchema(definition.input).shape).filter(
         ([name]) => !localFields.has(name),
@@ -98,8 +99,18 @@ export function createMcpServer(
       })
       .strict();
     return {
-      definition,
       schema,
+      run: (connected: ForgejoClient, args: Record<string, unknown>) => {
+        const { _approval, _dry_run, ...input } = args;
+        return connected.invoke(definition.name, input, {
+          approval: unwrapApproval(
+            typeof _approval === "string" ? _approval : undefined,
+            user,
+            config.encryptionKey,
+          ),
+          dryRun: _dry_run === true,
+        });
+      },
       tool: {
         name: definition.name.replaceAll(" ", "_"),
         description: `${definition.description}. Operates on ${config.forgejoHost} as the signed-in Forgejo user.${definition.mutation ? " First call returns planned effects and an approval grant; repeat identical inputs with _approval to execute." : ""}`,
@@ -115,6 +126,22 @@ export function createMcpServer(
       },
     };
   });
+  const tools = [
+    ...catalogTools,
+    ...exploreTools().map((explore) => ({
+      schema: explore.schema,
+      run: explore.run,
+      tool: {
+        name: explore.name,
+        description: `${explore.description}. Operates on ${config.forgejoHost} as the signed-in Forgejo user.`,
+        inputSchema: z.toJSONSchema(explore.schema, { target: "draft-7", io: "input" }) as {
+          type: "object";
+          properties: Record<string, unknown>;
+        },
+        annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+      },
+    })),
+  ];
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: tools.map(({ tool }) => tool),
   }));
@@ -125,18 +152,12 @@ export function createMcpServer(
     const parsed = entry.schema.safeParse(request.params.arguments ?? {});
     if (!parsed.success)
       return { content: [{ type: "text", text: "Invalid tool arguments" }], isError: true };
-    const args = parsed.data;
-    const definition = entry.definition;
-    const { _approval, _dry_run, ...input } = args;
     client ??= connect({ host: config.forgejoHost, token: user.forgejoToken, signal });
     try {
       const connected = await client;
       if (connected.profile.identity?.id !== user.identity.id)
         throw new Error("OAuth identity changed");
-      const outcome = await connected.invoke(definition.name, input, {
-        approval: unwrapApproval(_approval, user, config.encryptionKey),
-        dryRun: _dry_run ?? false,
-      });
+      const outcome = await entry.run(connected, parsed.data);
       for (const step of outcome.next_steps) {
         if (step.action === "approve") {
           step.grant = `${step.grant}.${approvalMac(step.grant, user, config.encryptionKey)}`;

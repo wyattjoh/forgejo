@@ -44,6 +44,52 @@ const config: McpConfig = {
 };
 const swagger = await Bun.file(new URL("../swagger.v1.json", import.meta.url)).text();
 
+/** Repository file routes for the exploration tools, keyed by path and query. */
+function exploreFixture(url: URL): Response | undefined {
+  const base = "/api/v1/repos/alice/demo";
+  const file = (path: string, content: Uint8Array | string) => ({
+    name: path.split("/").at(-1),
+    path,
+    type: "file",
+    size: typeof content === "string" ? content.length : content.byteLength,
+    sha: `sha-${path}`,
+    encoding: "base64",
+    content: Buffer.from(content).toString("base64"),
+  });
+  const routes: Record<string, unknown> = {
+    [`${base}/branches?page=1&limit=30`]: [{ name: "main", commit: { id: "c1" }, protected: true }],
+    [`${base}/tags?page=1&limit=30`]: [{ name: "v1.0.0", commit: { sha: "c1" }, message: "" }],
+    [`${base}/contents`]: [
+      { name: "README.md", path: "README.md", type: "file", size: 18, sha: "r1" },
+      { name: "src", path: "src", type: "dir", size: 0, sha: "tree-src" },
+    ],
+    [`${base}/contents/README.md?ref=v1.0.0`]: file("README.md", "one\ntwo\nthree\n"),
+    [`${base}/contents/logo.png`]: file("logo.png", new Uint8Array([137, 80, 78, 71, 0, 1])),
+    [`${base}/contents/src?ref=main`]: [
+      { name: "lib", path: "src/lib", type: "dir", size: 0, sha: "tree-lib" },
+    ],
+    [`${base}/git/trees/main?recursive=true&page=1&per_page=1000`]: {
+      sha: "tree-root",
+      tree: [
+        { path: "README.md", type: "blob", mode: "100644", size: 18 },
+        { path: "src", type: "tree", mode: "040000" },
+        { path: "src/link", type: "blob", mode: "120000", size: 4 },
+      ],
+      total_count: 3,
+    },
+    [`${base}/git/trees/tree-lib?recursive=true&page=1&per_page=1000`]: {
+      sha: "tree-lib",
+      tree: [{ path: "index.ts", type: "blob", mode: "100644", size: 5 }],
+      total_count: 1,
+    },
+  };
+  const key = `${url.pathname}${url.search}`;
+  if (key in routes) return Response.json(routes[key]);
+  if (url.pathname.startsWith(`${base}/contents/`))
+    return Response.json({ message: "file not found" }, { status: 404 });
+  return undefined;
+}
+
 function fixture(settings: Partial<McpConfig> = {}, expires = 3600) {
   const settingsWithDefaults = { ...config, ...settings };
   const store = new OAuthStore(":memory:", config.encryptionKey);
@@ -101,6 +147,8 @@ function fixture(settings: Partial<McpConfig> = {}, expires = 3600) {
         default_branch: "main",
       });
     }
+    const explored = exploreFixture(new URL(url));
+    if (explored) return explored;
     throw new Error(`Unexpected fixture URL ${url}`);
   };
   const oauth = new ForgejoOAuth(settingsWithDefaults, store, fetchAdapter);
@@ -552,6 +600,81 @@ test("HTTP MCP tools use the shared core and signed per-user mutation approvals"
   });
   expect(executed.structuredContent.status).toBe("success");
   expect(f.counts().writes).toBe(1);
+});
+
+test("HTTP MCP exploration tools read repository files through the core api command", async () => {
+  const f = fixture({ readOnly: true }),
+    { tokens } = await f.login("forgejo:read");
+  const tools = await f.rpc(tokens.access_token, "tools/list");
+  const names = tools.tools.map((tool: { name: string }) => tool.name);
+  for (const name of ["repo_branches", "repo_tags", "repo_ls", "repo_tree", "repo_file"])
+    expect(names).toContain(name);
+  const call = async (name: string, args: Record<string, unknown>) =>
+    (await f.rpc(tokens.access_token, "tools/call", { name, arguments: args }))
+      .structuredContent as CommandOutcome;
+
+  expect((await call("repo_branches", { repo: "alice/demo" })).result?.items).toEqual([
+    { name: "main", commit_sha: "c1", protected: true },
+  ]);
+  expect((await call("repo_tags", { repo: "alice/demo" })).result?.items).toEqual([
+    { name: "v1.0.0", commit_sha: "c1", message: null },
+  ]);
+  const root = await call("repo_ls", { repo: "alice/demo" });
+  expect(root.command).toBe("repo ls");
+  expect(root.result?.entries).toMatchObject([
+    { path: "README.md", type: "file" },
+    { path: "src", type: "dir" },
+  ]);
+
+  const tree = await call("repo_tree", { repo: "alice/demo" });
+  expect(tree.context).toMatchObject({ repository: "alice/demo", ref: "main" });
+  expect(tree.result).toMatchObject({
+    sha: "main",
+    total_count: 3,
+    has_more: false,
+    entries: [
+      { path: "README.md", type: "file", size: 18 },
+      { path: "src", type: "dir" },
+      { path: "src/link", type: "symlink", size: 4 },
+    ],
+  });
+  const subtree = await call("repo_tree", { repo: "alice/demo", path: "src/lib", ref: "main" });
+  expect(subtree.result?.entries).toEqual([{ path: "src/lib/index.ts", type: "file", size: 5 }]);
+
+  const readme = await call("repo_file", {
+    repo: "alice/demo",
+    path: "/README.md",
+    ref: "v1.0.0",
+    start_line: 2,
+  });
+  expect(readme.result).toMatchObject({
+    binary: false,
+    total_lines: 3,
+    start_line: 2,
+    end_line: 3,
+    truncated: false,
+    content: "two\nthree",
+  });
+  const window = await call("repo_file", {
+    repo: "alice/demo",
+    path: "README.md",
+    ref: "v1.0.0",
+    end_line: 1,
+  });
+  expect(window.result).toMatchObject({ content: "one", end_line: 1, truncated: false });
+  expect((await call("repo_file", { repo: "alice/demo", path: "logo.png" })).result).toMatchObject({
+    binary: true,
+    sha: "sha-logo.png",
+  });
+  expect(
+    (await call("repo_file", { repo: "alice/demo", path: "src", ref: "main" })).error?.code,
+  ).toBe("repository.not_a_file");
+  expect(
+    (await call("repo_file", { repo: "alice/demo", path: "missing.txt" })).error,
+  ).toMatchObject({ code: "repository.not_found", message: "file not found" });
+  expect((await call("repo_file", { repo: "alice/demo", path: "../etc" })).error?.code).toBe(
+    "input.invalid",
+  );
 });
 
 test("read-only policy hides writes and rejects direct calls to them", async () => {

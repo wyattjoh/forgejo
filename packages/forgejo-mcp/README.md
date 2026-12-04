@@ -25,6 +25,12 @@ the client's `forgejo:write` scope. Schemas derive from the core catalog; strict
 exclude local filesystem and host-selector fields. Full catalog refinements still run in core.
 Tool responses include both JSON text and `structuredContent` with the shared `CommandOutcome`.
 
+Five read-only exploration tools sit outside the core catalog: `repo_branches`, `repo_tags`,
+`repo_ls` (one directory), `repo_tree` (recursive listing, paged up to 1000 entries), and
+`repo_file` (UTF-8 text in line ranges, up to 2000 lines or 256 KiB per call; binary files report
+metadata only). They issue GET requests through the core `api` command, so they share its
+advertised-contract checks and bounded reads. `ref` defaults to the default branch.
+
 For a mutation, inspect `effects` and the `approve` step in `next_steps`. Repeat the identical
 tool arguments with the returned grant in `_approval`. `_dry_run` previews mutation effects.
 OAuth consent and command execution approval are separate decisions.
