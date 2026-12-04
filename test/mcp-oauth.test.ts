@@ -1008,6 +1008,12 @@ test("the forgejo:read/forgejo:write scope map covers every operation the MCP ca
     { method: "POST", path: "/repos/{owner}/{repo}/actions/runs/{run_id}/rerun" },
     { method: "POST", path: "/repos/{owner}/{repo}/actions/runs/{run_id}/jobs/{job_id}/rerun" },
     { method: "GET", path: "/repos/{owner}/{repo}/actions/jobs/{job_id}/logs" },
+    // The exploration tools' reads through the core api command.
+    { method: "GET", path: "/repos/{owner}/{repo}/branches" },
+    { method: "GET", path: "/repos/{owner}/{repo}/tags" },
+    { method: "GET", path: "/repos/{owner}/{repo}/contents" },
+    { method: "GET", path: "/repos/{owner}/{repo}/contents/{filepath}" },
+    { method: "GET", path: "/repos/{owner}/{repo}/git/trees/{sha}" },
   ];
   for (const operation of [...selectedOperations, ...extra]) {
     const key = `${operation.method} ${operation.path}`;
