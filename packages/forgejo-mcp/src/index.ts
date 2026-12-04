@@ -9,7 +9,7 @@ export {
 } from "./ci";
 export { readConfig, type McpConfig } from "./config";
 export { AuthFailure, type AuthFailureKind, type AuthenticatedUser, type McpAuth } from "./auth";
-export { ClerkAuth, readScope, writeScope } from "./clerk-auth";
+export { ClerkAuth, forgejoScopes, readScope, writeScope } from "./clerk-auth";
 export { TaskDatabase } from "./store";
 export { cacheSwagger } from "./swagger-cache";
 export { createMcpServer, mcpCatalog, type McpServerOptions } from "./tools";

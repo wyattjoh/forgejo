@@ -1,10 +1,20 @@
 # Deploying the HTTP MCP server
 
-Configure Clerk as described in the README: the `forgejo:read` and `forgejo:write` scopes, a
-resource for the Forgejo URL with a trailing slash, and a confidential OAuth application with token
-exchange, audience `https://YOUR-MCP-HOST/mcp`, and Forgejo as its target resource. Save its
-client ID and secret in `.env` or your deployment's secret store. No credentials are committed to
-this workspace.
+Configure Clerk and Forgejo as described in the README. Clerk needs the `forgejo:read` and
+`forgejo:write` scopes and "Include Audience" enabled, so client tokens carry
+`https://YOUR-MCP-HOST/mcp` as their audience. Forgejo performs the token exchange and must run
+the token-exchange patch. In Forgejo, set up:
+
+- a Clerk OIDC auth source, to which each user links their Clerk account;
+- a confidential OAuth application for this server, the exchange caller;
+- a token-exchange policy for that source and caller with `access_token_format = "jwt"`,
+  `access_audience = "https://YOUR-MCP-HOST/mcp"`, `access_any_client = true` (MCP clients register
+  dynamically, so each has its own Clerk client ID), a `max_lifetime` of at most 300 seconds, and
+  the scopes `read:repository read:issue read:user read:organization write:repository write:issue`.
+
+Save the caller's client ID and secret as `FORGEJO_EXCHANGE_CLIENT_ID` and
+`FORGEJO_EXCHANGE_CLIENT_SECRET`, and the auth source name as `FORGEJO_EXCHANGE_SOURCE`, in `.env`
+or your deployment's secret store. No credentials are committed to this workspace.
 
 Set `MCP_PUBLIC_URL` to the external HTTPS origin, `FORGEJO_HOST` to the one Forgejo deployment,
 and `CLERK_FRONTEND_API` and `CLERK_PUBLISHABLE_KEY` to the Clerk instance. Generate
@@ -58,7 +68,8 @@ Task polls are short JSON requests, so long CI runs need no special proxy timeou
 single replica so each task poll sees the same SQLite database. The exchanged-token cache
 and per-user exchange limit are local to the process.
 
-The local test suite exercises the protocol against a fake Clerk and a fake Forgejo. Before wider
+The local test suite exercises the protocol against a fake Clerk and a fake Forgejo token endpoint
+that checks the exchange wire contract. Before wider
 use, connect your target MCP client, confirm the step-up to `forgejo:write` works, and verify the
 intended read/write policy.
 

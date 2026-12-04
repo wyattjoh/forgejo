@@ -13,20 +13,26 @@ Each request is authenticated in three steps:
 
 1. The client's access token is verified offline against Clerk's JWKS: RS256, `typ: at+jwt`, the
    Clerk issuer, this server's resource as audience, and a `forgejo:read` scope.
-2. Clerk exchanges it (RFC 8693, using this server's confidential client) for a Forgejo-audience
-   token of at most five minutes, with no refresh token. Exchanged tokens are cached in memory per
+2. Forgejo exchanges it at `/login/oauth/access_token` (RFC 8693 with the patched grant's
+   `auth_source` extension, authenticated as this server's confidential Forgejo application) for
+   a Forgejo access token of at most five minutes, with no refresh token. The requested Forgejo
+   scopes come from `forgejoScopes`: `forgejo:read` maps to
+   `read:repository read:issue read:user read:organization`, and `forgejo:write` adds
+   `write:repository write:issue`. Exchanged tokens are cached in memory per
    client token and scope set until 30 seconds before expiry, and concurrent exchanges are
    deduplicated. Exchanges are limited to 60 per user per minute.
 3. The exchanged token resolves the Forgejo account through `/api/v1/user`, and
    `MCP_ALLOWED_USERS` is checked on every request.
 
 The server does not persist OAuth state or access tokens. CI tasks use their own encrypted
-SQLite storage. Forgejo must accept Clerk-issued access tokens for its own resource and map
-Clerk's `sub` to a linked account.
+SQLite storage. Forgejo's exchange policy for the Clerk auth source must
+verify Clerk access JWTs (`access_token_format = "jwt"`) with this server's resource as
+`access_audience`, accept any Clerk client (`access_any_client = true`), and permit the scopes
+above; each user's Clerk account must be linked in Forgejo.
 
 Responses: no token, 401 with a `resource_metadata` and `scope` challenge; an invalid, expired or
 revoked token, 401 `invalid_token`; a missing scope, 403 `insufficient_scope` naming the scopes to
-request; a user who is not allowed or not linked, a plain 403; a JWKS or Clerk outage, 500.
+request; a user who is not allowed or not linked, a plain 403; a JWKS or Forgejo exchange outage, 500.
 
 Read tools need `forgejo:read`. Writes require `MCP_READ_ONLY=false`. Mutation tools are always
 listed, but a `tools/call` for one without `forgejo:write` gets the step-up challenge before

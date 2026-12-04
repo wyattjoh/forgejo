@@ -13,9 +13,18 @@ export const readScope = "forgejo:read";
  */
 export const writeScope = "forgejo:write";
 const supportedScopes = [readScope, writeScope];
+/**
+ * Forgejo API scopes requested at the token exchange for each MCP scope a request needs. A write
+ * request asks for both entries. The Forgejo exchange policy must permit every scope listed here.
+ */
+export const forgejoScopes = {
+  [readScope]: ["read:repository", "read:issue", "read:user", "read:organization"],
+  [writeScope]: ["write:repository", "write:issue"],
+} as const satisfies Record<string, readonly string[]>;
+type McpScope = keyof typeof forgejoScopes;
 const tokenExchange = "urn:ietf:params:oauth:grant-type:token-exchange";
 const accessTokenType = "urn:ietf:params:oauth:token-type:access_token";
-// Clerk caps exchanged tokens at five minutes; anything longer is not the documented contract.
+// Forgejo exchange policies cap issued tokens at five minutes; anything longer is not the contract.
 const maxExchangedLifetime = 300;
 const cacheMargin = 30_000;
 const clockTolerance = 30;
@@ -45,9 +54,10 @@ type Verified = {
 /**
  * An OAuth 2.0 protected resource whose authorization server is Clerk.
  *
- * Client access tokens are verified offline against Clerk's JWKS, then exchanged with Clerk
- * (RFC 8693) for a Forgejo-audience token of at most five minutes. No per-user state outlives the
- * process; exchanged tokens are cached in memory until shortly before they expire.
+ * Client access tokens are verified offline against Clerk's JWKS, then exchanged at Forgejo's
+ * token-exchange grant (RFC 8693, a patched Forgejo) for a Forgejo access token of at most five
+ * minutes. No per-user state outlives the process; exchanged tokens are cached in memory until
+ * shortly before they expire.
  */
 export class ClerkAuth implements McpAuth {
   private readonly jwks: ReturnType<typeof createRemoteJWKSet>;
@@ -56,7 +66,8 @@ export class ClerkAuth implements McpAuth {
   private readonly exchangeCounts = new Map<string, { start: number; count: number }>();
 
   /**
-   * @param config Deployment configuration; supplies the Clerk Frontend API and client credentials.
+   * @param config Deployment configuration; supplies the Clerk Frontend API and the Forgejo
+   *   exchange caller's credentials.
    * @param fetchAdapter Outbound HTTP for JWKS, token exchange and Forgejo identity lookups.
    * @param now Clock in milliseconds, injectable for tests.
    */
@@ -169,7 +180,7 @@ export class ClerkAuth implements McpAuth {
     const verified = await this.verify(match[1]!);
     if (!verified.scopes.includes(readScope))
       throw new AuthFailure("insufficient_scope", this.union(verified.scopes, [readScope]));
-    const requested = options.write ? [readScope, writeScope] : [readScope];
+    const requested: McpScope[] = options.write ? [readScope, writeScope] : [readScope];
     if (options.write && !verified.scopes.includes(writeScope))
       throw new AuthFailure("insufficient_scope", this.union(verified.scopes, requested));
     const exchanged = await this.exchanged(verified, requested);
@@ -228,7 +239,7 @@ export class ClerkAuth implements McpAuth {
     };
   }
 
-  private async exchanged(verified: Verified, requested: string[]): Promise<Exchanged> {
+  private async exchanged(verified: Verified, requested: McpScope[]): Promise<Exchanged> {
     const key = `${createHash("sha256").update(verified.token).digest("base64url")}:${requested.join(" ")}`;
     const now = this.now();
     const cached = this.cache.get(key);
@@ -270,14 +281,15 @@ export class ClerkAuth implements McpAuth {
     if (state.count > exchangesPerMinute) throw new AuthFailure("rate_limited");
   }
 
-  private async exchange(verified: Verified, requested: string[]): Promise<Exchanged> {
+  private async exchange(verified: Verified, requested: McpScope[]): Promise<Exchanged> {
     this.limitExchanges(verified.subject);
+    // Forgejo decodes Basic credentials verbatim, without RFC 6749's form-encoding step.
     const credentials = Buffer.from(
-      `${encodeURIComponent(this.config.clerkClientId)}:${encodeURIComponent(this.config.clerkClientSecret)}`,
+      `${this.config.forgejoExchangeClientId}:${this.config.forgejoExchangeClientSecret}`,
     ).toString("base64");
     let response: Response;
     try {
-      response = await this.fetchAdapter(`${this.config.clerkFrontendApi}/oauth/token`, {
+      response = await this.fetchAdapter(`${this.config.forgejoHost}/login/oauth/access_token`, {
         method: "POST",
         headers: {
           Authorization: `Basic ${credentials}`,
@@ -288,10 +300,12 @@ export class ClerkAuth implements McpAuth {
         signal: AbortSignal.timeout(15_000),
         body: new URLSearchParams({
           grant_type: tokenExchange,
+          auth_source: this.config.forgejoExchangeSource,
           subject_token: verified.token,
           subject_token_type: accessTokenType,
+          requested_token_type: accessTokenType,
           resource: `${this.config.forgejoHost}/`,
-          scope: requested.join(" "),
+          scope: requested.flatMap((scope) => forgejoScopes[scope]).join(" "),
         }),
       });
     } catch {
@@ -299,6 +313,13 @@ export class ClerkAuth implements McpAuth {
     }
     const body = (await boundedJson(response)) as Record<string, unknown> | undefined;
     if (!response.ok) {
+      // Forgejo accepted the Clerk token's shape but has no active user linked to its subject;
+      // re-authorizing with Clerk cannot fix that.
+      if (
+        body?.error === "invalid_grant" &&
+        body.error_description === "linked active user required"
+      )
+        throw new AuthFailure("forbidden");
       // A revoked or expired subject token is the client's problem; re-authorizing fixes it.
       if (body?.error === "invalid_grant") throw new AuthFailure("invalid_token");
       if (body?.error === "invalid_scope")
@@ -341,7 +362,7 @@ export class ClerkAuth implements McpAuth {
     }
     if (response.status === 401 || response.status === 403) {
       await response.body?.cancel();
-      // Clerk accepted the user, Forgejo did not: no linked account or a disabled one.
+      // The exchange succeeded but the account cannot use the API (disabled since, for example).
       throw new AuthFailure("forbidden");
     }
     const user = response.ok

@@ -16,10 +16,14 @@ export type McpConfig = {
    */
   clerkPublishableKey: string;
   /**
-   * Confidential Clerk OAuth application used for token exchange.
+   * Confidential Forgejo OAuth application that calls Forgejo's token-exchange grant.
    */
-  clerkClientId: string;
-  clerkClientSecret: string;
+  forgejoExchangeClientId: string;
+  forgejoExchangeClientSecret: string;
+  /**
+   * Name of the Forgejo Clerk OIDC auth source whose exchange policy accepts Clerk tokens.
+   */
+  forgejoExchangeSource: string;
   /**
    * Base64 HMAC key (at least 32 bytes) signing mutation approval grants.
    */
@@ -86,8 +90,9 @@ export function readConfig(
     publicUrl,
     clerkFrontendApi,
     clerkPublishableKey,
-    clerkClientId: required("CLERK_OAUTH_CLIENT_ID"),
-    clerkClientSecret: required("CLERK_OAUTH_CLIENT_SECRET"),
+    forgejoExchangeClientId: required("FORGEJO_EXCHANGE_CLIENT_ID"),
+    forgejoExchangeClientSecret: required("FORGEJO_EXCHANGE_CLIENT_SECRET"),
+    forgejoExchangeSource: required("FORGEJO_EXCHANGE_SOURCE"),
     approvalKey,
     encryptionKey: required("MCP_ENCRYPTION_KEY"),
     databasePath: resolve(environment.MCP_DATABASE_PATH ?? "data/oauth.sqlite"),

@@ -46,6 +46,9 @@ export function createApp(
     createMcpServer(options, user, signal, { tasks }),
 ) {
   const mutations = mutationToolNames(config);
+  // No per-peer limit on /mcp: behind the Funnel sidecar every client shares one socket peer.
+  // Verification is offline and the JWKS refetch has a cooldown; the one expensive step, the
+  // Forgejo token exchange, is limited per user inside ClerkAuth.
   // 2026-07-28 traffic goes through the SDK entry, which builds a fresh server per request and
   // owns discovery, envelope and routing-header validation. JSON responses keep each call a
   // single exchange.

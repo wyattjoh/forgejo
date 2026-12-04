@@ -49,18 +49,23 @@ is not on `PATH`.
 ## HTTP MCP with Clerk OAuth
 
 The MCP deployment connects to one configured Forgejo instance and is an OAuth protected resource
-for a Clerk application. Clients log in to Clerk; the server exchanges each client token with Clerk
-for a short-lived Forgejo-audience token and stores no user credentials. Forgejo must accept those
-Clerk-issued tokens and map Clerk users to linked Forgejo accounts.
+for a Clerk application. Clients log in to Clerk; the server exchanges each client token at
+Forgejo's token-exchange grant for a short-lived Forgejo access token and stores no user
+credentials. Forgejo must run the token-exchange patch, which verifies the Clerk token and maps the
+Clerk user to a linked Forgejo account.
 
-1. In Clerk, define the scopes `forgejo:read` and `forgejo:write`, a resource for your Forgejo URL
-   (with a trailing slash), and a **confidential OAuth application** with token exchange enabled,
-   audience `https://forgejo-mcp.example.com/mcp`, and Forgejo as its target resource.
-2. Copy [.env.example](.env.example) to `.env`. Set the instance URL, public MCP URL, Clerk Frontend
-   API and publishable key, the application's client ID and secret, and a random 32-byte approval
-   key encoded as base64. The environment file is ignored by Git.
-3. Run `bun run mcp`, or use the [Docker deployment instructions](docs/mcp-deployment.md).
-4. Configure your MCP client to connect to `https://forgejo-mcp.example.com/mcp`. It discovers
+1. In Clerk, define the scopes `forgejo:read` and `forgejo:write` and enable "Include Audience", so
+   client tokens carry `https://forgejo-mcp.example.com/mcp` as their audience.
+2. In Forgejo, add a Clerk OIDC auth source and have each user link their Clerk account. Register a
+   **confidential OAuth application** for this server, and a token-exchange policy for that source
+   and application with `access_token_format = "jwt"`,
+   `access_audience = "https://forgejo-mcp.example.com/mcp"` and `access_any_client = true`. See
+   [deployment](docs/mcp-deployment.md) for the policy's scopes and lifetime.
+3. Copy [.env.example](.env.example) to `.env`. Set the instance URL, public MCP URL, Clerk Frontend
+   API and publishable key, the Forgejo application's client ID and secret, the auth source name,
+   and a random 32-byte approval key encoded as base64. The environment file is ignored by Git.
+4. Run `bun run mcp`, or use the [Docker deployment instructions](docs/mcp-deployment.md).
+5. Configure your MCP client to connect to `https://forgejo-mcp.example.com/mcp`. It discovers
    Clerk from the protected-resource metadata and runs Clerk's login.
 
 **Read-only is the default.** Set `MCP_READ_ONLY=false` to enable write tools. A write needs the

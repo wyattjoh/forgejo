@@ -16,6 +16,7 @@ import {
   TaskDatabase,
   createApp,
   createMcpServer,
+  forgejoScopes,
   mcpCatalog,
   readConfig,
   type McpConfig,
@@ -35,8 +36,9 @@ const config: McpConfig = {
   publicUrl: "https://mcp.example",
   clerkFrontendApi: fapi,
   clerkPublishableKey: `pk_test_${Buffer.from("clerk.example$").toString("base64")}`,
-  clerkClientId: "mcp-exchange-client",
-  clerkClientSecret: "mcp-exchange-secret",
+  forgejoExchangeClientId: "mcp-exchange-client",
+  forgejoExchangeClientSecret: "mcp-exchange-secret",
+  forgejoExchangeSource: "clerk",
   approvalKey: randomBytes(32).toString("base64"),
   encryptionKey: randomBytes(32).toString("base64"),
   databasePath: ":memory:",
@@ -48,6 +50,10 @@ const config: McpConfig = {
 };
 const resource = "https://mcp.example/mcp";
 const forgejoResource = "https://forgejo.example/";
+const readForgejoScopes = "read:repository read:issue read:user read:organization";
+const writeForgejoScopes = `${readForgejoScopes} write:repository write:issue`;
+// The deployment's Forgejo exchange policy scopes.
+const policyScopes = writeForgejoScopes.split(" ");
 const swagger = await Bun.file(new URL("../swagger.v1.json", import.meta.url)).text();
 const keys = await generateKeyPair("RS256");
 const jwk: JWK = {
@@ -209,24 +215,18 @@ function fixture(settings: Partial<McpConfig> = {}, databasePath = ":memory:") {
     jwksDown: false,
     exchangeDelay: 0,
     exchangeError: undefined as string | undefined,
+    expiresIn: 300 as unknown,
+    exchangeBodies: [] as URLSearchParams[],
+    issued: new Map<string, { user: { id: number; login: string }; scopes: string[] }>(),
     revoked: new Set<string>(),
     forgejoAuthorizations: [] as string[],
   };
-  /** Verifies a fixture-issued Forgejo-audience token (AT2); Forgejo accepts nothing else. */
-  const forgejoUser = async (init: RequestInit | undefined) => {
+  /** Resolves a token the fixture Forgejo issued at its exchange grant; Forgejo accepts nothing else. */
+  const forgejoUser = (init: RequestInit | undefined) => {
     const header = new Headers(init?.headers).get("authorization") ?? "";
     state.forgejoAuthorizations.push(header);
-    try {
-      // The core client sends "token <jwt>"; Forgejo accepts either scheme for the same token.
-      const { payload } = await jwtVerify(header.replace(/^(?:Bearer|token) /i, ""), localJwks, {
-        issuer: fapi,
-        audience: forgejoResource,
-        typ: "at+jwt",
-      });
-      return { user: users[String(payload.sub)], scopes: String(payload.scope).split(" ") };
-    } catch {
-      return undefined;
-    }
+    // The core client sends "token <value>"; Forgejo accepts either scheme for the same token.
+    return state.issued.get(header.replace(/^(?:Bearer|token) /i, ""));
   };
   const fetchAdapter: FetchAdapter = async (input, init) => {
     const url = String(input);
@@ -254,52 +254,71 @@ function fixture(settings: Partial<McpConfig> = {}, databasePath = ":memory:") {
         { ...JSON.parse(String(init?.body)), client_id: "claude-dcr" },
         { status: 201 },
       );
-    if (url === `${fapi}/oauth/token`) {
+    if (url === `${config.forgejoHost}/login/oauth/access_token`) {
       state.exchanges++;
       if (state.exchangeDelay) await Bun.sleep(state.exchangeDelay);
+      // The patched Forgejo grant's wire contract, exactly.
+      expect(init?.method).toBe("POST");
       expect(init?.redirect).toBe("error");
-      expect(new Headers(init?.headers).get("authorization")).toBe(
+      const headers = new Headers(init?.headers);
+      expect(headers.get("content-type")).toBe("application/x-www-form-urlencoded");
+      expect(headers.get("authorization")).toBe(
         `Basic ${btoa("mcp-exchange-client:mcp-exchange-secret")}`,
       );
       const body = new URLSearchParams(String(init?.body));
+      state.exchangeBodies.push(body);
+      expect([...body.keys()].sort()).toEqual([
+        "auth_source",
+        "grant_type",
+        "requested_token_type",
+        "resource",
+        "scope",
+        "subject_token",
+        "subject_token_type",
+      ]);
       expect(body.get("grant_type")).toBe("urn:ietf:params:oauth:grant-type:token-exchange");
+      expect(body.get("auth_source")).toBe("clerk");
       expect(body.get("subject_token_type")).toBe("urn:ietf:params:oauth:token-type:access_token");
+      expect(body.get("requested_token_type")).toBe(
+        "urn:ietf:params:oauth:token-type:access_token",
+      );
       expect(body.get("resource")).toBe(forgejoResource);
       const subject = body.get("subject_token")!;
       if (state.exchangeError)
         return Response.json({ error: state.exchangeError }, { status: 400 });
       if (state.revoked.has(subject))
-        return Response.json({ error: "invalid_grant" }, { status: 400 });
-      const { payload } = await jwtVerify(subject, localJwks, { issuer: fapi, audience: resource });
-      const held = String(payload.scope).split(" "),
-        requested = body.get("scope")!.split(" ");
-      if (requested.some((scope) => !held.includes(scope)))
+        return Response.json(
+          { error: "invalid_grant", error_description: "subject token rejected" },
+          { status: 400 },
+        );
+      // The jwt policy: Clerk issuer and keys, at+jwt, and the MCP resource as audience.
+      const { payload } = await jwtVerify(subject, localJwks, {
+        issuer: fapi,
+        audience: resource,
+        typ: "at+jwt",
+      });
+      const user = users[String(payload.sub)];
+      if (!user)
+        return Response.json(
+          { error: "invalid_grant", error_description: "linked active user required" },
+          { status: 400 },
+        );
+      const requested = body.get("scope")!.split(" ");
+      if (requested.some((scope) => !policyScopes.includes(scope)))
         return Response.json({ error: "invalid_scope" }, { status: 400 });
-      const now = Math.floor(Date.now() / 1000);
-      const at2 = await new SignJWT({
-        scope: requested.join(" "),
-        client_id: config.clerkClientId,
-        act: { sub: config.clerkClientId },
-      })
-        .setProtectedHeader({ alg: "RS256", typ: "at+jwt", kid: "ins_test" })
-        .setIssuer(fapi)
-        .setAudience(forgejoResource)
-        .setSubject(String(payload.sub))
-        .setIssuedAt(now)
-        .setNotBefore(now - 10)
-        .setExpirationTime(Math.min(now + 300, payload.exp!))
-        .sign(keys.privateKey);
+      const issued = `forgejo-${randomBytes(8).toString("hex")}`;
+      state.issued.set(issued, { user, scopes: requested });
       return Response.json({
-        access_token: at2,
+        access_token: issued,
         token_type: "Bearer",
         issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
-        expires_in: 300,
+        expires_in: state.expiresIn,
         scope: requested.join(" "),
       });
     }
     if (url.endsWith("/api/v1/version")) return Response.json({ version: "16.0.5" });
     if (url.endsWith("/swagger.v1.json")) return new Response(swagger);
-    const caller = await forgejoUser(init);
+    const caller = forgejoUser(init);
     if (!caller?.user) return Response.json({ message: "token is required" }, { status: 401 });
     if (url.endsWith("/api/v1/user")) return Response.json(caller.user);
     if (url.endsWith("/api/v1/repos/alice/demo"))
@@ -318,7 +337,7 @@ function fixture(settings: Partial<McpConfig> = {}, databasePath = ":memory:") {
         has_issues: true,
       });
     if (url.endsWith("/api/v1/repos/alice/demo/issues") && init?.method === "POST") {
-      if (!caller.scopes.includes("forgejo:write"))
+      if (!caller.scopes.includes("write:issue"))
         return Response.json({ message: "token does not have required scope" }, { status: 403 });
       state.writes++;
       return Response.json(
@@ -622,20 +641,57 @@ test("a write tool without forgejo:write steps up before dispatch", async () => 
   );
 });
 
-test("Clerk exchange failures map to re-authorization, step-up or an outage", async () => {
+test("exchanges send the Forgejo wire contract with the mapped scopes for reads and writes", async () => {
+  const f = fixture();
+  const at1 = await mint();
+  const request = () => new Request(resource, { headers: { Authorization: `Bearer ${at1}` } });
+  const reader = await f.clerk.authenticate(request(), { write: false });
+  const writer = await f.clerk.authenticate(request(), { write: true });
+  expect(f.state.exchangeBodies.map((body) => body.get("scope"))).toEqual([
+    readForgejoScopes,
+    writeForgejoScopes,
+  ]);
+  for (const body of f.state.exchangeBodies) {
+    expect(body.get("subject_token")).toBe(at1);
+    for (const absent of [
+      "actor_token",
+      "actor_token_type",
+      "audience",
+      "client_id",
+      "client_secret",
+    ])
+      expect(body.has(absent)).toBe(false);
+  }
+  expect(reader.forgejoToken).toStartWith("forgejo-");
+  expect(writer.forgejoToken).not.toBe(reader.forgejoToken);
+  expect(f.state.issued.get(writer.forgejoToken)?.scopes).toEqual(writeForgejoScopes.split(" "));
+});
+
+test("Forgejo exchange failures map to re-authorization, step-up, denial or an outage", async () => {
   const f = fixture();
   const revoked = await mint();
   f.state.revoked.add(revoked);
   const response = await f.rpcResponse(revoked, "tools/list");
   expect(response.status).toBe(401);
   expect(response.headers.get("www-authenticate")).toStartWith('Bearer error="invalid_token"');
-  // Clerk refuses a scope set it will not issue for this client token.
+  // Forgejo refuses a scope set its exchange policy does not permit.
   f.state.exchangeError = "invalid_scope";
   const refused = await f.rpcResponse(await mint({ scope: "forgejo:read" }), "tools/list");
   expect(refused.status).toBe(403);
   expect(refused.headers.get("www-authenticate")).toStartWith('Bearer error="insufficient_scope"');
-  f.state.exchangeError = "server_error";
-  expect((await f.rpcResponse(await mint(), "tools/list")).status).toBe(500);
+  // A misconfigured caller, source or resource is an outage, not the client's to fix.
+  for (const error of ["server_error", "unauthorized_client", "invalid_target", "invalid_client"]) {
+    f.state.exchangeError = error;
+    const outage = await f.rpcResponse(await mint(), "tools/list");
+    expect(outage.status).toBe(500);
+    expect(outage.headers.get("www-authenticate")).toBeNull();
+  }
+  f.state.exchangeError = undefined;
+  // Lifetimes beyond the five-minute policy cap, or missing, break the contract.
+  for (const expiresIn of [301, 0, "300", undefined]) {
+    f.state.expiresIn = expiresIn;
+    expect((await f.rpcResponse(await mint(), "tools/list")).status).toBe(500);
+  }
 });
 
 test("a JWKS outage is a server error, not a challenge", async () => {
@@ -908,11 +964,6 @@ test("exchanges are rate limited per user", async () => {
   expect((await f.rpcResponse(await mint({ sub: "user_bob" }), "tools/list")).status).toBe(200);
 });
 
-// The Clerk-scope to Forgejo-scope map the deployment's Forgejo bearer policy must apply.
-const scopeMap = {
-  "forgejo:read": ["read:repository", "read:issue", "read:user", "read:organization"],
-  "forgejo:write": ["write:repository", "write:issue"],
-};
 /** Forgejo 16 route-group scope categories (routers/api/v1/api.go) for the paths the core calls. */
 function requiredForgejoScopes(method: string, path: string): string[] {
   const level = method === "GET" ? "read" : "write";
@@ -937,13 +988,17 @@ const unreachable = new Set([
 ]);
 
 test("the forgejo:read/forgejo:write scope map covers every operation the MCP can reach", () => {
+  expect(forgejoScopes["forgejo:read"].join(" ")).toBe(readForgejoScopes);
+  expect([...forgejoScopes["forgejo:read"], ...forgejoScopes["forgejo:write"]].join(" ")).toBe(
+    writeForgejoScopes,
+  );
   const names = mcpCatalog(config).map((definition) => definition.name);
   expect(names).not.toContain("repo create");
   expect(names).not.toContain("repo delete");
-  const granted = (method: string) =>
+  const granted = (method: string): readonly string[] =>
     method === "GET"
-      ? scopeMap["forgejo:read"]
-      : [...scopeMap["forgejo:read"], ...scopeMap["forgejo:write"]];
+      ? forgejoScopes["forgejo:read"]
+      : [...forgejoScopes["forgejo:read"], ...forgejoScopes["forgejo:write"]];
   // Paths the gateways call outside the generated operation list (host inspection and the
   // Actions rerun extension).
   const extra = [
@@ -965,19 +1020,32 @@ test("the forgejo:read/forgejo:write scope map covers every operation the MCP ca
   }
 });
 
-test("configuration requires Clerk credentials and a matching publishable key", () => {
+test("configuration requires Clerk settings, Forgejo exchange credentials and a matching publishable key", () => {
   const base = {
     MCP_PUBLIC_URL: "https://mcp.example",
     FORGEJO_HOST: "https://forgejo.example",
     CLERK_FRONTEND_API: fapi,
     CLERK_PUBLISHABLE_KEY: config.clerkPublishableKey,
-    CLERK_OAUTH_CLIENT_ID: "id",
-    CLERK_OAUTH_CLIENT_SECRET: "secret",
+    FORGEJO_EXCHANGE_CLIENT_ID: "id",
+    FORGEJO_EXCHANGE_CLIENT_SECRET: "secret",
+    FORGEJO_EXCHANGE_SOURCE: "clerk",
     MCP_APPROVAL_KEY: config.approvalKey,
     MCP_ENCRYPTION_KEY: config.encryptionKey,
   };
   expect(() => readConfig({})).toThrow("MCP_PUBLIC_URL");
-  expect(readConfig(base)).toMatchObject({ readOnly: true, clerkFrontendApi: fapi });
+  expect(readConfig(base)).toMatchObject({
+    readOnly: true,
+    clerkFrontendApi: fapi,
+    forgejoExchangeClientId: "id",
+    forgejoExchangeClientSecret: "secret",
+    forgejoExchangeSource: "clerk",
+  });
+  for (const key of [
+    "FORGEJO_EXCHANGE_CLIENT_ID",
+    "FORGEJO_EXCHANGE_CLIENT_SECRET",
+    "FORGEJO_EXCHANGE_SOURCE",
+  ])
+    expect(() => readConfig({ ...base, [key]: undefined })).toThrow(key);
   expect(() => readConfig({ ...base, CLERK_FRONTEND_API: "http://clerk.example" })).toThrow();
   expect(() =>
     readConfig({
