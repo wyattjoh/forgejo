@@ -1,7 +1,7 @@
 import type { CommandOutcome, ForgejoClient } from "@wyattjoh/forgejo";
 import { z } from "zod";
 
-const selector = z
+export const selector = z
   .string()
   .regex(/^[^/\s]+\/[^/\s]+$/)
   .describe("Repository as owner/name");
@@ -244,7 +244,11 @@ export function exploreTools(): ExploreTool[] {
 }
 
 /** Issues one GET through the core `api` command and turns an unhappy status into an error. */
-async function get(client: ForgejoClient, command: string, endpoint: string): Promise<Answer> {
+export async function get(
+  client: ForgejoClient,
+  command: string,
+  endpoint: string,
+): Promise<Answer> {
   const outcome = await client.invoke("api", { endpoint });
   if (outcome.status === "error") return { outcome: { ...outcome, command }, body: undefined };
   const status = Number(outcome.result?.status);
@@ -370,7 +374,7 @@ function invalidPath(command: string, path: unknown): CommandOutcome {
     path,
   });
 }
-function repoPath(repo: string): string {
+export function repoPath(repo: string): string {
   const [owner = "", name = ""] = repo.split("/");
   return `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
 }
@@ -385,10 +389,10 @@ function paging(input: Input): URLSearchParams {
 function context(repo: string, ref: unknown): Record<string, unknown> {
   return { repository: repo, ...(typeof ref === "string" ? { ref } : {}) };
 }
-function field(value: unknown, key: string): unknown {
+export function field(value: unknown, key: string): unknown {
   return value && typeof value === "object" ? (value as Record<string, unknown>)[key] : undefined;
 }
-function array(value: unknown): unknown[] {
+export function array(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
 }
 function success(
@@ -399,7 +403,7 @@ function success(
 ): CommandOutcome {
   return { ...base, command, result, context: { ...base.context, ...extra } };
 }
-function failure(
+export function failure(
   command: string,
   base: CommandOutcome | null,
   code: string,

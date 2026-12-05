@@ -3,13 +3,28 @@ import {
   isLegacyRequest,
   WebStandardStreamableHTTPServerTransport,
   type AuthInfo,
+  type Server,
 } from "@modelcontextprotocol/server";
 import type { McpConfig } from "./config";
 import { ForgejoOAuth, type AuthenticatedUser } from "./oauth";
+import type { TaskStore } from "./tasks";
 import { createMcpServer } from "./tools";
 
+export type ServerFactory = (
+  config: McpConfig,
+  user: AuthenticatedUser,
+  signal: AbortSignal,
+  tasks: TaskStore,
+) => Server;
+
 /** Fetch handler separated from the listening socket for protocol-level integration tests. */
-export function createApp(config: McpConfig, oauth: ForgejoOAuth, serverFactory = createMcpServer) {
+export function createApp(
+  config: McpConfig,
+  oauth: ForgejoOAuth,
+  serverFactory: ServerFactory = (options, user, signal, tasks) =>
+    createMcpServer(options, user, signal, { tasks }),
+) {
+  const tasks = oauth.store.tasks;
   const limits = new Map<string, { start: number; count: number }>();
   // 2026-07-28 traffic goes through the SDK entry, which builds a fresh server per request and
   // owns discovery, envelope and routing-header validation. JSON responses keep each call a
@@ -20,13 +35,14 @@ export function createApp(config: McpConfig, oauth: ForgejoOAuth, serverFactory 
         config,
         authInfo!.extra!.user as AuthenticatedUser,
         requestInfo?.signal ?? new AbortController().signal,
+        tasks,
       ),
     { legacy: "reject", responseMode: "json" },
   );
   // 2025-era clients keep the stateless JSON wiring they had before; the SDK's own legacy
   // fallback would answer them over SSE.
   const legacy = async (request: Request, user: AuthenticatedUser, authInfo: AuthInfo) => {
-    const server = serverFactory(config, user, request.signal);
+    const server = serverFactory(config, user, request.signal, tasks);
     const transport = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true });
     try {
       await server.connect(transport);

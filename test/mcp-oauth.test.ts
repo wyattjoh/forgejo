@@ -90,9 +90,49 @@ function exploreFixture(url: URL): Response | undefined {
   return undefined;
 }
 
-function fixture(settings: Partial<McpConfig> = {}, expires = 3600) {
+/** Pull request 7 of alice/demo and the combined statuses of each commit, editable by a test. */
+function ciFixture() {
+  const ci = {
+    head: "c0ffee1",
+    base: "main",
+    statuses: {} as Record<
+      string,
+      { context: string; status: string; description?: string; target_url?: string }[]
+    >,
+  };
+  const route = (url: URL): Response | undefined => {
+    const base = "/api/v1/repos/alice/demo";
+    if (url.pathname === `${base}/pulls/7`)
+      return Response.json({
+        id: 70,
+        number: 7,
+        title: "Watch me",
+        state: "open",
+        html_url: "https://forgejo.example/alice/demo/pulls/7",
+        head: { ref: "feature", sha: ci.head },
+        base: { ref: ci.base, sha: "base-sha" },
+      });
+    if (url.pathname === `${base}/pulls/404`)
+      return Response.json({ message: "pull request not found" }, { status: 404 });
+    const status = url.pathname.match(/^\/api\/v1\/repos\/alice\/demo\/commits\/([^/]+)\/status$/);
+    if (status) {
+      const statuses = ci.statuses[decodeURIComponent(status[1]!)] ?? [];
+      return Response.json({
+        state: statuses.length ? "pending" : "",
+        sha: status[1],
+        total_count: statuses.length,
+        statuses: statuses.map((item, id) => ({ id, description: "", target_url: "", ...item })),
+      });
+    }
+    return undefined;
+  };
+  return { ci, route };
+}
+
+function fixture(settings: Partial<McpConfig> = {}, expires = 3600, databasePath = ":memory:") {
   const settingsWithDefaults = { ...config, ...settings };
-  const store = new OAuthStore(":memory:", config.encryptionKey);
+  const store = new OAuthStore(databasePath, config.encryptionKey);
+  const { ci, route: ciRoute } = ciFixture();
   stores.push(store);
   let refreshes = 0,
     writes = 0;
@@ -147,15 +187,16 @@ function fixture(settings: Partial<McpConfig> = {}, expires = 3600) {
         default_branch: "main",
       });
     }
-    const explored = exploreFixture(new URL(url));
+    const explored = exploreFixture(new URL(url)) ?? ciRoute(new URL(url));
     if (explored) return explored;
     throw new Error(`Unexpected fixture URL ${url}`);
   };
   const oauth = new ForgejoOAuth(settingsWithDefaults, store, fetchAdapter);
-  const app = createApp(settingsWithDefaults, oauth, (options, user, signal) =>
-    createMcpServer(options, user, signal, (args) =>
-      connectForgejo({ ...args, fetch: fetchAdapter }),
-    ),
+  const app = createApp(settingsWithDefaults, oauth, (options, user, signal, tasks) =>
+    createMcpServer(options, user, signal, {
+      tasks,
+      connect: (args) => connectForgejo({ ...args, fetch: fetchAdapter }),
+    }),
   );
   const get = (path: string, headers: Record<string, string> = {}) =>
     app(new Request(`https://mcp.example${path}`, { headers }));
@@ -263,7 +304,12 @@ function fixture(settings: Partial<McpConfig> = {}, expires = 3600) {
     params: Record<string, unknown> = {},
     capabilities: Record<string, unknown> = {},
   ) => {
-    const name = typeof params.name === "string" ? params.name : undefined;
+    const name =
+      typeof params.name === "string"
+        ? params.name
+        : typeof params.taskId === "string"
+          ? params.taskId
+          : undefined;
     const response = await app(
       new Request("https://mcp.example/mcp", {
         method: "POST",
@@ -303,6 +349,7 @@ function fixture(settings: Partial<McpConfig> = {}, expires = 3600) {
     login,
     rpc,
     modern,
+    ci,
     counts: () => ({ refreshes, writes }),
   };
 }
@@ -850,4 +897,214 @@ test("configuration accepts one explicit Forgejo host and requires secrets", () 
       MCP_ENCRYPTION_KEY: config.encryptionKey,
     }).readOnly,
   ).toBe(true);
+});
+
+const tasksCapability = { extensions: { "io.modelcontextprotocol/tasks": {} } };
+
+test("watch_pr is offered only to requests that declare the tasks extension", async () => {
+  const f = fixture({ readOnly: true }),
+    { tokens } = await f.login("forgejo:read");
+  const discovered = await f.modern(tokens.access_token, "server/discover");
+  expect(discovered.body.result.capabilities.extensions).toEqual({
+    "io.modelcontextprotocol/tasks": {},
+  });
+  const names = async (capabilities: Record<string, unknown>) =>
+    (await f.modern(tokens.access_token, "tools/list", {}, capabilities)).body.result.tools.map(
+      (tool: { name: string }) => tool.name,
+    );
+  expect(await names({})).not.toContain("watch_pr");
+  expect(await names(tasksCapability)).toContain("watch_pr");
+  const legacy = await f.rpc(tokens.access_token, "tools/list");
+  expect(legacy.tools.map((tool: { name: string }) => tool.name)).not.toContain("watch_pr");
+  const tool = (
+    await f.modern(tokens.access_token, "tools/list", {}, tasksCapability)
+  ).body.result.tools.find((item: { name: string }) => item.name === "watch_pr");
+  expect(tool.annotations.readOnlyHint).toBe(true);
+  expect(tool.inputSchema.required).toEqual(["repo", "pr"]);
+  expect(tool.inputSchema.properties).toMatchObject({
+    failFast: { type: "boolean", default: false },
+    requiredOnly: { type: "boolean", default: false },
+    timeoutMinutes: { type: "integer", minimum: 1, maximum: 120, default: 30 },
+  });
+
+  const required = { requiredCapabilities: tasksCapability };
+  const call = await f.modern(tokens.access_token, "tools/call", {
+    name: "watch_pr",
+    arguments: { repo: "alice/demo", pr: 7 },
+  });
+  expect(call.body.error).toMatchObject({ code: -32021, data: required });
+  for (const method of ["tasks/get", "tasks/cancel"]) {
+    const denied = await f.modern(tokens.access_token, method, { taskId: "anything" });
+    expect(denied.body.error).toMatchObject({ code: -32021, data: required });
+  }
+});
+
+test("watch_pr returns a durable task for running CI and completes it on tasks/get", async () => {
+  const f = fixture({ readOnly: true }),
+    { tokens } = await f.login("forgejo:read");
+  f.ci.statuses.c0ffee1 = [
+    { context: "build", status: "success", target_url: "https://forgejo.example/run/1" },
+    { context: "test", status: "pending" },
+  ];
+  const created = await f.modern(
+    tokens.access_token,
+    "tools/call",
+    { name: "watch_pr", arguments: { repo: "alice/demo", pr: 7 } },
+    tasksCapability,
+  );
+  expect(created.status).toBe(200);
+  const task = created.body.result;
+  expect(task).toMatchObject({
+    resultType: "task",
+    status: "working",
+    ttlMs: 90 * 60_000,
+    pollIntervalMs: 10_000,
+  });
+  expect(task.taskId).toMatch(/^[A-Za-z0-9_-]{16,128}$/);
+  expect(Number.isNaN(Date.parse(task.createdAt))).toBe(false);
+  expect(Number.isNaN(Date.parse(task.lastUpdatedAt))).toBe(false);
+
+  const get = () =>
+    f.modern(tokens.access_token, "tasks/get", { taskId: task.taskId }, tasksCapability);
+  const working = (await get()).body.result;
+  expect(working).toMatchObject({ taskId: task.taskId, status: "working", ttlMs: 90 * 60_000 });
+  expect(working.statusMessage).toBe("1 of 2 checks finished on c0ffee1; pending: test");
+  expect(working.result).toBeUndefined();
+
+  f.ci.statuses.c0ffee1 = [
+    { context: "build", status: "success", target_url: "https://forgejo.example/run/1" },
+    { context: "test", status: "failure", description: "2 tests failed" },
+  ];
+  const completed = (await get()).body.result;
+  expect(completed).toMatchObject({ taskId: task.taskId, status: "completed" });
+  expect(completed.result.isError).toBe(false);
+  expect(completed.result.structuredContent).toEqual({
+    outcome: "failure",
+    sha: "c0ffee1",
+    failFast: false,
+    requiredOnly: false,
+    required: [],
+    checks: [
+      {
+        context: "build",
+        state: "success",
+        description: null,
+        target_url: "https://forgejo.example/run/1",
+      },
+      { context: "test", state: "failure", description: "2 tests failed", target_url: null },
+    ],
+    failed: ["test"],
+    pending: [],
+  });
+  // The completed result is kept: later CI changes do not rewrite it.
+  f.ci.statuses.c0ffee1 = [{ context: "build", status: "success" }];
+  expect((await get()).body.result.result.structuredContent.outcome).toBe("failure");
+});
+
+test("watch_pr answers directly when CI has already finished, and reports tool errors", async () => {
+  const f = fixture({ readOnly: true }),
+    { tokens } = await f.login("forgejo:read");
+  f.ci.statuses.c0ffee1 = [{ context: "build", status: "success" }];
+  const call = (args: Record<string, unknown>) =>
+    f.modern(
+      tokens.access_token,
+      "tools/call",
+      { name: "watch_pr", arguments: args },
+      tasksCapability,
+    );
+  const direct = (await call({ repo: "alice/demo", pr: 7 })).body.result;
+  expect(direct.resultType).toBe("complete");
+  expect(direct.taskId).toBeUndefined();
+  expect(direct.isError).toBe(false);
+  expect(direct.structuredContent).toMatchObject({
+    outcome: "success",
+    sha: "c0ffee1",
+    failed: [],
+  });
+
+  const missing = (await call({ repo: "alice/demo", pr: 404 })).body.result;
+  expect(missing.isError).toBe(true);
+  expect(missing.resultType).toBe("complete");
+  for (const args of [
+    { repo: "alice/demo", pr: 7, timeoutMinutes: 0 },
+    { repo: "alice/demo", pr: 7, timeoutMinutes: 121 },
+    { repo: "alice/demo" },
+  ])
+    expect((await call(args)).body.result.isError).toBe(true);
+  const accepted = (
+    await call({
+      repo: "alice/demo",
+      pr: 7,
+      failFast: true,
+      requiredOnly: true,
+      timeoutMinutes: 120,
+    })
+  ).body.result;
+  expect(accepted.structuredContent).toMatchObject({ failFast: true, requiredOnly: true });
+});
+
+test("tasks are private to their owner, cancellable, and survive reopening and token rotation", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "forgejo-tasks-test-"));
+  directories.push(directory);
+  const path = join(directory, "oauth.sqlite");
+  const first = fixture({ readOnly: true }, 3600, path),
+    alice = await first.login("forgejo:read");
+  first.ci.statuses.c0ffee1 = [{ context: "build", status: "pending" }];
+  const watch = async () =>
+    (
+      await first.modern(
+        alice.tokens.access_token,
+        "tools/call",
+        { name: "watch_pr", arguments: { repo: "alice/demo", pr: 7 } },
+        tasksCapability,
+      )
+    ).body.result.taskId as string;
+  const kept = await watch(),
+    cancelled = await watch();
+
+  const bob = await first.login("forgejo:read", "bob-code");
+  for (const method of ["tasks/get", "tasks/cancel"]) {
+    for (const taskId of [kept, "unknown-task"]) {
+      const foreign = await first.modern(
+        bob.tokens.access_token,
+        method,
+        { taskId },
+        tasksCapability,
+      );
+      expect(foreign.body.error.code).toBe(-32602);
+    }
+  }
+
+  const cancel = await first.modern(
+    alice.tokens.access_token,
+    "tasks/cancel",
+    { taskId: cancelled },
+    tasksCapability,
+  );
+  expect(cancel.body.error).toBeUndefined();
+  expect(cancel.body.result.resultType).toBe("complete");
+  first.store.close();
+
+  const second = fixture({ readOnly: true }, 3600, path);
+  second.ci.statuses.c0ffee1 = [{ context: "build", status: "pending" }];
+  const rotated = await second.post("/oauth/token", {
+    grant_type: "refresh_token",
+    client_id: alice.clientId,
+    resource: second.oauth.resource,
+    refresh_token: alice.tokens.refresh_token,
+  });
+  expect(rotated.status).toBe(200);
+  const token = (await rotated.json()).access_token as string;
+  expect(token).not.toBe(alice.tokens.access_token);
+  const get = async (taskId: string) =>
+    (await second.modern(token, "tasks/get", { taskId }, tasksCapability)).body.result;
+  expect((await get(cancelled)).status).toBe("cancelled");
+  expect((await get(kept)).status).toBe("working");
+  second.ci.statuses.c0ffee1 = [{ context: "build", status: "success" }];
+  expect(await get(kept)).toMatchObject({
+    status: "completed",
+    result: { isError: false, structuredContent: { outcome: "success" } },
+  });
+  const again = await second.modern(token, "tasks/cancel", { taskId: kept }, tasksCapability);
+  expect(again.body.error.code).toBe(-32602);
 });

@@ -31,6 +31,31 @@ Five read-only exploration tools sit outside the core catalog: `repo_branches`, 
 metadata only). They issue GET requests through the core `api` command, so they share its
 advertised-contract checks and bounded reads. `ref` defaults to the default branch.
 
+`watch_pr { repo: "owner/repo", pr, failFast?, timeoutMinutes?, requiredOnly? }` watches a pull
+request's CI as an MCP Task (extension `io.modelcontextprotocol/tasks`, protocol 2026-07-28). It
+is listed only to requests whose `_meta` client capabilities declare that extension; a call or a
+`tasks/get`/`tasks/cancel` without it fails with JSON-RPC error -32021 naming the required
+capability. Older clients, including 2025-11-25 sessions, never see it. It is read-only, so it is
+available in read-only mode. `timeoutMinutes` is 1 to 120 and defaults to 30.
+
+The call pins the pull request's head commit and evaluates its combined commit status once. When
+every status has already finished, it answers with a plain tool result. Otherwise it stores a task
+and answers with `resultType: "task"`, `status: "working"`, `pollIntervalMs: 10000` and
+`ttlMs` of `timeoutMinutes` plus 60 minutes. Each `tasks/get` re-reads the commit status with the
+caller's current Forgejo token; there is no webhook or background worker. A working task carries
+a progress `statusMessage`; a completed one carries the tool result in `result`.
+
+The completed result's `structuredContent` is `{ outcome, sha, superseded_by?, failFast,
+requiredOnly, required, checks, failed, pending }`. `outcome` is `success` or `failure`; `checks`
+lists every status with `context`, `state`, `description` and `target_url`; `failed` holds the
+`failure` and `error` contexts, and `pending` the unfinished ones. A red CI is a completed result
+with `isError: false`; `isError: true` means a tool problem such as an unknown pull request or
+invalid input. `tasks/cancel` marks a working task cancelled.
+
+Tasks live in an encrypted `ci_tasks` table of the OAuth database, so they survive restarts. Each
+task belongs to the Forgejo identity and OAuth client that created it, so it keeps working across
+access-token rotation, and another user's task ID reads as unknown (-32602).
+
 For a mutation, inspect `effects` and the `approve` step in `next_steps`. Repeat the identical
 tool arguments with the returned grant in `_approval`. `_dry_run` previews mutation effects.
 OAuth consent and command execution approval are separate decisions.

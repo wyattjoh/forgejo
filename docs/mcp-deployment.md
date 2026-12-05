@@ -34,6 +34,26 @@ open the OAuth consent/login flow. This server uses dynamic public-client regist
 must support that flow or allow preconfiguring a registered client ID and exact redirect URI.
 For browser MCP clients, add the browser application's origin to `MCP_ALLOWED_ORIGINS`.
 
+### Claude Code and CI watches
+
+Claude Code connects to the server directly over HTTP:
+
+```sh
+claude mcp add --transport http forgejo https://forgejo-mcp.example.com/mcp
+```
+
+The first tool use opens the OAuth login. Claude Code v2.1.304 or later on its v2 MCP runtime
+negotiates protocol 2026-07-28 and declares the tasks extension, which makes the `watch_pr` tool
+visible. A `watch_pr` call on running CI returns a task immediately; Claude Code polls it with
+`tasks/get` every 10 seconds and resumes the session when the task completes, even if it was
+idle. Bridges that negotiate 2025-11-25 only, such as Executor, keep every other tool but do not
+see `watch_pr`. See the [MCP package README](../packages/forgejo-mcp/README.md) for the
+`watch_pr` contract.
+
+Task polls are short JSON requests, so long CI runs need no special proxy timeouts. Tasks are
+stored in the same SQLite database as the OAuth state; back them up and keep the encryption key
+together as described below.
+
 The application rate-limits each OAuth route by its actual socket peer. Behind a reverse proxy
 all clients may share the proxy's address, so proxy-level limits are useful for public exposure.
 The application intentionally does not trust forwarded-IP headers.

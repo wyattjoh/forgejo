@@ -5,12 +5,32 @@ import {
   type ForgejoClient,
   type CommandDefinition,
 } from "@wyattjoh/forgejo";
-import { Server, type Tool } from "@modelcontextprotocol/server";
+import { Server, type CallToolResult, type Tool } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import type { AuthenticatedUser } from "./oauth";
 import { exploreTools } from "./explore";
 import type { McpConfig } from "./config";
 import packageJson from "../package.json";
+import {
+  createTaskResult,
+  declaresTasks,
+  registerTaskHandlers,
+  TASKS_EXTENSION,
+  tasksRequired,
+  type TaskOwner,
+  type TaskProgress,
+  type TaskRecord,
+  type TaskStore,
+} from "./tasks";
+import {
+  observeWatch,
+  watchError,
+  watchPrDescription,
+  watchPrName,
+  watchPrSchema,
+  watchResult,
+  type WatchPayload,
+} from "./watch";
 
 const omitted = new Set([
   "auth login",
@@ -73,18 +93,52 @@ function unwrapApproval(
     : undefined;
 }
 
+const failedRequest: CallToolResult = {
+  content: [
+    {
+      type: "text",
+      text: "Forgejo request failed; reconnect if your authorization has expired.",
+    },
+  ],
+  isError: true,
+};
+const minute = 60_000;
+/** Finished watches stay readable for an hour past their deadline. */
+const retentionMinutes = 60;
+
+export type McpServerOptions = {
+  connect?: typeof connectForgejo;
+  /** Enables the tasks extension and watch_pr; without it neither is offered. */
+  tasks?: TaskStore;
+};
+
 /** A fresh server per HTTP request; tool schemas derive from the shared command catalog. */
 export function createMcpServer(
   config: McpConfig,
   user: AuthenticatedUser,
   signal: AbortSignal,
-  connect: typeof connectForgejo = connectForgejo,
+  { connect = connectForgejo, tasks }: McpServerOptions = {},
 ): Server {
   const server = new Server(
     { name: "forgejo", version: packageJson.version },
-    { capabilities: { tools: {} } },
+    {
+      capabilities: tasks ? { tools: {}, extensions: { [TASKS_EXTENSION]: {} } } : { tools: {} },
+    },
   );
   let client: Promise<ForgejoClient> | undefined;
+  const connected = async () => {
+    client ??= connect({ host: config.forgejoHost, token: user.forgejoToken, signal });
+    const ready = await client;
+    if (ready.profile.identity?.id !== user.identity.id) throw new Error("OAuth identity changed");
+    return ready;
+  };
+  const owner: TaskOwner = { identityId: user.identity.id, clientId: user.clientId };
+  const watchTool: Tool = {
+    name: watchPrName,
+    description: `${watchPrDescription}. Operates on ${config.forgejoHost} as the signed-in Forgejo user.`,
+    inputSchema: inputSchema(watchPrSchema),
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+  };
   const catalogTools = mcpCatalog(config, user.scopes).map((definition) => {
     const shape = Object.fromEntries(
       Object.entries(objectSchema(definition.input).shape).filter(
@@ -139,22 +193,70 @@ export function createMcpServer(
       },
     })),
   ];
-  server.setRequestHandler("tools/list", async () => ({
-    tools: tools.map(({ tool }) => tool),
+  server.setRequestHandler("tools/list", async (_request, ctx) => ({
+    tools: [...tools.map(({ tool }) => tool), ...(tasks && declaresTasks(ctx) ? [watchTool] : [])],
   }));
-  server.setRequestHandler("tools/call", async (request) => {
+  /** Re-evaluates a working watch with the caller's current Forgejo token. */
+  const pollWatch = async (task: TaskRecord): Promise<TaskProgress> => {
+    const payload = task.payload as WatchPayload;
+    try {
+      const observed = await observeWatch(await connected(), payload, payload.sha, {
+        createdAt: task.createdAt,
+        deadline: task.deadline,
+        now: Date.now(),
+      });
+      if ("error" in observed)
+        // Only a definitive answer ends the watch; anything else is retried on the next poll.
+        return observed.error.error?.code === "repository.not_found"
+          ? { status: "completed", result: watchError(observed.error) }
+          : {
+              status: "working",
+              statusMessage: observed.error.error?.message ?? "Forgejo request failed",
+            };
+      return observed.evaluation.terminal
+        ? { status: "completed", result: watchResult(observed.evaluation.result) }
+        : { status: "working", statusMessage: observed.evaluation.statusMessage };
+    } catch {
+      return { status: "working", statusMessage: "Could not reach Forgejo; retrying" };
+    }
+  };
+  if (tasks) registerTaskHandlers(server, tasks, owner, pollWatch);
+  server.setRequestHandler("tools/call", async (request, ctx) => {
+    if (tasks && request.params.name === watchPrName) {
+      if (!declaresTasks(ctx)) throw tasksRequired();
+      const parsed = watchPrSchema.safeParse(request.params.arguments ?? {});
+      if (!parsed.success)
+        return { content: [{ type: "text", text: "Invalid tool arguments" }], isError: true };
+      try {
+        const now = Date.now(),
+          deadline = now + parsed.data.timeoutMinutes * minute;
+        const observed = await observeWatch(await connected(), parsed.data, undefined, {
+          createdAt: now,
+          deadline,
+          now,
+        });
+        if ("error" in observed) return watchError(observed.error);
+        if (observed.evaluation.terminal) return watchResult(observed.evaluation.result);
+        const task = tasks.create(owner, {
+          payload: { ...parsed.data, sha: observed.sha } satisfies WatchPayload,
+          deadline,
+          ttlMs: (parsed.data.timeoutMinutes + retentionMinutes) * minute,
+          now,
+        });
+        // The SDK passes a handler's non-complete resultType through on tools/call.
+        return createTaskResult(task) as unknown as CallToolResult;
+      } catch {
+        return failedRequest;
+      }
+    }
     const entry = tools.find(({ tool }) => tool.name === request.params.name);
     if (!entry)
       return { content: [{ type: "text", text: "Unknown or unauthorized tool" }], isError: true };
     const parsed = entry.schema.safeParse(request.params.arguments ?? {});
     if (!parsed.success)
       return { content: [{ type: "text", text: "Invalid tool arguments" }], isError: true };
-    client ??= connect({ host: config.forgejoHost, token: user.forgejoToken, signal });
     try {
-      const connected = await client;
-      if (connected.profile.identity?.id !== user.identity.id)
-        throw new Error("OAuth identity changed");
-      const outcome = await entry.run(connected, parsed.data);
+      const outcome = await entry.run(await connected(), parsed.data);
       for (const step of outcome.next_steps) {
         if (step.action === "approve") {
           step.grant = `${step.grant}.${approvalMac(step.grant, user, config.encryptionKey)}`;
@@ -168,15 +270,7 @@ export function createMcpServer(
         isError: outcome.status === "error",
       };
     } catch {
-      return {
-        content: [
-          {
-            type: "text",
-            text: "Forgejo request failed; reconnect if your authorization has expired.",
-          },
-        ],
-        isError: true,
-      };
+      return failedRequest;
     }
   });
   return server;
