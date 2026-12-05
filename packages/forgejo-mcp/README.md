@@ -52,15 +52,16 @@ status yet counts as pending. When the base branch has no status check protectio
 `requiredOnly` answers `success` at once with `required: []` and every status listed; when
 checks are enforced with no listed contexts, Forgejo requires every status, so every status is
 considered. Without `failFast` the watch waits for every considered check to finish; with it,
-the first considered `failure` or `error` completes it. Optional checks appear in `checks` but never in `failed` or `pending`.
+the first considered `failure` or `error` completes it. Optional checks appear in `checks` but
+never in `failed` or `pending`.
 
 The completed result's `structuredContent` is `{ outcome, sha, superseded_by?, failFast,
 requiredOnly, required, checks, failed, pending }`. `outcome` is one of `success`, `failure`,
 `superseded`, `no_checks` or `timeout`; `checks` lists every status with `context`, `state`,
 `description` and `target_url`; `failed` holds the `failure` and `error` contexts, and `pending`
-the unfinished ones. A red CI is a completed result
-with `isError: false`; `isError: true` means a tool problem such as an unknown pull request or
-invalid input. `tasks/cancel` marks a working task cancelled.
+the unfinished ones. A red CI is a completed result with `isError: false`; `isError: true` means
+a tool problem such as an unknown pull request or invalid input.
+`tasks/cancel` marks a working task cancelled.
 
 Tasks live in an encrypted `ci_tasks` table of the OAuth database, so they survive restarts. Each
 task belongs to the Forgejo identity and OAuth client that created it, so it keeps working across

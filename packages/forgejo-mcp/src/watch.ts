@@ -64,17 +64,25 @@ export async function observeWatch(
   if (!Array.isArray(statuses)) return { error: statuses };
   // Forgejo holds a merge on every status when checks are enforced without listed contexts.
   const everyStatus = required === "all";
+  const evaluation = evaluateCi({
+    statuses: statuses.map(check),
+    required: everyStatus ? [] : required,
+    failFast: input.failFast,
+    requiredOnly: input.requiredOnly && !everyStatus,
+    pinnedSha: sha,
+    headSha,
+    ...times,
+  });
+  // The result echoes the caller's flag, whatever the evaluator was told.
+  const echo = <T extends { requiredOnly: boolean }>(value: T): T => ({
+    ...value,
+    requiredOnly: input.requiredOnly,
+  });
   return {
     sha,
-    evaluation: evaluateCi({
-      statuses: statuses.map(check),
-      required: everyStatus ? [] : required,
-      failFast: input.failFast,
-      requiredOnly: input.requiredOnly && !everyStatus,
-      pinnedSha: sha,
-      headSha,
-      ...times,
-    }),
+    evaluation: evaluation.terminal
+      ? { ...evaluation, result: echo(evaluation.result) }
+      : { ...evaluation, snapshot: echo(evaluation.snapshot) },
   };
 }
 
@@ -82,7 +90,7 @@ export async function observeWatch(
 const statusPageSize = 50;
 const maxStatusPages = 20;
 
-/** Every status of the commit, paged until a page adds no new context. */
+/** Every status of the commit, paged until a short page or a page that adds no new context. */
 async function combinedStatuses(
   client: ForgejoClient,
   input: WatchInput,
@@ -97,9 +105,10 @@ async function combinedStatuses(
     );
     if (combined.outcome.status === "error") return combined.outcome;
     const before = byContext.size;
-    for (const status of array(field(combined.body, "statuses")))
+    const statuses = array(field(combined.body, "statuses"));
+    for (const status of statuses)
       if (!byContext.has(field(status, "context"))) byContext.set(field(status, "context"), status);
-    if (byContext.size === before) break;
+    if (statuses.length < statusPageSize || byContext.size === before) break;
   }
   return [...byContext.values()];
 }

@@ -1382,7 +1382,11 @@ test("watch_pr requiredOnly considers every status when checks are enforced with
       tasksCapability,
     )
   ).body.result;
-  expect(result.structuredContent).toMatchObject({ outcome: "failure", failed: ["lint"] });
+  expect(result.structuredContent).toMatchObject({
+    outcome: "failure",
+    failed: ["lint"],
+    requiredOnly: true,
+  });
 });
 
 test("watch_pr reads every page of a commit's statuses", async () => {
