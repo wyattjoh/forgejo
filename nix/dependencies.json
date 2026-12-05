@@ -1,5 +1,5 @@
 {
-  "lockHash": "70c9e399458de8c47a09ae9d117847fa1ab1f67d5ce11bb886669dd4363600fd",
+  "lockHash": "bf2ddfee5b5519f5ee888a05cdfee8bd1ab9d659098e32f5c1c870ff3e8fad8e",
   "workspaces": [
     {
       "path": "packages/forgejo",
@@ -57,8 +57,8 @@
     },
     {
       "location": "jose",
-      "url": "https://registry.npmjs.org/jose/-/jose-6.2.19.tgz",
-      "hash": "sha512-NnThKzdK4dJTUQOBoMB0bF3Xmw4EtbFTo4xzeLaoBwcuOdBVDQcKB3/86DUTWjVMXkZOdaqZVo2OU6DllhS+9Q=="
+      "url": "https://registry.npmjs.org/jose/-/jose-6.3.0.tgz",
+      "hash": "sha512-LlJZRLi7aBKfJWPFaikQ28HrxWWDU6a0j6zW0L/N+4rpZ5zdTWuf6QlBwGlsJufZuh/rajqt1Hx4JIZ6LaSqFg=="
     },
     {
       "location": "sisteransi",
