@@ -290,7 +290,11 @@ function fixture(settings: Partial<McpConfig> = {}, databasePath = ":memory:") {
         return Response.json({ error: state.exchangeError }, { status: 400 });
       if (state.revoked.has(subject))
         return Response.json(
-          { error: "invalid_grant", error_description: "subject token rejected" },
+          {
+            error: "invalid_request",
+            error_reason: "subject_token_invalid",
+            error_description: "subject token rejected",
+          },
           { status: 400 },
         );
       // The jwt policy: Clerk issuer and keys, at+jwt, and the MCP resource as audience.
@@ -302,7 +306,11 @@ function fixture(settings: Partial<McpConfig> = {}, databasePath = ":memory:") {
       const user = users[String(payload.sub)];
       if (!user)
         return Response.json(
-          { error: "invalid_grant", error_description: "linked active user required" },
+          {
+            error: "invalid_request",
+            error_reason: "subject_not_linked",
+            error_description: "linked active user required",
+          },
           { status: 400 },
         );
       const requested = body.get("scope")!.split(" ");
@@ -681,14 +689,33 @@ test("Forgejo exchange failures map to re-authorization, step-up, denial or an o
   const refused = await f.rpcResponse(await mint({ scope: "forgejo:read" }), "tools/list");
   expect(refused.status).toBe(403);
   expect(refused.headers.get("www-authenticate")).toStartWith('Bearer error="insufficient_scope"');
-  // A misconfigured caller, source or resource is an outage, not the client's to fix.
-  for (const error of ["server_error", "unauthorized_client", "invalid_target", "invalid_client"]) {
-    f.state.exchangeError = error;
-    const outage = await f.rpcResponse(await mint(), "tools/list");
-    expect(outage.status).toBe(500);
-    expect(outage.headers.get("www-authenticate")).toBeNull();
-  }
   f.state.exchangeError = undefined;
+  // Only status, error and error_reason classify a failure; error_description is human text.
+  const cases: [Record<string, string>, number, string | null][] = [
+    [{ error: "invalid_request", error_reason: "subject_token_invalid" }, 401, "invalid_token"],
+    [{ error: "invalid_request", error_reason: "subject_token_expiring" }, 401, "invalid_token"],
+    [{ error: "invalid_request", error_reason: "subject_not_linked" }, 403, null],
+    // A misconfigured caller, source or resource is an outage, not the client's to fix.
+    [{ error: "server_error" }, 500, null],
+    [{ error: "unauthorized_client" }, 500, null],
+    [{ error: "invalid_target" }, 500, null],
+    [{ error: "invalid_client" }, 500, null],
+    // Unrecognised reasons and codes, including the pre-RFC 8693 invalid_grant, are outages.
+    [{ error: "invalid_request", error_reason: "subject_token_unheard_of" }, 500, null],
+    [{ error: "invalid_request" }, 500, null],
+    [{ error: "invalid_grant", error_reason: "subject_token_invalid" }, 500, null],
+    [{ error: "invalid_grant", error_description: "linked active user required" }, 500, null],
+    [{ error: "invalid_request", error_description: "linked active user required" }, 500, null],
+  ];
+  for (const [body, status, challenge] of cases) {
+    f.state.exchangeReply = () => Response.json(body, { status: 400 });
+    const response = await f.rpcResponse(await mint(), "tools/list");
+    expect({ body, status: response.status }).toEqual({ body, status });
+    const header = response.headers.get("www-authenticate");
+    if (challenge) expect(header).toStartWith(`Bearer error="${challenge}"`);
+    else expect(header).toBeNull();
+  }
+  f.state.exchangeReply = undefined;
   // Lifetimes beyond the five-minute policy cap, or missing, break the contract.
   for (const expiresIn of [301, 0, "300", undefined]) {
     f.state.expiresIn = expiresIn;

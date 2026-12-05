@@ -333,15 +333,17 @@ export class ClerkAuth implements McpAuth {
           retryAfter && /^\d{1,6}$/.test(retryAfter) ? retryAfter : undefined,
         );
       }
-      // Forgejo accepted the Clerk token's shape but has no active user linked to its subject;
-      // re-authorizing with Clerk cannot fix that.
-      if (
-        body?.error === "invalid_grant" &&
-        body.error_description === "linked active user required"
-      )
-        throw new AuthFailure("forbidden");
-      // A revoked or expired subject token is the client's problem; re-authorizing fixes it.
-      if (body?.error === "invalid_grant") throw new AuthFailure("invalid_token");
+      // RFC 8693 §2.2.2 subject-token failures; error_reason, never error_description, says why.
+      if (body?.error === "invalid_request") {
+        // A revoked, expired or expiring subject token is the client's problem; re-authorizing fixes it.
+        if (
+          body.error_reason === "subject_token_invalid" ||
+          body.error_reason === "subject_token_expiring"
+        )
+          throw new AuthFailure("invalid_token");
+        // No active Forgejo user is linked to the subject; re-authorizing with Clerk cannot fix that.
+        if (body.error_reason === "subject_not_linked") throw new AuthFailure("forbidden");
+      }
       if (body?.error === "invalid_scope")
         throw new AuthFailure("insufficient_scope", this.union(verified.scopes, requested));
       throw new AuthFailure("unavailable");
