@@ -97,6 +97,10 @@ function ciFixture() {
     base: "main",
     /** Fails every CI read, as an unreachable or erroring Forgejo would. */
     down: false,
+    /** The base branch's protection as Forgejo reports it on the branch; undefined is unprotected. */
+    protection: undefined as
+      | { enable_status_check: boolean; status_check_contexts: string[] }
+      | undefined,
     statuses: {} as Record<
       string,
       { context: string; status: string; description?: string; target_url?: string }[]
@@ -115,6 +119,15 @@ function ciFixture() {
         html_url: "https://forgejo.example/alice/demo/pulls/7",
         head: { ref: "feature", sha: ci.head },
         base: { ref: ci.base, sha: "base-sha" },
+      });
+    if (url.pathname === `${base}/branches/${ci.base}`)
+      return Response.json({
+        name: ci.base,
+        commit: { id: "base-sha" },
+        protected: Boolean(ci.protection),
+        enable_status_check: false,
+        status_check_contexts: [],
+        ...ci.protection,
       });
     if (url.pathname === `${base}/pulls/404`)
       return Response.json({ message: "pull request not found" }, { status: 404 });
@@ -1225,4 +1238,127 @@ test("tasks stop resolving once their ttl passes and the maintenance prune delet
   // Back before the expiry, only a deleted row can still be unknown.
   expect((await get(token, short)).body.error.code).toBe(-32602);
   expect((await get(token, long)).body.result.status).toBe("working");
+});
+
+test("watch_pr failFast ends a task on the first failing check", async () => {
+  const f = fixture({ readOnly: true }),
+    { tokens } = await f.login("forgejo:read");
+  f.ci.statuses.c0ffee1 = [
+    { context: "build", status: "pending" },
+    { context: "test", status: "pending" },
+  ];
+  const created = await f.modern(
+    tokens.access_token,
+    "tools/call",
+    { name: "watch_pr", arguments: { repo: "alice/demo", pr: 7, failFast: true } },
+    tasksCapability,
+  );
+  const { taskId } = created.body.result;
+  expect(created.body.result.status).toBe("working");
+  f.ci.statuses.c0ffee1 = [
+    { context: "build", status: "error" },
+    { context: "test", status: "pending" },
+  ];
+  const completed = (await f.modern(tokens.access_token, "tasks/get", { taskId }, tasksCapability))
+    .body.result;
+  expect(completed.status).toBe("completed");
+  expect(completed.result.structuredContent).toMatchObject({
+    outcome: "failure",
+    failFast: true,
+    failed: ["build"],
+    pending: ["test"],
+  });
+});
+
+test("watch_pr requiredOnly considers only the base branch's required checks", async () => {
+  const f = fixture({ readOnly: true }),
+    { tokens } = await f.login("forgejo:read");
+  f.ci.base = "release/1.x";
+  f.ci.protection = { enable_status_check: true, status_check_contexts: ["ci/*", "deploy"] };
+  f.ci.statuses.c0ffee1 = [
+    { context: "ci/build", status: "pending" },
+    { context: "lint", status: "failure" },
+  ];
+  const arguments_ = { repo: "alice/demo", pr: 7, requiredOnly: true, failFast: true };
+  const created = await f.modern(
+    tokens.access_token,
+    "tools/call",
+    { name: "watch_pr", arguments: arguments_ },
+    tasksCapability,
+  );
+  const { taskId } = created.body.result;
+  expect(created.body.result.status).toBe("working");
+  const get = async () =>
+    (await f.modern(tokens.access_token, "tasks/get", { taskId }, tasksCapability)).body.result;
+  const working = await get();
+  expect(working.status).toBe("working");
+  expect(working.statusMessage).toBe(
+    "0 of 2 checks finished on c0ffee1; pending: ci/build, deploy",
+  );
+
+  f.ci.statuses.c0ffee1 = [
+    { context: "ci/build", status: "success" },
+    { context: "lint", status: "failure" },
+    { context: "deploy", status: "warning" },
+  ];
+  const completed = await get();
+  expect(completed.status).toBe("completed");
+  expect(completed.result.structuredContent).toEqual({
+    outcome: "success",
+    sha: "c0ffee1",
+    failFast: true,
+    requiredOnly: true,
+    required: ["ci/*", "deploy"],
+    checks: [
+      { context: "ci/build", state: "success", description: null, target_url: null },
+      { context: "lint", state: "failure", description: null, target_url: null },
+      { context: "deploy", state: "warning", description: null, target_url: null },
+    ],
+    failed: [],
+    pending: [],
+  });
+});
+
+test("watch_pr requiredOnly answers success at once when the base branch requires nothing", async () => {
+  const f = fixture({ readOnly: true }),
+    { tokens } = await f.login("forgejo:read");
+  f.ci.statuses.c0ffee1 = [
+    { context: "build", status: "pending" },
+    { context: "lint", status: "failure" },
+  ];
+  const call = async () =>
+    (
+      await f.modern(
+        tokens.access_token,
+        "tools/call",
+        { name: "watch_pr", arguments: { repo: "alice/demo", pr: 7, requiredOnly: true } },
+        tasksCapability,
+      )
+    ).body.result;
+  const expected = {
+    outcome: "success",
+    sha: "c0ffee1",
+    failFast: false,
+    requiredOnly: true,
+    required: [],
+    checks: [
+      { context: "build", state: "pending", description: null, target_url: null },
+      { context: "lint", state: "failure", description: null, target_url: null },
+    ],
+    failed: [],
+    pending: [],
+  };
+  // Unprotected, then protected with status checks switched off despite listed contexts.
+  for (const protection of [
+    undefined,
+    { enable_status_check: false, status_check_contexts: ["build"] },
+    { enable_status_check: true, status_check_contexts: [] },
+  ]) {
+    f.ci.protection = protection;
+    const direct = await call();
+    expect(direct.resultType).toBe("complete");
+    expect(direct.taskId).toBeUndefined();
+    expect(direct.isError).toBe(false);
+    expect(direct.structuredContent).toEqual(expected);
+  }
 });

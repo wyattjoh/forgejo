@@ -50,7 +50,48 @@ const isPending = (check: CiCheck) => check.state === "pending";
 
 /** The checks that decide the outcome; every status is listed in `checks` regardless. */
 function considered(input: CiInput): CiCheck[] {
-  return input.statuses;
+  if (!input.requiredOnly) return input.statuses;
+  const patterns = input.required.map((context) => ({ context, matcher: glob(context) }));
+  const matched = input.statuses.filter((check) =>
+    patterns.some(({ matcher }) => matcher.test(check.context)),
+  );
+  // Forgejo holds a merge as pending while a required context has no status yet.
+  const missing = patterns
+    .filter(({ matcher }) => !input.statuses.some((check) => matcher.test(check.context)))
+    .map(({ context }) => ({ context, state: "pending", description: null, target_url: null }));
+  return [...matched, ...missing];
+}
+
+/** Forgejo compiles required contexts as globs: `*`, `?`, `[...]`, `[!...]`, `{a,b}` and `\\` escapes. */
+function glob(pattern: string): RegExp {
+  let source = "";
+  let braces = 0;
+  for (let index = 0; index < pattern.length; index++) {
+    const char = pattern[index]!;
+    if (char === "\\" && index + 1 < pattern.length) source += RegExp.escape(pattern[++index]!);
+    else if (char === "*") source += ".*";
+    else if (char === "?") source += ".";
+    else if (char === "{") {
+      braces++;
+      source += "(?:";
+    } else if (char === "}" && braces) {
+      braces--;
+      source += ")";
+    } else if (char === "," && braces) source += "|";
+    else if (char === "[" && pattern.indexOf("]", index + 2) !== -1) {
+      const end = pattern.indexOf("]", index + 2);
+      const body = pattern.slice(index + 1, end);
+      const negated = body.startsWith("!");
+      source += `[${negated ? "^" : ""}${(negated ? body.slice(1) : body).replace(/[\\\]^]/g, "\\$&")}]`;
+      index = end;
+    } else source += RegExp.escape(char);
+  }
+  try {
+    return new RegExp(`^${source}$`, "s");
+  } catch {
+    // Forgejo skips a context that does not compile; matching it literally is the closest reading.
+    return new RegExp(`^${RegExp.escape(pattern)}$`);
+  }
 }
 
 /** Rules run in order; the first one that answers ends the watch. */
@@ -59,6 +100,11 @@ const rules: CiRule[] = [
     input.headSha !== input.pinnedSha
       ? { outcome: "superseded", extra: { superseded_by: input.headSha } }
       : undefined,
+  // Nothing is required, so nothing blocks the merge: done, with every status still listed.
+  ({ input }) =>
+    input.requiredOnly && !input.required.length ? { outcome: "success" } : undefined,
+  ({ input, snapshot }) =>
+    input.failFast && snapshot.failed.length ? { outcome: "failure" } : undefined,
   ({ considered, snapshot }) =>
     considered.length && !snapshot.pending.length
       ? { outcome: snapshot.failed.length ? "failure" : "success" }

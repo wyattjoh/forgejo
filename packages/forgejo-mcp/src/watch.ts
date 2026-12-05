@@ -34,7 +34,7 @@ export type WatchTimes = { createdAt: number; deadline: number; now: number };
 export type Observation = { error: CommandOutcome } | { sha: string; evaluation: CiEvaluation };
 
 export const watchPrDescription =
-  "Watch a pull request's CI on its current head commit. Answers as an MCP task that completes when every status check has finished, or directly when CI has already finished. A red CI is a normal result with outcome failure. A push to the pull request ends the watch as superseded, no status within min(10, timeoutMinutes) minutes as no_checks, and the deadline as timeout";
+  "Watch a pull request's CI on its current head commit. Answers as an MCP task that completes when every considered status check has finished (all statuses, or only the base branch's required contexts with requiredOnly; with failFast, on the first failure or error), or directly when CI has already finished. A red CI is a normal result with outcome failure. requiredOnly with nothing required succeeds at once. A push to the pull request ends the watch as superseded, no status within min(10, timeoutMinutes) minutes as no_checks, and the deadline as timeout";
 
 /** Reads the pull request and the pinned commit's combined status once, then evaluates it. */
 export async function observeWatch(
@@ -59,6 +59,8 @@ export async function observeWatch(
       ),
     };
   const sha = pinned ?? headSha;
+  const required = input.requiredOnly ? await requiredContexts(client, input, pull.body) : [];
+  if (!Array.isArray(required)) return { error: required };
   const combined = await get(
     client,
     command,
@@ -69,7 +71,7 @@ export async function observeWatch(
     sha,
     evaluation: evaluateCi({
       statuses: array(field(combined.body, "statuses")).map(check),
-      required: [],
+      required,
       failFast: input.failFast,
       requiredOnly: input.requiredOnly,
       pinnedSha: sha,
@@ -91,6 +93,29 @@ export function unobservedTimeout(payload: WatchPayload): CiResult {
     failed: [],
     pending: [],
   };
+}
+
+/**
+ * The base branch's required status contexts, read from the branch so any repository reader
+ * gets the protection rule Forgejo itself applies (the branch_protections API needs admin).
+ */
+async function requiredContexts(
+  client: ForgejoClient,
+  input: WatchInput,
+  pull: unknown,
+): Promise<string[] | CommandOutcome> {
+  const base = field(field(pull, "base"), "ref");
+  if (typeof base !== "string" || !base) return [];
+  const branch = await get(
+    client,
+    command,
+    `${repoPath(input.repo)}/branches/${base.split("/").map(encodeURIComponent).join("/")}`,
+  );
+  if (branch.outcome.status === "error") return branch.outcome;
+  if (field(branch.body, "enable_status_check") !== true) return [];
+  return array(field(branch.body, "status_check_contexts")).filter(
+    (context): context is string => typeof context === "string" && context !== "",
+  );
 }
 
 /** A finished watch, CI failure included, is a successful tool call. */
