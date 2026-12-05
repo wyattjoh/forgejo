@@ -216,7 +216,6 @@ function fixture(settings: Partial<McpConfig> = {}, databasePath = ":memory:") {
     jwksFetches: 0,
     jwksDown: false,
     exchangeDelay: 0,
-    exchangeError: undefined as string | undefined,
     exchangeReply: undefined as (() => Response) | undefined,
     expiresIn: 300 as unknown,
     exchangeBodies: [] as URLSearchParams[],
@@ -297,8 +296,6 @@ function fixture(settings: Partial<McpConfig> = {}, databasePath = ":memory:") {
       expect(body.get("resource")).toBe(forgejoResource);
       const subject = body.get("subject_token")!;
       if (state.exchangeReply) return state.exchangeReply();
-      if (state.exchangeError)
-        return Response.json({ error: state.exchangeError }, { status: 400 });
       if (state.revoked.has(subject))
         return Response.json(
           {
@@ -727,11 +724,11 @@ test("Forgejo exchange failures map to re-authorization, step-up, denial or an o
   expect(response.status).toBe(401);
   expect(response.headers.get("www-authenticate")).toStartWith('Bearer error="invalid_token"');
   // Forgejo refuses a scope set its exchange policy does not permit.
-  f.state.exchangeError = "invalid_scope";
+  f.state.exchangeReply = () => Response.json({ error: "invalid_scope" }, { status: 400 });
   const refused = await f.rpcResponse(await mint({ scope: "forgejo:read" }), "tools/list");
   expect(refused.status).toBe(403);
   expect(refused.headers.get("www-authenticate")).toStartWith('Bearer error="insufficient_scope"');
-  f.state.exchangeError = undefined;
+  f.state.exchangeReply = undefined;
   // Only status, error and error_reason classify a failure; error_description is human text.
   const cases: [Record<string, string>, number, string | null][] = [
     [{ error: "invalid_request", error_reason: "subject_token_invalid" }, 401, "invalid_token"],
@@ -789,12 +786,14 @@ test("a Forgejo or issuer outage at the exchange is retryable and never a challe
   expect((await f.rpcResponse(await mint(), "tools/list")).status).toBe(200);
 });
 
-test("a JWKS outage is a server error, not a challenge", async () => {
+test("a Clerk JWKS outage is retryable and never a challenge", async () => {
   const f = fixture();
   f.state.jwksDown = true;
   const response = await f.rpcResponse(await mint(), "tools/list");
-  expect(response.status).toBe(500);
+  expect(response.status).toBe(503);
+  expect(response.headers.get("retry-after")).toBe("30");
   expect(response.headers.get("www-authenticate")).toBeNull();
+  expect(await response.json()).toEqual({ error: "temporarily_unavailable" });
 });
 
 test("users outside the allowlist or without a linked Forgejo account are denied without a challenge", async () => {

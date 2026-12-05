@@ -16,6 +16,25 @@ Save the caller's client ID and secret as `FORGEJO_EXCHANGE_CLIENT_ID` and
 `FORGEJO_EXCHANGE_CLIENT_SECRET`, and the auth source name as `FORGEJO_EXCHANGE_SOURCE`, in `.env`
 or your deployment's secret store. No credentials are committed to this workspace.
 
+### Exchange errors
+
+The exchange needs the revision of the token-exchange patch that adds `error_reason`. It answers subject-token
+failures with RFC 8693's `invalid_request` plus a machine-readable `error_reason`, and
+server-side outages with 503 `temporarily_unavailable`. The server classifies each response by
+its status, `error` and `error_reason` only, never by `error_description`:
+
+| Forgejo answers                                                                                         | `error_reason`                                    | The MCP client gets                                                      |
+| ------------------------------------------------------------------------------------------------------- | ------------------------------------------------- | ------------------------------------------------------------------------ |
+| 400 `invalid_request`                                                                                   | `subject_token_invalid`, `subject_token_expiring` | 401 `invalid_token` challenge; re-authorize with Clerk                   |
+| 400 `invalid_request`                                                                                   | `subject_not_linked`                              | plain 403 `access_denied`; link the Clerk account in Forgejo             |
+| 400 `invalid_scope`                                                                                     | none                                              | 403 `insufficient_scope` naming the scopes to request                    |
+| 503 `temporarily_unavailable`, or any 5xx                                                               | `issuer_unavailable`, `source_unavailable`        | 503 `temporarily_unavailable` with Forgejo's `Retry-After`, no challenge |
+| `invalid_client`, `unauthorized_client`, `invalid_target`, `invalid_grant`, or any other code or reason | any                                               | 500 `server_error`, no challenge; check the caller, policy and source    |
+
+`source_unavailable` covers a missing, disabled or misconfigured authentication source or
+policy, so fix the Forgejo configuration rather than waiting it out. A Clerk JWKS outage at this
+server is also answered 503 `temporarily_unavailable` with `Retry-After: 30`.
+
 Forgejo verifies Clerk tokens offline, so revoking a token or signing a user out in Clerk does
 not stop access until that Clerk token expires, plus up to `max_lifetime` for any token already
 exchanged. Keep Clerk's access-token lifetime short. To cut off a user at once, remove their

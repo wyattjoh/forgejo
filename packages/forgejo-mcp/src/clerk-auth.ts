@@ -29,6 +29,8 @@ const maxExchangedLifetime = 300;
 const cacheMargin = 30_000;
 const clockTolerance = 30;
 const exchangesPerMinute = 60;
+// Seconds a client should wait after a Clerk JWKS outage, matching Forgejo's exchange outages.
+const outageRetryAfter = "30";
 // jose error codes that describe the presented token; every other failure is an outage.
 const tokenErrors = new Set([
   errors.JWTClaimValidationFailed.code,
@@ -170,7 +172,7 @@ export class ClerkAuth implements McpAuth {
           { status: 429, headers: { ...headers, "Retry-After": "60" } },
         );
       // No challenge: the client's token is fine, so it should retry rather than re-authorize.
-      case "temporarily_unavailable":
+      case "retryable_outage":
         return Response.json(
           { error: "temporarily_unavailable" },
           {
@@ -180,7 +182,7 @@ export class ClerkAuth implements McpAuth {
               : headers,
           },
         );
-      case "unavailable":
+      case "server_error":
         return Response.json({ error: "server_error" }, { status: 500, headers });
     }
   }
@@ -193,10 +195,14 @@ export class ClerkAuth implements McpAuth {
     if (!match) throw new AuthFailure("unauthenticated");
     const verified = await this.verify(match[1]!);
     if (!verified.scopes.includes(readScope))
-      throw new AuthFailure("insufficient_scope", this.union(verified.scopes, [readScope]));
+      throw new AuthFailure("insufficient_scope", {
+        scopes: this.union(verified.scopes, [readScope]),
+      });
     const requested: McpScope[] = options.write ? [readScope, writeScope] : [readScope];
     if (options.write && !verified.scopes.includes(writeScope))
-      throw new AuthFailure("insufficient_scope", this.union(verified.scopes, requested));
+      throw new AuthFailure("insufficient_scope", {
+        scopes: this.union(verified.scopes, requested),
+      });
     const exchanged = await this.exchanged(verified, requested);
     if (
       this.config.allowedUsers.length &&
@@ -233,7 +239,8 @@ export class ClerkAuth implements McpAuth {
     } catch (error) {
       if (error instanceof errors.JOSEError && tokenErrors.has(error.code))
         throw new AuthFailure("invalid_token");
-      throw new AuthFailure("unavailable");
+      // Clerk's JWKS could not be fetched or used; the token may be fine, so retry like Forgejo.
+      throw new AuthFailure("retryable_outage", { retryAfter: outageRetryAfter });
     }
     // jose's tolerance covers nbf but also stretches exp and never checks a future iat,
     // so match Forgejo: iat may lie clockTolerance ahead, exp gets no leeway.
@@ -327,18 +334,16 @@ export class ClerkAuth implements McpAuth {
         }),
       });
     } catch {
-      throw new AuthFailure("unavailable");
+      throw new AuthFailure("server_error");
     }
     const body = (await boundedJson(response)) as Record<string, unknown> | undefined;
     if (!response.ok) {
       // Forgejo, or its issuer or authentication source, is down; nothing the client holds is wrong.
       if (response.status >= 500 || body?.error === "temporarily_unavailable") {
         const retryAfter = response.headers.get("retry-after");
-        throw new AuthFailure(
-          "temporarily_unavailable",
-          [],
-          retryAfter && /^\d{1,6}$/.test(retryAfter) ? retryAfter : undefined,
-        );
+        throw new AuthFailure("retryable_outage", {
+          retryAfter: retryAfter && /^\d{1,6}$/.test(retryAfter) ? retryAfter : undefined,
+        });
       }
       // RFC 8693 §2.2.2 subject-token failures; error_reason, never error_description, says why.
       if (body?.error === "invalid_request") {
@@ -352,8 +357,10 @@ export class ClerkAuth implements McpAuth {
         if (body.error_reason === "subject_not_linked") throw new AuthFailure("forbidden");
       }
       if (body?.error === "invalid_scope")
-        throw new AuthFailure("insufficient_scope", this.union(verified.scopes, requested));
-      throw new AuthFailure("unavailable");
+        throw new AuthFailure("insufficient_scope", {
+          scopes: this.union(verified.scopes, requested),
+        });
+      throw new AuthFailure("server_error");
     }
     const expiresIn = body?.expires_in;
     if (
@@ -368,7 +375,7 @@ export class ClerkAuth implements McpAuth {
       expiresIn <= 0 ||
       expiresIn > maxExchangedLifetime
     )
-      throw new AuthFailure("unavailable");
+      throw new AuthFailure("server_error");
     const identity = await this.identity(body.access_token);
     const subjectExpiry = (verified.payload.exp ?? 0) * 1000;
     return {
@@ -387,7 +394,7 @@ export class ClerkAuth implements McpAuth {
         signal: AbortSignal.timeout(15_000),
       });
     } catch {
-      throw new AuthFailure("unavailable");
+      throw new AuthFailure("server_error");
     }
     if (response.status === 401 || response.status === 403) {
       await response.body?.cancel();
@@ -398,7 +405,7 @@ export class ClerkAuth implements McpAuth {
       ? ((await boundedJson(response)) as { id: unknown; login: unknown } | undefined)
       : (await response.body?.cancel(), undefined);
     if (!user || !/^\d+$/.test(String(user.id)) || typeof user.login !== "string" || !user.login)
-      throw new AuthFailure("unavailable");
+      throw new AuthFailure("server_error");
     return { id: String(user.id), login: user.login };
   }
 }
@@ -414,7 +421,7 @@ async function boundedJson(response: Response): Promise<unknown> {
     size += chunk.value.byteLength;
     if (size > 64 * 1024) {
       await reader.cancel();
-      throw new AuthFailure("unavailable");
+      throw new AuthFailure("server_error");
     }
     chunks.push(chunk.value);
   }

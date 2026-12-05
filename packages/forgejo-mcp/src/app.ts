@@ -143,7 +143,7 @@ export function createApp(
       user = await auth.authenticate(request, { write });
     } catch (error) {
       return respond(
-        auth.challenge(error instanceof AuthFailure ? error : new AuthFailure("unavailable")),
+        auth.challenge(error instanceof AuthFailure ? error : new AuthFailure("server_error")),
       );
     }
     if (request.method !== "POST")

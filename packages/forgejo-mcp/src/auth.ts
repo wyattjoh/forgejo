@@ -28,6 +28,8 @@ export type AuthenticatedUser = {
 
 /**
  * Why a request could not be authenticated; each kind maps to one HTTP response.
+ * `retryable_outage` is a temporary upstream outage the client should retry; `server_error` is a
+ * failure retrying will not fix, such as a misconfiguration or a broken upstream contract.
  */
 export type AuthFailureKind =
   | "unauthenticated"
@@ -35,20 +37,24 @@ export type AuthFailureKind =
   | "insufficient_scope"
   | "forbidden"
   | "rate_limited"
-  | "temporarily_unavailable"
-  | "unavailable";
+  | "retryable_outage"
+  | "server_error";
 
 /**
  * A classified authentication failure. `scopes` lists the scopes a step-up must request;
- * `retryAfter` is the upstream delay in seconds before a temporary outage is worth retrying.
+ * `retryAfter` is the upstream delay in seconds before a retryable outage is worth retrying.
  */
 export class AuthFailure extends Error {
+  readonly scopes: string[];
+  readonly retryAfter?: string | undefined;
+
   constructor(
     readonly kind: AuthFailureKind,
-    readonly scopes: string[] = [],
-    readonly retryAfter?: string,
+    options: { scopes?: string[]; retryAfter?: string | undefined } = {},
   ) {
     super(kind);
+    this.scopes = options.scopes ?? [];
+    this.retryAfter = options.retryAfter;
   }
 }
 
