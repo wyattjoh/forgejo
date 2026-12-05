@@ -215,6 +215,7 @@ function fixture(settings: Partial<McpConfig> = {}, databasePath = ":memory:") {
     jwksDown: false,
     exchangeDelay: 0,
     exchangeError: undefined as string | undefined,
+    exchangeReply: undefined as (() => Response) | undefined,
     expiresIn: 300 as unknown,
     exchangeBodies: [] as URLSearchParams[],
     issued: new Map<string, { user: { id: number; login: string }; scopes: string[] }>(),
@@ -284,6 +285,7 @@ function fixture(settings: Partial<McpConfig> = {}, databasePath = ":memory:") {
       );
       expect(body.get("resource")).toBe(forgejoResource);
       const subject = body.get("subject_token")!;
+      if (state.exchangeReply) return state.exchangeReply();
       if (state.exchangeError)
         return Response.json({ error: state.exchangeError }, { status: 400 });
       if (state.revoked.has(subject))
@@ -692,6 +694,30 @@ test("Forgejo exchange failures map to re-authorization, step-up, denial or an o
     f.state.expiresIn = expiresIn;
     expect((await f.rpcResponse(await mint(), "tools/list")).status).toBe(500);
   }
+});
+
+test("a Forgejo or issuer outage at the exchange is retryable and never a challenge", async () => {
+  const f = fixture();
+  for (const reason of ["issuer_unavailable", "source_unavailable"]) {
+    f.state.exchangeReply = () =>
+      Response.json(
+        { error: "temporarily_unavailable", error_reason: reason },
+        { status: 503, headers: { "Retry-After": "30" } },
+      );
+    const outage = await f.rpcResponse(await mint(), "tools/list");
+    expect(outage.status).toBe(503);
+    expect(outage.headers.get("retry-after")).toBe("30");
+    expect(outage.headers.get("www-authenticate")).toBeNull();
+    expect(await outage.json()).toEqual({ error: "temporarily_unavailable" });
+  }
+  // A proxy in front of Forgejo answering 5xx without an OAuth body is the same outage.
+  f.state.exchangeReply = () => new Response("Bad Gateway", { status: 502 });
+  const gateway = await f.rpcResponse(await mint(), "tools/list");
+  expect(gateway.status).toBe(503);
+  expect(gateway.headers.get("retry-after")).toBeNull();
+  expect(gateway.headers.get("www-authenticate")).toBeNull();
+  f.state.exchangeReply = undefined;
+  expect((await f.rpcResponse(await mint(), "tools/list")).status).toBe(200);
 });
 
 test("a JWKS outage is a server error, not a challenge", async () => {

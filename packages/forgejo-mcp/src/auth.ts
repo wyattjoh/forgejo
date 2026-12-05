@@ -35,15 +35,18 @@ export type AuthFailureKind =
   | "insufficient_scope"
   | "forbidden"
   | "rate_limited"
+  | "temporarily_unavailable"
   | "unavailable";
 
 /**
- * A classified authentication failure. `scopes` lists the scopes a step-up must request.
+ * A classified authentication failure. `scopes` lists the scopes a step-up must request;
+ * `retryAfter` is the upstream delay in seconds before a temporary outage is worth retrying.
  */
 export class AuthFailure extends Error {
   constructor(
     readonly kind: AuthFailureKind,
     readonly scopes: string[] = [],
+    readonly retryAfter?: string,
   ) {
     super(kind);
   }

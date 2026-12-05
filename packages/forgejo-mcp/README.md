@@ -32,7 +32,9 @@ linked in Forgejo.
 
 Responses: no token, 401 with a `resource_metadata` and `scope` challenge; an invalid or expired
 token, 401 `invalid_token`; a missing scope, 403 `insufficient_scope` naming the scopes to request;
-a user who is not allowed or not linked, a plain 403; a JWKS or Forgejo exchange outage, 500.
+a user who is not allowed or not linked, a plain 403; a Forgejo exchange answering 5xx or
+`temporarily_unavailable` (including an issuer or source outage behind it), 503 with Forgejo's
+`Retry-After` and no challenge; a JWKS outage or a misconfigured exchange, 500.
 See the [deployment guide](../../docs/mcp-deployment.md) for the offline revocation window.
 
 Read tools need `forgejo:read`. Mutation tools are listed only when `MCP_READ_ONLY=false`. Calling

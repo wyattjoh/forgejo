@@ -166,6 +166,17 @@ export class ClerkAuth implements McpAuth {
           { error: "rate_limited" },
           { status: 429, headers: { ...headers, "Retry-After": "60" } },
         );
+      // No challenge: the client's token is fine, so it should retry rather than re-authorize.
+      case "temporarily_unavailable":
+        return Response.json(
+          { error: "temporarily_unavailable" },
+          {
+            status: 503,
+            headers: failure.retryAfter
+              ? { ...headers, "Retry-After": failure.retryAfter }
+              : headers,
+          },
+        );
       case "unavailable":
         return Response.json({ error: "server_error" }, { status: 500, headers });
     }
@@ -313,6 +324,15 @@ export class ClerkAuth implements McpAuth {
     }
     const body = (await boundedJson(response)) as Record<string, unknown> | undefined;
     if (!response.ok) {
+      // Forgejo, or its issuer or authentication source, is down; nothing the client holds is wrong.
+      if (response.status >= 500 || body?.error === "temporarily_unavailable") {
+        const retryAfter = response.headers.get("retry-after");
+        throw new AuthFailure(
+          "temporarily_unavailable",
+          [],
+          retryAfter && /^\d{1,6}$/.test(retryAfter) ? retryAfter : undefined,
+        );
+      }
       // Forgejo accepted the Clerk token's shape but has no active user linked to its subject;
       // re-authorizing with Clerk cannot fix that.
       if (
