@@ -16,14 +16,14 @@
     },
     "packages/forgejo": {
       "name": "@wyattjoh/forgejo",
-      "version": "0.4.0",
+      "version": "0.5.0",
       "dependencies": {
         "zod": "4.6.7",
       },
     },
     "packages/forgejo-cli": {
       "name": "@wyattjoh/forgejo-cli",
-      "version": "0.4.0",
+      "version": "0.5.0",
       "bin": {
         "forgejo": "./src/main.ts",
       },
@@ -36,7 +36,7 @@
     },
     "packages/forgejo-mcp": {
       "name": "@wyattjoh/forgejo-mcp",
-      "version": "0.4.0",
+      "version": "0.5.0",
       "bin": {
         "forgejo-mcp": "./src/main.ts",
       },
