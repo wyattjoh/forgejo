@@ -235,8 +235,13 @@ export class ClerkAuth implements McpAuth {
         throw new AuthFailure("invalid_token");
       throw new AuthFailure("unavailable");
     }
+    // jose's tolerance covers nbf but also stretches exp and never checks a future iat,
+    // so match Forgejo: iat may lie clockTolerance ahead, exp gets no leeway.
+    const now = this.now() / 1000;
     const clientId = payload.client_id;
     if (
+      payload.exp! <= now ||
+      payload.iat! > now + clockTolerance ||
       typeof payload.sub !== "string" ||
       !payload.sub ||
       typeof clientId !== "string" ||

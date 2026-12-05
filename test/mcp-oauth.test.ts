@@ -76,6 +76,8 @@ type MintOptions = {
   iss?: string;
   typ?: string;
   exp?: number;
+  iat?: number;
+  nbf?: number;
   clientId?: string;
   key?: CryptoKey;
 };
@@ -90,8 +92,8 @@ function mint(options: MintOptions = {}): Promise<string> {
     .setIssuer(options.iss ?? fapi)
     .setAudience(options.aud ?? resource)
     .setSubject(options.sub ?? "user_alice")
-    .setIssuedAt(now)
-    .setNotBefore(now - 10)
+    .setIssuedAt(options.iat ?? now)
+    .setNotBefore(options.nbf ?? now - 10)
     .setExpirationTime(options.exp ?? now + 600)
     .setJti(randomBytes(8).toString("hex"))
     .sign(options.key ?? keys.privateKey);
@@ -306,11 +308,13 @@ function fixture(settings: Partial<McpConfig> = {}, databasePath = ":memory:") {
           },
           { status: 400 },
         );
-      // The jwt policy: Clerk issuer and keys, at+jwt, and the MCP resource as audience.
+      // The jwt policy: Clerk issuer and keys, at+jwt, and the MCP resource as audience,
+      // with the patch's 30 s allowance for iat and nbf ahead of its clock.
       const { payload } = await jwtVerify(subject, localJwks, {
         issuer: fapi,
         audience: resource,
         typ: "at+jwt",
+        clockTolerance: 30,
       });
       const user = users[String(payload.sub)];
       if (!user)
@@ -570,6 +574,23 @@ test("invalid client tokens get an invalid_token challenge", async () => {
   const malformed = await f.get("/mcp", { authorization: "Basic dXNlcjpwYXNz" });
   expect(malformed.status).toBe(401);
   expect(malformed.headers.get("www-authenticate")).toStartWith("Bearer resource_metadata=");
+});
+
+test("iat and nbf may lie 30 s ahead, as Forgejo allows, but exp gets no leeway", async () => {
+  const f = fixture();
+  const now = Math.floor(Date.now() / 1000);
+  const ahead = await f.rpcResponse(await mint({ iat: now + 20, nbf: now + 20 }), "tools/list");
+  expect(ahead.status).toBe(200);
+  for (const token of [
+    await mint({ iat: now + 60 }),
+    await mint({ nbf: now + 60 }),
+    await mint({ exp: now - 5 }),
+  ]) {
+    const response = await f.rpcResponse(token, "tools/list");
+    expect(response.status).toBe(401);
+    expect(response.headers.get("www-authenticate")).toStartWith('Bearer error="invalid_token"');
+  }
+  expect(f.state.exchanges).toBe(1);
 });
 
 test("Forgejo only ever receives exchanged tokens, never the client's token", async () => {
