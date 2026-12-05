@@ -90,27 +90,43 @@ export async function observeWatch(
 const statusPageSize = 50;
 const maxStatusPages = 20;
 
+/**
+ * Collect pages until one is shorter than the first (the server may cap pages below the
+ * requested size) or adds no new context.
+ */
+export async function collectStatuses<T, E>(
+  fetchPage: (page: number) => Promise<T[] | E>,
+  maxPages = maxStatusPages,
+): Promise<T[] | E> {
+  const byContext = new Map<unknown, T>();
+  let pageSize = 0;
+  for (let page = 1; page <= maxPages; page++) {
+    const statuses = await fetchPage(page);
+    if (!Array.isArray(statuses)) return statuses;
+    const before = byContext.size;
+    for (const status of statuses)
+      if (!byContext.has(field(status, "context"))) byContext.set(field(status, "context"), status);
+    if (page === 1) pageSize = statuses.length;
+    if (statuses.length < pageSize || byContext.size === before) break;
+  }
+  return [...byContext.values()];
+}
+
 /** Every status of the commit, paged until a short page or a page that adds no new context. */
 async function combinedStatuses(
   client: ForgejoClient,
   input: WatchInput,
   sha: string,
 ): Promise<unknown[] | CommandOutcome> {
-  const byContext = new Map<unknown, unknown>();
-  for (let page = 1; page <= maxStatusPages; page++) {
+  return collectStatuses<unknown, CommandOutcome>(async (page) => {
     const combined = await get(
       client,
       command,
       `${repoPath(input.repo)}/commits/${encodeURIComponent(sha)}/status?page=${page}&limit=${statusPageSize}`,
     );
     if (combined.outcome.status === "error") return combined.outcome;
-    const before = byContext.size;
-    const statuses = array(field(combined.body, "statuses"));
-    for (const status of statuses)
-      if (!byContext.has(field(status, "context"))) byContext.set(field(status, "context"), status);
-    if (statuses.length < statusPageSize || byContext.size === before) break;
-  }
-  return [...byContext.values()];
+    return array(field(combined.body, "statuses"));
+  });
 }
 
 /** The timeout a watch ends with when no reading succeeded at the deadline: the last seen checks. */
