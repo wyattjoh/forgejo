@@ -1,11 +1,40 @@
-import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import {
+  createMcpHandler,
+  isLegacyRequest,
+  WebStandardStreamableHTTPServerTransport,
+  type AuthInfo,
+} from "@modelcontextprotocol/server";
 import type { McpConfig } from "./config";
-import { ForgejoOAuth } from "./oauth";
+import { ForgejoOAuth, type AuthenticatedUser } from "./oauth";
 import { createMcpServer } from "./tools";
 
 /** Fetch handler separated from the listening socket for protocol-level integration tests. */
 export function createApp(config: McpConfig, oauth: ForgejoOAuth, serverFactory = createMcpServer) {
   const limits = new Map<string, { start: number; count: number }>();
+  // 2026-07-28 traffic goes through the SDK entry, which builds a fresh server per request and
+  // owns discovery, envelope and routing-header validation. JSON responses keep each call a
+  // single exchange.
+  const modern = createMcpHandler(
+    ({ authInfo, requestInfo }) =>
+      serverFactory(
+        config,
+        authInfo!.extra!.user as AuthenticatedUser,
+        requestInfo?.signal ?? new AbortController().signal,
+      ),
+    { legacy: "reject", responseMode: "json" },
+  );
+  // 2025-era clients keep the stateless JSON wiring they had before; the SDK's own legacy
+  // fallback would answer them over SSE.
+  const legacy = async (request: Request, user: AuthenticatedUser, authInfo: AuthInfo) => {
+    const server = serverFactory(config, user, request.signal);
+    const transport = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true });
+    try {
+      await server.connect(transport);
+      return await transport.handleRequest(request, { authInfo });
+    } finally {
+      await server.close();
+    }
+  };
   return async (request: Request, peer = "unknown"): Promise<Response> => {
     const url = new URL(request.url);
     if (
@@ -35,7 +64,7 @@ export function createApp(config: McpConfig, oauth: ForgejoOAuth, serverFactory 
           headers: {
             "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
             "Access-Control-Allow-Headers":
-              "Authorization, Content-Type, Accept, MCP-Protocol-Version",
+              "Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Method, Mcp-Name",
           },
         }),
       );
@@ -97,13 +126,16 @@ export function createApp(config: McpConfig, oauth: ForgejoOAuth, serverFactory 
       return respond(
         new Response("Method not allowed", { status: 405, headers: { Allow: "POST" } }),
       );
-    const server = serverFactory(config, user, request.signal);
-    const transport = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true });
-    try {
-      await server.connect(transport);
-      return respond(await transport.handleRequest(request));
-    } finally {
-      await server.close();
-    }
+    const authInfo: AuthInfo = {
+      token: request.headers.get("authorization")!.replace(/^Bearer /i, ""),
+      clientId: user.clientId,
+      scopes: user.scopes,
+      extra: { user },
+    };
+    return respond(
+      (await isLegacyRequest(request))
+        ? await legacy(request, user, authInfo)
+        : await modern.fetch(request, { authInfo }),
+    );
   };
 }

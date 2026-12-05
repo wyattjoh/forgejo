@@ -5,8 +5,7 @@ import {
   type ForgejoClient,
   type CommandDefinition,
 } from "@wyattjoh/forgejo";
-import { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { Server, type Tool } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import type { AuthenticatedUser } from "./oauth";
 import { exploreTools } from "./explore";
@@ -41,6 +40,10 @@ const localFields = new Set([
 function objectSchema(schema: z.ZodType<Record<string, unknown>>): z.ZodObject {
   if (schema instanceof z.ZodObject) return schema;
   throw new Error("Unsupported catalog input schema");
+}
+/** 2026-07-28 reads schemas without `$schema` as JSON Schema 2020-12, so emit that dialect. */
+function inputSchema(schema: z.ZodType): Tool["inputSchema"] {
+  return z.toJSONSchema(schema, { target: "draft-2020-12", io: "input" }) as Tool["inputSchema"];
 }
 export function mcpCatalog(config: McpConfig, scopes: string[]): CommandDefinition[] {
   return createCommandCatalog().filter(
@@ -114,10 +117,7 @@ export function createMcpServer(
       tool: {
         name: definition.name.replaceAll(" ", "_"),
         description: `${definition.description}. Operates on ${config.forgejoHost} as the signed-in Forgejo user.${definition.mutation ? " First call returns planned effects and an approval grant; repeat identical inputs with _approval to execute." : ""}`,
-        inputSchema: z.toJSONSchema(schema, { target: "draft-7", io: "input" }) as {
-          type: "object";
-          properties: Record<string, unknown>;
-        },
+        inputSchema: inputSchema(schema),
         annotations: {
           readOnlyHint: !definition.mutation,
           destructiveHint: definition.mutation,
@@ -134,18 +134,15 @@ export function createMcpServer(
       tool: {
         name: explore.name,
         description: `${explore.description}. Operates on ${config.forgejoHost} as the signed-in Forgejo user.`,
-        inputSchema: z.toJSONSchema(explore.schema, { target: "draft-7", io: "input" }) as {
-          type: "object";
-          properties: Record<string, unknown>;
-        },
+        inputSchema: inputSchema(explore.schema),
         annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
       },
     })),
   ];
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({
+  server.setRequestHandler("tools/list", async () => ({
     tools: tools.map(({ tool }) => tool),
   }));
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  server.setRequestHandler("tools/call", async (request) => {
     const entry = tools.find(({ tool }) => tool.name === request.params.name);
     if (!entry)
       return { content: [{ type: "text", text: "Unknown or unauthorized tool" }], isError: true };

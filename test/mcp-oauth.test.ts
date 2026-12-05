@@ -256,6 +256,42 @@ function fixture(settings: Partial<McpConfig> = {}, expires = 3600) {
     expect(response.status).toBe(200);
     return (await response.json()).result;
   };
+  /** A 2026-07-28 request: per-request `_meta` envelope plus the SEP-2243 routing headers. */
+  const modern = async (
+    token: string,
+    method: string,
+    params: Record<string, unknown> = {},
+    capabilities: Record<string, unknown> = {},
+  ) => {
+    const name = typeof params.name === "string" ? params.name : undefined;
+    const response = await app(
+      new Request("https://mcp.example/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          "MCP-Protocol-Version": "2026-07-28",
+          "Mcp-Method": method,
+          ...(name ? { "Mcp-Name": name } : {}),
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method,
+          params: {
+            ...params,
+            _meta: {
+              "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+              "io.modelcontextprotocol/clientInfo": { name: "modern-test", version: "1" },
+              "io.modelcontextprotocol/clientCapabilities": capabilities,
+            },
+          },
+        }),
+      }),
+    );
+    return { status: response.status, body: await response.json() };
+  };
   return {
     app,
     oauth,
@@ -266,6 +302,7 @@ function fixture(settings: Partial<McpConfig> = {}, expires = 3600) {
     start,
     login,
     rpc,
+    modern,
     counts: () => ({ refreshes, writes }),
   };
 }
@@ -675,6 +712,77 @@ test("HTTP MCP exploration tools read repository files through the core api comm
   expect((await call("repo_file", { repo: "alice/demo", path: "../etc" })).error?.code).toBe(
     "input.invalid",
   );
+});
+
+test("2026-07-28 clients discover the server, list tools, and call them over HTTP", async () => {
+  const f = fixture(),
+    { tokens } = await f.login("forgejo:read");
+  const discovered = await f.modern(tokens.access_token, "server/discover");
+  expect(discovered.status).toBe(200);
+  expect(discovered.body.result.supportedVersions).toContain("2026-07-28");
+  expect(discovered.body.result.capabilities.tools).toBeDefined();
+  const listed = await f.modern(tokens.access_token, "tools/list");
+  expect(listed.status).toBe(200);
+  const tools = listed.body.result.tools as {
+    name: string;
+    inputSchema: Record<string, unknown>;
+  }[];
+  expect(tools.map((tool) => tool.name)).toContain("repo_view");
+  expect(tools.map((tool) => tool.name)).not.toContain("repo_delete");
+  // 2026-07-28 reads schemas without `$schema` as JSON Schema 2020-12, so emit that dialect.
+  for (const tool of tools)
+    expect(tool.inputSchema.$schema).toBe("https://json-schema.org/draft/2020-12/schema");
+  const called = await f.modern(tokens.access_token, "tools/call", {
+    name: "repo_view",
+    arguments: { repo: "alice/demo" },
+  });
+  expect(called.status).toBe(200);
+  expect(called.body.result).toMatchObject({
+    resultType: "complete",
+    isError: false,
+    structuredContent: { status: "success" },
+  });
+  const mismatched = await f.app(
+    new Request("https://mcp.example/mcp", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tokens.access_token}`,
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "tools/list",
+        "Mcp-Name": "repo_delete",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "repo_view",
+          arguments: { repo: "alice/demo" },
+          _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" },
+        },
+      }),
+    }),
+  );
+  expect(mismatched.status).toBe(400);
+});
+
+test("CORS preflight allows the 2026-07-28 routing headers", async () => {
+  const f = fixture();
+  const preflight = await f.app(
+    new Request("https://mcp.example/mcp", {
+      method: "OPTIONS",
+      headers: { origin: config.publicUrl },
+    }),
+  );
+  expect(preflight.status).toBe(204);
+  const allowed = preflight.headers
+    .get("access-control-allow-headers")!
+    .split(",")
+    .map((header) => header.trim().toLowerCase());
+  for (const header of ["authorization", "mcp-protocol-version", "mcp-method", "mcp-name"])
+    expect(allowed).toContain(header);
 });
 
 test("read-only policy hides writes and rejects direct calls to them", async () => {
