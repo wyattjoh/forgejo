@@ -218,6 +218,7 @@ function fixture(settings: Partial<McpConfig> = {}, databasePath = ":memory:") {
     exchangeReply: undefined as (() => Response) | undefined,
     expiresIn: 300 as unknown,
     exchangeBodies: [] as URLSearchParams[],
+    exchangeAuthorizations: [] as string[],
     issued: new Map<string, { user: { id: number; login: string }; scopes: string[] }>(),
     revoked: new Set<string>(),
     forgejoAuthorizations: [] as string[],
@@ -263,9 +264,17 @@ function fixture(settings: Partial<McpConfig> = {}, databasePath = ":memory:") {
       expect(init?.redirect).toBe("error");
       const headers = new Headers(init?.headers);
       expect(headers.get("content-type")).toBe("application/x-www-form-urlencoded");
-      expect(headers.get("authorization")).toBe(
-        `Basic ${btoa("mcp-exchange-client:mcp-exchange-secret")}`,
-      );
+      // Forgejo form-decodes Basic credentials on this grant (RFC 6749 §2.3.1).
+      const authorization = headers.get("authorization") ?? "";
+      state.exchangeAuthorizations.push(authorization);
+      expect(authorization).toStartWith("Basic ");
+      const [id, secret] = atob(authorization.slice("Basic ".length))
+        .split(":")
+        .map((part) => new URLSearchParams(`v=${part}`).get("v"));
+      expect([id, secret]).toEqual([
+        settingsWithDefaults.forgejoExchangeClientId,
+        settingsWithDefaults.forgejoExchangeClientSecret,
+      ]);
       const body = new URLSearchParams(String(init?.body));
       state.exchangeBodies.push(body);
       expect([...body.keys()].sort()).toEqual([
@@ -675,6 +684,18 @@ test("exchanges send the Forgejo wire contract with the mapped scopes for reads 
   expect(reader.forgejoToken).toStartWith("forgejo-");
   expect(writer.forgejoToken).not.toBe(reader.forgejoToken);
   expect(f.state.issued.get(writer.forgejoToken)?.scopes).toEqual(writeForgejoScopes.split(" "));
+});
+
+test("exchanges form-encode the Basic client credentials before base64", async () => {
+  const f = fixture({
+    forgejoExchangeClientId: "mcp:exchange client",
+    forgejoExchangeClientSecret: "s3cr+t/=%&é",
+  });
+  const request = new Request(resource, { headers: { Authorization: `Bearer ${await mint()}` } });
+  await f.clerk.authenticate(request, { write: false });
+  expect(f.state.exchangeAuthorizations).toEqual([
+    `Basic ${btoa("mcp%3Aexchange+client:s3cr%2Bt%2F%3D%25%26%C3%A9")}`,
+  ]);
 });
 
 test("Forgejo exchange failures map to re-authorization, step-up, denial or an outage", async () => {

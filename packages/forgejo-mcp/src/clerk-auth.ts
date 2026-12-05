@@ -42,6 +42,9 @@ const tokenErrors = new Set([
   errors.JWSSignatureVerificationFailed.code,
 ]);
 
+// RFC 6749 §2.3.1: HTTP Basic client credentials are form-urlencoded before base64 encoding.
+const formEncode = (value: string) => new URLSearchParams([["", value]]).toString().slice(1);
+
 type Exchanged = { token: string; identity: ActiveIdentity; expires: number };
 type Verified = {
   token: string;
@@ -294,9 +297,8 @@ export class ClerkAuth implements McpAuth {
 
   private async exchange(verified: Verified, requested: McpScope[]): Promise<Exchanged> {
     this.limitExchanges(verified.subject);
-    // Forgejo decodes Basic credentials verbatim, without RFC 6749's form-encoding step.
     const credentials = Buffer.from(
-      `${this.config.forgejoExchangeClientId}:${this.config.forgejoExchangeClientSecret}`,
+      `${formEncode(this.config.forgejoExchangeClientId)}:${formEncode(this.config.forgejoExchangeClientSecret)}`,
     ).toString("base64");
     let response: Response;
     try {
