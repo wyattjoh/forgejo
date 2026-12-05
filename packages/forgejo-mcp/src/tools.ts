@@ -24,6 +24,7 @@ import {
 } from "./tasks";
 import {
   observeWatch,
+  unobservedTimeout,
   watchError,
   watchPrDescription,
   watchPrName,
@@ -199,6 +200,11 @@ export function createMcpServer(
   /** Re-evaluates a working watch with the caller's current Forgejo token. */
   const pollWatch = async (task: TaskRecord): Promise<TaskProgress> => {
     const payload = task.payload as WatchPayload;
+    /** A failed reading is retried on the next poll, until the deadline ends the watch. */
+    const retry = (statusMessage: string): TaskProgress =>
+      Date.now() >= task.deadline
+        ? { status: "completed", result: watchResult(unobservedTimeout(payload)) }
+        : { status: "working", statusMessage };
     try {
       const observed = await observeWatch(await connected(), payload, payload.sha, {
         createdAt: task.createdAt,
@@ -209,15 +215,12 @@ export function createMcpServer(
         // Only a definitive answer ends the watch; anything else is retried on the next poll.
         return observed.error.error?.code === "repository.not_found"
           ? { status: "completed", result: watchError(observed.error) }
-          : {
-              status: "working",
-              statusMessage: observed.error.error?.message ?? "Forgejo request failed",
-            };
+          : retry(observed.error.error?.message ?? "Forgejo request failed");
       return observed.evaluation.terminal
         ? { status: "completed", result: watchResult(observed.evaluation.result) }
         : { status: "working", statusMessage: observed.evaluation.statusMessage };
     } catch {
-      return { status: "working", statusMessage: "Could not reach Forgejo; retrying" };
+      return retry("Could not reach Forgejo; retrying");
     }
   };
   if (tasks) registerTaskHandlers(server, tasks, owner, pollWatch);

@@ -42,6 +42,9 @@ export type CiRule = (
 ) => { outcome: CiOutcome; extra?: Partial<CiResult> } | undefined;
 
 const failedStates = new Set(["failure", "error"]);
+const minute = 60_000;
+/** How long a commit may go without any status before the watch reports no_checks. */
+const noChecksGrace = (input: CiInput) => Math.min(10 * minute, input.deadline - input.createdAt);
 /** "pending" is the only state the Host still revises, matching the core `pr checks` reading. */
 const isPending = (check: CiCheck) => check.state === "pending";
 
@@ -52,10 +55,19 @@ function considered(input: CiInput): CiCheck[] {
 
 /** Rules run in order; the first one that answers ends the watch. */
 const rules: CiRule[] = [
+  ({ input }) =>
+    input.headSha !== input.pinnedSha
+      ? { outcome: "superseded", extra: { superseded_by: input.headSha } }
+      : undefined,
   ({ considered, snapshot }) =>
     considered.length && !snapshot.pending.length
       ? { outcome: snapshot.failed.length ? "failure" : "success" }
       : undefined,
+  ({ input }) =>
+    !input.statuses.length && input.now >= input.createdAt + noChecksGrace(input)
+      ? { outcome: "no_checks" }
+      : undefined,
+  ({ input }) => (input.now >= input.deadline ? { outcome: "timeout" } : undefined),
 ];
 
 /** Decides a watch's state from one reading of the pinned commit's statuses, without I/O. */

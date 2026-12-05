@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, setSystemTime, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -95,6 +95,8 @@ function ciFixture() {
   const ci = {
     head: "c0ffee1",
     base: "main",
+    /** Fails every CI read, as an unreachable or erroring Forgejo would. */
+    down: false,
     statuses: {} as Record<
       string,
       { context: string; status: string; description?: string; target_url?: string }[]
@@ -102,6 +104,8 @@ function ciFixture() {
   };
   const route = (url: URL): Response | undefined => {
     const base = "/api/v1/repos/alice/demo";
+    if (ci.down && url.pathname.startsWith(base))
+      return Response.json({ message: "internal error" }, { status: 500 });
     if (url.pathname === `${base}/pulls/7`)
       return Response.json({
         id: 70,
@@ -1107,4 +1111,118 @@ test("tasks are private to their owner, cancellable, and survive reopening and t
   });
   const again = await second.modern(token, "tasks/cancel", { taskId: kept }, tasksCapability);
   expect(again.body.error.code).toBe(-32602);
+});
+
+test("a push to the pull request supersedes a running watch", async () => {
+  const f = fixture({ readOnly: true }),
+    { tokens } = await f.login("forgejo:read");
+  f.ci.statuses.c0ffee1 = [{ context: "build", status: "pending" }];
+  const { taskId } = (
+    await f.modern(
+      tokens.access_token,
+      "tools/call",
+      { name: "watch_pr", arguments: { repo: "alice/demo", pr: 7 } },
+      tasksCapability,
+    )
+  ).body.result;
+  f.ci.head = "beef002";
+  f.ci.statuses.beef002 = [{ context: "build", status: "success" }];
+  const done = (await f.modern(tokens.access_token, "tasks/get", { taskId }, tasksCapability)).body
+    .result;
+  expect(done).toMatchObject({ status: "completed", result: { isError: false } });
+  expect(done.result.structuredContent).toMatchObject({
+    outcome: "superseded",
+    sha: "c0ffee1",
+    superseded_by: "beef002",
+    checks: [{ context: "build", state: "pending" }],
+    pending: ["build"],
+  });
+});
+
+test("watches end with a timeout at their deadline, even while Forgejo reads keep failing", async () => {
+  const f = fixture({ readOnly: true }),
+    { tokens } = await f.login("forgejo:read");
+  f.ci.statuses.c0ffee1 = [
+    { context: "build", status: "success" },
+    { context: "test", status: "pending" },
+  ];
+  const watch = async () =>
+    (
+      await f.modern(
+        tokens.access_token,
+        "tools/call",
+        { name: "watch_pr", arguments: { repo: "alice/demo", pr: 7, timeoutMinutes: 1 } },
+        tasksCapability,
+      )
+    ).body.result as { taskId: string; ttlMs: number };
+  const seen = await watch(),
+    failing = await watch();
+  expect(seen.ttlMs).toBe(61 * 60_000);
+  const get = async (taskId: string) =>
+    (await f.modern(tokens.access_token, "tasks/get", { taskId }, tasksCapability)).body.result;
+  try {
+    setSystemTime(Date.now() + 2 * 60_000);
+    expect(await get(seen.taskId)).toMatchObject({
+      status: "completed",
+      result: {
+        isError: false,
+        structuredContent: {
+          outcome: "timeout",
+          sha: "c0ffee1",
+          checks: [
+            { context: "build", state: "success" },
+            { context: "test", state: "pending" },
+          ],
+          pending: ["test"],
+        },
+      },
+    });
+    f.ci.down = true;
+    expect(await get(failing.taskId)).toMatchObject({
+      status: "completed",
+      result: { isError: false, structuredContent: { outcome: "timeout", sha: "c0ffee1" } },
+    });
+  } finally {
+    setSystemTime();
+  }
+});
+
+test("tasks stop resolving once their ttl passes and the maintenance prune deletes them", async () => {
+  const f = fixture({ readOnly: true }),
+    alice = await f.login("forgejo:read");
+  f.ci.statuses.c0ffee1 = [{ context: "build", status: "pending" }];
+  const watch = async (timeoutMinutes: number) =>
+    (
+      await f.modern(
+        alice.tokens.access_token,
+        "tools/call",
+        { name: "watch_pr", arguments: { repo: "alice/demo", pr: 7, timeoutMinutes } },
+        tasksCapability,
+      )
+    ).body.result.taskId as string;
+  const short = await watch(1),
+    long = await watch(120);
+  const get = (token: string, taskId: string) =>
+    f.modern(token, "tasks/get", { taskId }, tasksCapability);
+  let token = "";
+  try {
+    // One minute past the short watch's ttl of 61 minutes, before any prune has run.
+    setSystemTime(Date.now() + 62 * 60_000);
+    const rotated = await f.post("/oauth/token", {
+      grant_type: "refresh_token",
+      client_id: alice.clientId,
+      resource: f.oauth.resource,
+      refresh_token: alice.tokens.refresh_token,
+    });
+    expect(rotated.status).toBe(200);
+    token = (await rotated.json()).access_token as string;
+    expect((await get(token, short)).body.error.code).toBe(-32602);
+    expect((await get(token, long)).body.result.status).toBe("working");
+    f.store.prune();
+  } finally {
+    setSystemTime();
+  }
+  // Back before the expiry, only a deleted row can still be unknown.
+  expect((await get(token, short)).body.error.code).toBe(-32602);
+  expect((await get(token, long)).body.result.status).toBe("working");
 });

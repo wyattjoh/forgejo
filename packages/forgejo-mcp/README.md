@@ -46,7 +46,7 @@ caller's current Forgejo token; there is no webhook or background worker. A work
 a progress `statusMessage`; a completed one carries the tool result in `result`.
 
 The completed result's `structuredContent` is `{ outcome, sha, superseded_by?, failFast,
-requiredOnly, required, checks, failed, pending }`. `outcome` is `success` or `failure`; `checks`
+requiredOnly, required, checks, failed, pending }`. `outcome` is one of `success`, `failure`, `superseded`, `no_checks` or `timeout`; `checks`
 lists every status with `context`, `state`, `description` and `target_url`; `failed` holds the
 `failure` and `error` contexts, and `pending` the unfinished ones. A red CI is a completed result
 with `isError: false`; `isError: true` means a tool problem such as an unknown pull request or
@@ -55,6 +55,14 @@ invalid input. `tasks/cancel` marks a working task cancelled.
 Tasks live in an encrypted `ci_tasks` table of the OAuth database, so they survive restarts. Each
 task belongs to the Forgejo identity and OAuth client that created it, so it keeps working across
 access-token rotation, and another user's task ID reads as unknown (-32602).
+
+A watch also ends without every check finishing. When the pull request's head moves past the
+pinned commit, it completes as `superseded` with the new head in `superseded_by`. When no status
+has reported within min(10, `timeoutMinutes`) minutes, it completes as `no_checks`. At the
+deadline, `timeoutMinutes` after the call, it completes as `timeout` with the last seen checks; a
+watch whose Forgejo reads keep failing until then times out with an empty `checks` list. Once a
+task's `ttlMs` has passed its ID reads as unknown (-32602), and the server's minute-by-minute
+maintenance deletes the row.
 
 For a mutation, inspect `effects` and the `approve` step in `next_steps`. Repeat the identical
 tool arguments with the returned grant in `_approval`. `_dry_run` previews mutation effects.

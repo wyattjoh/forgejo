@@ -34,7 +34,7 @@ export type WatchTimes = { createdAt: number; deadline: number; now: number };
 export type Observation = { error: CommandOutcome } | { sha: string; evaluation: CiEvaluation };
 
 export const watchPrDescription =
-  "Watch a pull request's CI on its current head commit. Answers as an MCP task that completes when every status check has finished, or directly when CI has already finished. A red CI is a normal result with outcome failure";
+  "Watch a pull request's CI on its current head commit. Answers as an MCP task that completes when every status check has finished, or directly when CI has already finished. A red CI is a normal result with outcome failure. A push to the pull request ends the watch as superseded, no status within min(10, timeoutMinutes) minutes as no_checks, and the deadline as timeout";
 
 /** Reads the pull request and the pinned commit's combined status once, then evaluates it. */
 export async function observeWatch(
@@ -76,6 +76,20 @@ export async function observeWatch(
       headSha,
       ...times,
     }),
+  };
+}
+
+/** The timeout a watch ends with when no reading of its commit succeeded by the deadline. */
+export function unobservedTimeout(payload: WatchPayload): CiResult {
+  return {
+    outcome: "timeout",
+    sha: payload.sha,
+    failFast: payload.failFast,
+    requiredOnly: payload.requiredOnly,
+    required: [],
+    checks: [],
+    failed: [],
+    pending: [],
   };
 }
 

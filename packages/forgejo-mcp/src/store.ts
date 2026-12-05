@@ -80,7 +80,9 @@ export class OAuthStore {
     this.db.query("DELETE FROM oauth_state WHERE kind = ? AND id = ?").run(kind, id);
   }
   prune(): void {
-    this.db.query("DELETE FROM oauth_state WHERE expires <= ?").run(Date.now());
+    const now = Date.now();
+    this.db.query("DELETE FROM oauth_state WHERE expires <= ?").run(now);
+    this.db.query("DELETE FROM ci_tasks WHERE expires_at <= ?").run(now);
   }
   close(): void {
     this.db.close();
@@ -126,10 +128,10 @@ class SqliteTaskStore implements TaskStore {
   }
   get(owner: TaskOwner, id: string): TaskRecord | undefined {
     const row = this.db
-      .query<TaskRow, [string, string, string]>(
-        "SELECT * FROM ci_tasks WHERE id = ? AND identity_id = ? AND client_id = ?",
+      .query<TaskRow, [string, string, string, number]>(
+        "SELECT * FROM ci_tasks WHERE id = ? AND identity_id = ? AND client_id = ? AND expires_at > ?",
       )
-      .get(id, owner.identityId, owner.clientId);
+      .get(id, owner.identityId, owner.clientId, Date.now());
     if (!row) return undefined;
     return {
       id: row.id,
@@ -146,7 +148,7 @@ class SqliteTaskStore implements TaskStore {
   finish(owner: TaskOwner, id: string, change: TaskChange): TaskRecord | undefined {
     const updated = this.db
       .query(
-        "UPDATE ci_tasks SET status = ?, result = ?, updated_at = ? WHERE id = ? AND identity_id = ? AND client_id = ? AND status = 'working'",
+        "UPDATE ci_tasks SET status = ?, result = ?, updated_at = ? WHERE id = ? AND identity_id = ? AND client_id = ? AND status = 'working' AND expires_at > ?",
       )
       .run(
         change.status,
@@ -155,6 +157,7 @@ class SqliteTaskStore implements TaskStore {
         id,
         owner.identityId,
         owner.clientId,
+        change.now,
       );
     return updated.changes ? this.get(owner, id) : undefined;
   }
