@@ -9,7 +9,7 @@ This is an unofficial client. It is not affiliated with or endorsed by the
 | --------------------------------------------------------- | ----------------------------------------------------------------------- |
 | [`@wyattjoh/forgejo`](packages/forgejo/README.md)         | Explicit-credential library and shared command runtime                  |
 | [`@wyattjoh/forgejo-cli`](packages/forgejo-cli/README.md) | Human, Agent, and Request modes; local configuration and OS credentials |
-| [`@wyattjoh/forgejo-mcp`](packages/forgejo-mcp/README.md) | Streamable HTTP at `/mcp`; per-user Forgejo OAuth login                 |
+| [`@wyattjoh/forgejo-mcp`](packages/forgejo-mcp/README.md) | Streamable HTTP at `/mcp`; Clerk OAuth and Forgejo token exchange       |
 
 Use Bun 1.4.2 or later. The pinned Forgejo contract is 16.0.2; connections validate the selected
 operations against the instance's advertised Swagger contract.
@@ -50,9 +50,9 @@ is not on `PATH`.
 
 The MCP deployment connects to one configured Forgejo instance and is an OAuth protected resource
 for a Clerk application. Clients log in to Clerk; the server exchanges each client token at
-Forgejo's token-exchange grant for a short-lived Forgejo access token and stores no user
-credentials. Forgejo must run the token-exchange patch, which verifies the Clerk token and maps the
-Clerk user to a linked Forgejo account.
+Forgejo's token-exchange grant for a short-lived Forgejo access token without writing access
+tokens to disk. Forgejo must run the token-exchange patch, which verifies the Clerk token and
+maps the Clerk user to a linked Forgejo account.
 
 1. In Clerk, define the scopes `forgejo:read` and `forgejo:write` and enable "Include Audience", so
    client tokens carry `https://forgejo-mcp.example.com/mcp` as their audience.
@@ -63,7 +63,8 @@ Clerk user to a linked Forgejo account.
    [deployment](docs/mcp-deployment.md) for the policy's scopes and lifetime.
 3. Copy [.env.example](.env.example) to `.env`. Set the instance URL, public MCP URL, Clerk Frontend
    API and publishable key, the Forgejo application's client ID and secret, the auth source name,
-   and a random 32-byte approval key encoded as base64. The environment file is ignored by Git.
+   and separate base64-encoded 32-byte keys for approvals and CI task encryption. The environment
+   file is ignored by Git.
 4. Run `bun run mcp`, or use the [Docker deployment instructions](docs/mcp-deployment.md).
 5. Configure your MCP client to connect to `https://forgejo-mcp.example.com/mcp`. It discovers
    Clerk from the protected-resource metadata and runs Clerk's login.
@@ -94,7 +95,8 @@ bun run build:mcp
 
 Run `bunx lefthook install` once after `bun install` to check formatting and lint on staged files before each commit.
 
-Tests cover the CLI behavior and the OAuth/MCP HTTP flow with a fake Forgejo transport.
-Real OAuth setup requires the registered application and a reachable callback URL.
+Tests cover the CLI behavior and the OAuth/MCP HTTP flow with fake Clerk and Forgejo transports.
+A live deployment requires the linked Clerk accounts, Forgejo exchange application, and policy
+described above.
 
 Releases are cut by release-please from Conventional Commits; see [Releasing](docs/releasing.md).

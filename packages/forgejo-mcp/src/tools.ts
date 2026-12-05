@@ -136,7 +136,7 @@ const retentionMinutes = 60;
 export type McpServerOptions = {
   connect?: typeof connectForgejo;
   /** Enables the tasks extension and watch_pr; without it neither is offered. */
-  tasks?: TaskStore;
+  tasks?: TaskStore | undefined;
 };
 
 /** A fresh server per HTTP request; tool schemas derive from the shared command catalog. */

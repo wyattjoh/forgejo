@@ -24,19 +24,19 @@ Each request is authenticated in three steps:
 3. The exchanged token resolves the Forgejo account through `/api/v1/user`, and
    `MCP_ALLOWED_USERS` is checked on every request.
 
-The server does not persist OAuth state or access tokens. CI tasks use their own encrypted
-SQLite storage. Forgejo's exchange policy for the Clerk auth source must
-verify Clerk access JWTs (`access_token_format = "jwt"`) with this server's resource as
-`access_audience`, accept any Clerk client (`access_any_client = true`), and permit the scopes
-above; each user's Clerk account must be linked in Forgejo.
+The server does not write new OAuth state or access tokens to disk. CI tasks use encrypted SQLite
+storage. Forgejo's exchange policy for the Clerk auth source must verify Clerk access JWTs
+(`access_token_format = "jwt"`) with this server's resource as `access_audience`, accept any Clerk
+client (`access_any_client = true`), and permit the scopes above. Each user's Clerk account must be
+linked in Forgejo.
 
-Responses: no token, 401 with a `resource_metadata` and `scope` challenge; an invalid, expired or
-revoked token, 401 `invalid_token`; a missing scope, 403 `insufficient_scope` naming the scopes to
-request; a user who is not allowed or not linked, a plain 403; a JWKS or Forgejo exchange outage, 500.
+Responses: no token, 401 with a `resource_metadata` and `scope` challenge; an invalid or expired
+token, 401 `invalid_token`; a missing scope, 403 `insufficient_scope` naming the scopes to request;
+a user who is not allowed or not linked, a plain 403; a JWKS or Forgejo exchange outage, 500.
+See the [deployment guide](../../docs/mcp-deployment.md) for the offline revocation window.
 
-Read tools need `forgejo:read`. Writes require `MCP_READ_ONLY=false`. Mutation tools are always
-listed, but a `tools/call` for one without `forgejo:write` gets the step-up challenge before
-dispatch. `repo create` and `repo delete` are not exposed, because they need Forgejo's
+Read tools need `forgejo:read`. Mutation tools are listed only when `MCP_READ_ONLY=false`. Calling
+one without `forgejo:write` gets the step-up challenge before dispatch. `repo create` and `repo delete` are not exposed, because they need Forgejo's
 `write:user` or `write:organization` scope, which also allows adding SSH keys and OAuth apps.
 Schemas derive from the core catalog; strict HTTP schemas exclude local filesystem and
 host-selector fields. Tool responses include both JSON text and `structuredContent` with the

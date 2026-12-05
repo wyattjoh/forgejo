@@ -43,4 +43,4 @@ URL. On macOS this uses the login Keychain. Linux requires libsecret, a reachabl
 an unlocked Secret Service provider. CLI login configures Git's osxkeychain helper on macOS; on
 Linux it leaves Git credential configuration alone.
 
-The MCP server uses its own encrypted OAuth storage, documented in [MCP deployment](mcp-deployment.md).
+The MCP server stores encrypted CI watch tasks, as described in [MCP deployment](mcp-deployment.md).

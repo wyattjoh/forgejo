@@ -27,7 +27,8 @@ and `CLERK_FRONTEND_API` and `CLERK_PUBLISHABLE_KEY` to the Clerk instance. Gene
 `MCP_APPROVAL_KEY` once with `openssl rand -base64 32`; rotating it only invalidates pending
 mutation approvals. Set `MCP_ALLOWED_USERS` if the deployment should accept only selected
 usernames. Read-only tools are enabled by default; set `MCP_READ_ONLY=false` to expose mutations.
-Generate `MCP_ENCRYPTION_KEY` separately with `openssl rand -base64 32` to encrypt CI task data.
+For a new deployment, generate `MCP_ENCRYPTION_KEY` separately with `openssl rand -base64 32`
+to encrypt CI task data. This key is required even in read-only mode.
 
 ```sh
 docker compose up --build -d
@@ -73,6 +74,11 @@ Task polls are short JSON requests, so long CI runs need no special proxy timeou
 `MCP_DATABASE_PATH` on a persistent volume and back it up with `MCP_ENCRYPTION_KEY`. Run a
 single replica so each task poll sees the same SQLite database. The exchanged-token cache
 and per-user exchange limit are local to the process.
+
+When upgrading from the Forgejo OAuth broker, keep the existing database volume and encryption
+key. Restart any watches created under the old broker: they were scoped to broker-issued client
+IDs, not Clerk client IDs. The server no longer writes OAuth records, but encrypted legacy
+records may still be present in an upgraded database.
 
 The local test suite exercises the protocol against a fake Clerk and a fake Forgejo token endpoint
 that checks the exchange wire contract. Before wider
