@@ -25,7 +25,9 @@ Each request is authenticated in three steps:
    `MCP_ALLOWED_USERS` is checked on every request.
 
 The server does not write new OAuth state or access tokens to disk. CI tasks use encrypted SQLite
-storage. Forgejo's exchange policy for the Clerk auth source must verify Clerk access JWTs
+storage. Forgejo must run token-exchange patch v3 or later (see
+[deployment](../../docs/mcp-deployment.md#exchange-errors)). Forgejo's exchange policy for the
+Clerk auth source must verify Clerk access JWTs
 (`access_token_format = "jwt"`) with this server's resource as `access_audience`, accept any Clerk
 client (`access_any_client = true`), and permit the scopes above. Each user's Clerk account must be
 linked in Forgejo.

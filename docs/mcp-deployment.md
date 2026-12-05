@@ -18,10 +18,12 @@ or your deployment's secret store. No credentials are committed to this workspac
 
 ### Exchange errors
 
-The exchange needs the revision of the token-exchange patch that adds `error_reason`. It answers subject-token
-failures with RFC 8693's `invalid_request` plus a machine-readable `error_reason`, and
-server-side outages with 503 `temporarily_unavailable`. The server classifies each response by
-its status, `error` and `error_reason` only, never by `error_description`:
+The exchange needs token-exchange patch v3 or later (`forgejo-token-exchange-v3.patch`, packaged
+as Forgejo `17.0.2+strix-actions-rerun-v1-token-exchange-v3-admin-v2`), the revision that adds
+`error_reason`. It answers subject-token failures with RFC 8693's `invalid_request` plus a
+machine-readable `error_reason`, and server-side outages with 503 `temporarily_unavailable`. The
+server classifies each response by its status, `error` and `error_reason` only, never by
+`error_description`:
 
 | Forgejo answers                                                                                         | `error_reason`                                    | The MCP client gets                                                      |
 | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------- | ------------------------------------------------------------------------ |

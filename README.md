@@ -51,8 +51,9 @@ is not on `PATH`.
 The MCP deployment connects to one configured Forgejo instance and is an OAuth protected resource
 for a Clerk application. Clients log in to Clerk; the server exchanges each client token at
 Forgejo's token-exchange grant for a short-lived Forgejo access token without writing access
-tokens to disk. Forgejo must run the token-exchange patch, which verifies the Clerk token and
-maps the Clerk user to a linked Forgejo account.
+tokens to disk. Forgejo must run token-exchange patch v3 or later, which verifies the Clerk token
+and maps the Clerk user to a linked Forgejo account;
+[deployment](docs/mcp-deployment.md#exchange-errors) names the paired revision.
 
 1. In Clerk, define the scopes `forgejo:read` and `forgejo:write` and enable "Include Audience", so
    client tokens carry `https://forgejo-mcp.example.com/mcp` as their audience.
