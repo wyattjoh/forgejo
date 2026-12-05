@@ -1,4 +1,5 @@
 import type { CommandOutcome, ForgejoClient } from "@wyattjoh/forgejo";
+import type { CallToolResult } from "@modelcontextprotocol/server";
 import { z } from "zod";
 
 export const selector = z
@@ -402,6 +403,14 @@ function success(
   result: Record<string, unknown>,
 ): CommandOutcome {
   return { ...base, command, result, context: { ...base.context, ...extra } };
+}
+/** The CallToolResult envelope every tool answers with: JSON text plus structuredContent. */
+export function toolResult(value: object, isError: boolean): CallToolResult {
+  return {
+    content: [{ type: "text", text: JSON.stringify(value) }],
+    structuredContent: value as Record<string, unknown>,
+    isError,
+  };
 }
 export function failure(
   command: string,

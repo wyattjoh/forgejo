@@ -50,6 +50,8 @@ export interface TaskStore {
   get(owner: TaskOwner, id: string): TaskRecord | undefined;
   /** Moves a working task to a terminal status; answers undefined when it is not working. */
   finish(owner: TaskOwner, id: string, change: TaskChange): TaskRecord | undefined;
+  /** Replaces a working task's payload, such as with its latest reading; no-op otherwise. */
+  update(owner: TaskOwner, id: string, payload: Record<string, unknown>): void;
 }
 /** One re-evaluation of a working task: either still working with a message, or completed. */
 export type TaskProgress =
@@ -97,9 +99,11 @@ export function registerTaskHandlers(
     let statusMessage: string | undefined;
     if (task.status === "working") {
       const progress = await poll(task);
-      if (progress.status === "working") statusMessage = progress.statusMessage;
       // A concurrent cancel wins; report whatever the store now holds.
-      else
+      if (progress.status === "working") {
+        task = find(ctx, taskId);
+        if (task.status === "working") statusMessage = progress.statusMessage;
+      } else
         task =
           store.finish(owner, taskId, {
             status: "completed",

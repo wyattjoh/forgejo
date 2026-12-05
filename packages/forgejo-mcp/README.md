@@ -48,15 +48,17 @@ a progress `statusMessage`; a completed one carries the tool result in `result`.
 The considered checks are every status, or with `requiredOnly` the base branch protection's
 required status contexts, matched as globs the way Forgejo's merge check does. These are read
 from the base branch, so any repository reader can use `requiredOnly`. A required context with no
-status yet counts as pending. When the base branch requires no checks, `requiredOnly` answers
-`success` at once with `required: []` and every status listed. Without `failFast` the watch
-waits for every considered check to finish; with it, the first considered `failure` or `error`
-completes it. Optional checks appear in `checks` but never in `failed` or `pending`.
+status yet counts as pending. When the base branch has no status check protection,
+`requiredOnly` answers `success` at once with `required: []` and every status listed; when
+checks are enforced with no listed contexts, Forgejo requires every status, so every status is
+considered. Without `failFast` the watch waits for every considered check to finish; with it,
+the first considered `failure` or `error` completes it. Optional checks appear in `checks` but never in `failed` or `pending`.
 
 The completed result's `structuredContent` is `{ outcome, sha, superseded_by?, failFast,
 requiredOnly, required, checks, failed, pending }`. `outcome` is one of `success`, `failure`,
-`superseded`, `no_checks` or `timeout`; `checks` lists every status with `context`, `state`, `description` and `target_url`; `failed` holds the
-`failure` and `error` contexts, and `pending` the unfinished ones. A red CI is a completed result
+`superseded`, `no_checks` or `timeout`; `checks` lists every status with `context`, `state`,
+`description` and `target_url`; `failed` holds the `failure` and `error` contexts, and `pending`
+the unfinished ones. A red CI is a completed result
 with `isError: false`; `isError: true` means a tool problem such as an unknown pull request or
 invalid input. `tasks/cancel` marks a working task cancelled.
 

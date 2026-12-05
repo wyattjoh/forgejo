@@ -145,6 +145,18 @@ class SqliteTaskStore implements TaskStore {
       expiresAt: row.expires_at,
     };
   }
+  update(owner: TaskOwner, id: string, payload: Record<string, unknown>): void {
+    this.db
+      .query(
+        "UPDATE ci_tasks SET payload = ? WHERE id = ? AND identity_id = ? AND client_id = ? AND status = 'working'",
+      )
+      .run(
+        seal(this.key, aad("payload", id, owner), payload),
+        id,
+        owner.identityId,
+        owner.clientId,
+      );
+  }
   finish(owner: TaskOwner, id: string, change: TaskChange): TaskRecord | undefined {
     const updated = this.db
       .query(

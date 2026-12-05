@@ -1,7 +1,6 @@
 import type { CommandOutcome, ForgejoClient } from "@wyattjoh/forgejo";
-import type { CallToolResult } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { evaluateCi, type CiCheck, type CiEvaluation, type CiResult } from "./ci";
+import { evaluateCi, type CiCheck, type CiEvaluation, type CiResult, type CiSnapshot } from "./ci";
 import { array, failure, field, get, repoPath, selector } from "./explore";
 
 export const watchPrName = "watch_pr";
@@ -29,7 +28,7 @@ export const watchPrSchema = z
   .strict();
 export type WatchInput = z.output<typeof watchPrSchema>;
 /** What a watch task stores: its inputs plus the head commit pinned at call time. */
-export type WatchPayload = WatchInput & { sha: string };
+export type WatchPayload = WatchInput & { sha: string; last?: CiSnapshot };
 export type WatchTimes = { createdAt: number; deadline: number; now: number };
 export type Observation = { error: CommandOutcome } | { sha: string; evaluation: CiEvaluation };
 
@@ -60,20 +59,18 @@ export async function observeWatch(
     };
   const sha = pinned ?? headSha;
   const required = input.requiredOnly ? await requiredContexts(client, input, pull.body) : [];
-  if (!Array.isArray(required)) return { error: required };
-  const combined = await get(
-    client,
-    command,
-    `${repoPath(input.repo)}/commits/${encodeURIComponent(sha)}/status?limit=100`,
-  );
-  if (combined.outcome.status === "error") return { error: combined.outcome };
+  if (!Array.isArray(required) && required !== "all") return { error: required };
+  const statuses = await combinedStatuses(client, input, sha);
+  if (!Array.isArray(statuses)) return { error: statuses };
+  // Forgejo holds a merge on every status when checks are enforced without listed contexts.
+  const everyStatus = required === "all";
   return {
     sha,
     evaluation: evaluateCi({
-      statuses: array(field(combined.body, "statuses")).map(check),
-      required,
+      statuses: statuses.map(check),
+      required: everyStatus ? [] : required,
       failFast: input.failFast,
-      requiredOnly: input.requiredOnly,
+      requiredOnly: input.requiredOnly && !everyStatus,
       pinnedSha: sha,
       headSha,
       ...times,
@@ -81,29 +78,58 @@ export async function observeWatch(
   };
 }
 
-/** The timeout a watch ends with when no reading of its commit succeeded by the deadline. */
+/** Forgejo caps a page at its own maximum (50 by default), so ask for that and follow the pages. */
+const statusPageSize = 50;
+const maxStatusPages = 20;
+
+/** Every status of the commit, paged until a page adds no new context. */
+async function combinedStatuses(
+  client: ForgejoClient,
+  input: WatchInput,
+  sha: string,
+): Promise<unknown[] | CommandOutcome> {
+  const byContext = new Map<unknown, unknown>();
+  for (let page = 1; page <= maxStatusPages; page++) {
+    const combined = await get(
+      client,
+      command,
+      `${repoPath(input.repo)}/commits/${encodeURIComponent(sha)}/status?page=${page}&limit=${statusPageSize}`,
+    );
+    if (combined.outcome.status === "error") return combined.outcome;
+    const before = byContext.size;
+    for (const status of array(field(combined.body, "statuses")))
+      if (!byContext.has(field(status, "context"))) byContext.set(field(status, "context"), status);
+    if (byContext.size === before) break;
+  }
+  return [...byContext.values()];
+}
+
+/** The timeout a watch ends with when no reading succeeded at the deadline: the last seen checks. */
 export function unobservedTimeout(payload: WatchPayload): CiResult {
   return {
     outcome: "timeout",
-    sha: payload.sha,
-    failFast: payload.failFast,
-    requiredOnly: payload.requiredOnly,
-    required: [],
-    checks: [],
-    failed: [],
-    pending: [],
+    ...(payload.last ?? {
+      sha: payload.sha,
+      failFast: payload.failFast,
+      requiredOnly: payload.requiredOnly,
+      required: [],
+      checks: [],
+      failed: [],
+      pending: [],
+    }),
   };
 }
 
 /**
  * The base branch's required status contexts, read from the branch so any repository reader
  * gets the protection rule Forgejo itself applies (the branch_protections API needs admin).
+ * "all" means checks are enforced with no listed contexts, which Forgejo reads as every status.
  */
 async function requiredContexts(
   client: ForgejoClient,
   input: WatchInput,
   pull: unknown,
-): Promise<string[] | CommandOutcome> {
+): Promise<string[] | "all" | CommandOutcome> {
   const base = field(field(pull, "base"), "ref");
   if (typeof base !== "string" || !base) return [];
   const branch = await get(
@@ -113,25 +139,10 @@ async function requiredContexts(
   );
   if (branch.outcome.status === "error") return branch.outcome;
   if (field(branch.body, "enable_status_check") !== true) return [];
-  return array(field(branch.body, "status_check_contexts")).filter(
+  const contexts = array(field(branch.body, "status_check_contexts")).filter(
     (context): context is string => typeof context === "string" && context !== "",
   );
-}
-
-/** A finished watch, CI failure included, is a successful tool call. */
-export function watchResult(result: CiResult): CallToolResult {
-  return {
-    content: [{ type: "text", text: JSON.stringify(result) }],
-    structuredContent: result,
-    isError: false,
-  };
-}
-export function watchError(outcome: CommandOutcome): CallToolResult {
-  return {
-    content: [{ type: "text", text: JSON.stringify(outcome) }],
-    structuredContent: outcome,
-    isError: true,
-  };
+  return contexts.length ? contexts : "all";
 }
 
 /** Forgejo's CommitStatus names its state `status`; empty strings read as absent. */

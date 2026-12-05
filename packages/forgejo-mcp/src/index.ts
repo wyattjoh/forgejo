@@ -10,6 +10,7 @@ export {
 export { readConfig, type McpConfig } from "./config";
 export { ForgejoOAuth, type AuthenticatedUser } from "./oauth";
 export { OAuthStore } from "./store";
+export { cacheSwagger } from "./swagger-cache";
 export { createMcpServer, mcpCatalog, type McpServerOptions } from "./tools";
 export {
   TASKS_EXTENSION,

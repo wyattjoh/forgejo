@@ -133,7 +133,11 @@ function ciFixture() {
       return Response.json({ message: "pull request not found" }, { status: 404 });
     const status = url.pathname.match(/^\/api\/v1\/repos\/alice\/demo\/commits\/([^/]+)\/status$/);
     if (status) {
-      const statuses = ci.statuses[decodeURIComponent(status[1]!)] ?? [];
+      const all = ci.statuses[decodeURIComponent(status[1]!)] ?? [];
+      // Forgejo caps a page at 50 and reports only that page in the body.
+      const size = Math.min(Number(url.searchParams.get("limit") ?? 30), 50),
+        page = Number(url.searchParams.get("page") ?? 1);
+      const statuses = all.slice((page - 1) * size, page * size);
       return Response.json({
         state: statuses.length ? "pending" : "",
         sha: status[1],
@@ -1352,7 +1356,6 @@ test("watch_pr requiredOnly answers success at once when the base branch require
   for (const protection of [
     undefined,
     { enable_status_check: false, status_check_contexts: ["build"] },
-    { enable_status_check: true, status_check_contexts: [] },
   ]) {
     f.ci.protection = protection;
     const direct = await call();
@@ -1360,5 +1363,85 @@ test("watch_pr requiredOnly answers success at once when the base branch require
     expect(direct.taskId).toBeUndefined();
     expect(direct.isError).toBe(false);
     expect(direct.structuredContent).toEqual(expected);
+  }
+});
+
+test("watch_pr requiredOnly considers every status when checks are enforced with no listed contexts", async () => {
+  const f = fixture({ readOnly: true }),
+    { tokens } = await f.login("forgejo:read");
+  f.ci.statuses.c0ffee1 = [
+    { context: "build", status: "success" },
+    { context: "lint", status: "failure" },
+  ];
+  f.ci.protection = { enable_status_check: true, status_check_contexts: [] };
+  const result = (
+    await f.modern(
+      tokens.access_token,
+      "tools/call",
+      { name: "watch_pr", arguments: { repo: "alice/demo", pr: 7, requiredOnly: true } },
+      tasksCapability,
+    )
+  ).body.result;
+  expect(result.structuredContent).toMatchObject({ outcome: "failure", failed: ["lint"] });
+});
+
+test("watch_pr reads every page of a commit's statuses", async () => {
+  const f = fixture({ readOnly: true }),
+    { tokens } = await f.login("forgejo:read");
+  f.ci.statuses.c0ffee1 = [
+    ...Array.from({ length: 119 }, (_, index) => ({
+      context: `job-${index}`,
+      status: "success",
+    })),
+    { context: "last", status: "pending" },
+  ];
+  const result = (
+    await f.modern(
+      tokens.access_token,
+      "tools/call",
+      { name: "watch_pr", arguments: { repo: "alice/demo", pr: 7 } },
+      tasksCapability,
+    )
+  ).body.result;
+  expect(result.taskId).toBeDefined();
+});
+
+test("a watch that cannot read Forgejo at its deadline times out with the checks it last saw", async () => {
+  const f = fixture({ readOnly: true }),
+    { tokens } = await f.login("forgejo:read");
+  f.ci.statuses.c0ffee1 = [
+    { context: "build", status: "success" },
+    { context: "test", status: "pending" },
+  ];
+  const created = (
+    await f.modern(
+      tokens.access_token,
+      "tools/call",
+      { name: "watch_pr", arguments: { repo: "alice/demo", pr: 7, timeoutMinutes: 1 } },
+      tasksCapability,
+    )
+  ).body.result as { taskId: string };
+  const get = async () =>
+    (await f.modern(tokens.access_token, "tasks/get", { taskId: created.taskId }, tasksCapability))
+      .body.result;
+  try {
+    expect((await get()).status).toBe("working");
+    f.ci.down = true;
+    setSystemTime(Date.now() + 2 * 60_000);
+    expect(await get()).toMatchObject({
+      status: "completed",
+      result: {
+        structuredContent: {
+          outcome: "timeout",
+          checks: [
+            { context: "build", state: "success" },
+            { context: "test", state: "pending" },
+          ],
+          pending: ["test"],
+        },
+      },
+    });
+  } finally {
+    setSystemTime();
   }
 });

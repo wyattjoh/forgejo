@@ -297,3 +297,14 @@ test("requiredOnly with nothing required succeeds rather than reporting no_check
     expect(evaluation.terminal && evaluation.result.outcome).toBe("success");
   }
 });
+
+test("a pathological required glob is matched in bounded time", () => {
+  const statuses = [check("a".repeat(40), "success")];
+  const started = performance.now();
+  const evaluation = evaluateCi(
+    input(statuses, { requiredOnly: true, required: ["*a".repeat(30) + "*b"] }),
+  );
+  expect(performance.now() - started).toBeLessThan(200);
+  if (evaluation.terminal) throw new Error("expected working");
+  expect(evaluation.snapshot.pending).toEqual(["*a".repeat(30) + "*b"]);
+});

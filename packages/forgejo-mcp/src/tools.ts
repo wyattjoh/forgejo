@@ -8,7 +8,8 @@ import {
 import { Server, type CallToolResult, type Tool } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import type { AuthenticatedUser } from "./oauth";
-import { exploreTools } from "./explore";
+import { cacheSwagger } from "./swagger-cache";
+import { exploreTools, toolResult } from "./explore";
 import type { McpConfig } from "./config";
 import packageJson from "../package.json";
 import {
@@ -25,11 +26,9 @@ import {
 import {
   observeWatch,
   unobservedTimeout,
-  watchError,
   watchPrDescription,
   watchPrName,
   watchPrSchema,
-  watchResult,
   type WatchPayload,
 } from "./watch";
 
@@ -104,6 +103,10 @@ const failedRequest: CallToolResult = {
   isError: true,
 };
 const minute = 60_000;
+/** One swagger cache for the process, since each HTTP request builds a new server. */
+const swaggerFetch = cacheSwagger(fetch);
+const connectCached: typeof connectForgejo = (options) =>
+  connectForgejo({ fetch: swaggerFetch, ...options });
 /** Finished watches stay readable for an hour past their deadline. */
 const retentionMinutes = 60;
 
@@ -118,7 +121,7 @@ export function createMcpServer(
   config: McpConfig,
   user: AuthenticatedUser,
   signal: AbortSignal,
-  { connect = connectForgejo, tasks }: McpServerOptions = {},
+  { connect = connectCached, tasks }: McpServerOptions = {},
 ): Server {
   const server = new Server(
     { name: "forgejo", version: packageJson.version },
@@ -203,7 +206,7 @@ export function createMcpServer(
     /** A failed reading is retried on the next poll, until the deadline ends the watch. */
     const retry = (statusMessage: string): TaskProgress =>
       Date.now() >= task.deadline
-        ? { status: "completed", result: watchResult(unobservedTimeout(payload)) }
+        ? { status: "completed", result: toolResult(unobservedTimeout(payload), false) }
         : { status: "working", statusMessage };
     try {
       const observed = await observeWatch(await connected(), payload, payload.sha, {
@@ -214,11 +217,13 @@ export function createMcpServer(
       if ("error" in observed)
         // Only a definitive answer ends the watch; anything else is retried on the next poll.
         return observed.error.error?.code === "repository.not_found"
-          ? { status: "completed", result: watchError(observed.error) }
+          ? { status: "completed", result: toolResult(observed.error, true) }
           : retry(observed.error.error?.message ?? "Forgejo request failed");
-      return observed.evaluation.terminal
-        ? { status: "completed", result: watchResult(observed.evaluation.result) }
-        : { status: "working", statusMessage: observed.evaluation.statusMessage };
+      if (observed.evaluation.terminal)
+        return { status: "completed", result: toolResult(observed.evaluation.result, false) };
+      // Keep the latest reading so a deadline that Forgejo cannot answer still reports it.
+      tasks?.update(owner, task.id, { ...payload, last: observed.evaluation.snapshot });
+      return { status: "working", statusMessage: observed.evaluation.statusMessage };
     } catch {
       return retry("Could not reach Forgejo; retrying");
     }
@@ -238,8 +243,8 @@ export function createMcpServer(
           deadline,
           now,
         });
-        if ("error" in observed) return watchError(observed.error);
-        if (observed.evaluation.terminal) return watchResult(observed.evaluation.result);
+        if ("error" in observed) return toolResult(observed.error, true);
+        if (observed.evaluation.terminal) return toolResult(observed.evaluation.result, false);
         const task = tasks.create(owner, {
           payload: { ...parsed.data, sha: observed.sha } satisfies WatchPayload,
           deadline,
@@ -267,11 +272,7 @@ export function createMcpServer(
             outcome.error.details.approve = { _approval: step.grant };
         }
       }
-      return {
-        content: [{ type: "text", text: JSON.stringify(outcome) }],
-        structuredContent: outcome,
-        isError: outcome.status === "error",
-      };
+      return toolResult(outcome, outcome.status === "error");
     } catch {
       return failedRequest;
     }

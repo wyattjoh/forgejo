@@ -53,45 +53,104 @@ function considered(input: CiInput): CiCheck[] {
   if (!input.requiredOnly) return input.statuses;
   const patterns = input.required.map((context) => ({ context, matcher: glob(context) }));
   const matched = input.statuses.filter((check) =>
-    patterns.some(({ matcher }) => matcher.test(check.context)),
+    patterns.some(({ matcher }) => matcher(check.context)),
   );
   // Forgejo holds a merge as pending while a required context has no status yet.
   const missing = patterns
-    .filter(({ matcher }) => !input.statuses.some((check) => matcher.test(check.context)))
+    .filter(({ matcher }) => !input.statuses.some((check) => matcher(check.context)))
     .map(({ context }) => ({ context, state: "pending", description: null, target_url: null }));
   return [...matched, ...missing];
 }
 
-/** Forgejo compiles required contexts as globs: `*`, `?`, `[...]`, `[!...]`, `{a,b}` and `\\` escapes. */
-function glob(pattern: string): RegExp {
-  let source = "";
-  let braces = 0;
-  for (let index = 0; index < pattern.length; index++) {
-    const char = pattern[index]!;
-    if (char === "\\" && index + 1 < pattern.length) source += RegExp.escape(pattern[++index]!);
-    else if (char === "*") source += ".*";
-    else if (char === "?") source += ".";
-    else if (char === "{") {
-      braces++;
-      source += "(?:";
-    } else if (char === "}" && braces) {
-      braces--;
-      source += ")";
-    } else if (char === "," && braces) source += "|";
-    else if (char === "[" && pattern.indexOf("]", index + 2) !== -1) {
-      const end = pattern.indexOf("]", index + 2);
-      const body = pattern.slice(index + 1, end);
-      const negated = body.startsWith("!");
-      source += `[${negated ? "^" : ""}${(negated ? body.slice(1) : body).replace(/[\\\]^]/g, "\\$&")}]`;
-      index = end;
-    } else source += RegExp.escape(char);
-  }
+type GlobToken = { star: true } | { star?: false; test: (char: string) => boolean };
+/** Bounds on what a repository admin can make the shared server match: pattern, context, alternatives. */
+const maxPatternLength = 200;
+const maxContextLength = 256;
+const maxAlternatives = 16;
+
+/**
+ * Forgejo's required contexts are globs: `*`, `?`, `[...]`, `[!...]`, `{a,b}` and `\\` escapes.
+ * They are matched without a regular expression, whose `.*` runs backtrack exponentially.
+ */
+function glob(pattern: string): (context: string) => boolean {
+  const literal = (context: string) => context === pattern;
+  if (pattern.length > maxPatternLength) return literal;
+  let alternatives: GlobToken[][];
   try {
-    return new RegExp(`^${source}$`, "s");
+    alternatives = parseGlob(pattern);
   } catch {
     // Forgejo skips a context that does not compile; matching it literally is the closest reading.
-    return new RegExp(`^${RegExp.escape(pattern)}$`);
+    return literal;
   }
+  return (context) =>
+    context.length <= maxContextLength
+      ? alternatives.some((tokens) => matchTokens(tokens, context))
+      : literal(context);
+}
+
+/** Expands brace alternatives into token lists; throws on an unclosed brace or too many branches. */
+function parseGlob(pattern: string): GlobToken[][] {
+  let index = 0;
+  const group = (nested: boolean): GlobToken[][] => {
+    const done: GlobToken[][] = [];
+    let current: GlobToken[][] = [[]];
+    const push = (token: GlobToken) => current.forEach((tokens) => tokens.push(token));
+    const literal = (char: string) => push({ test: (other) => other === char });
+    while (index < pattern.length) {
+      const char = pattern[index++]!;
+      if (char === "\\" && index < pattern.length) literal(pattern[index++]!);
+      else if (char === "*") push({ star: true });
+      else if (char === "?") push({ test: () => true });
+      else if (char === "{") {
+        const inner = group(true);
+        current = current.flatMap((head) => inner.map((tail) => [...head, ...tail]));
+        if (current.length > maxAlternatives) throw new Error("too many alternatives");
+      } else if (char === "}" && nested) {
+        done.push(...current);
+        return done;
+      } else if (char === "," && nested) {
+        done.push(...current);
+        current = [[]];
+      } else if (char === "[" && pattern.indexOf("]", index + 1) !== -1) {
+        const end = pattern.indexOf("]", index + 1);
+        const body = pattern.slice(index, end);
+        const negated = body.startsWith("!");
+        const set = new RegExp(
+          `[${negated ? "^" : ""}${(negated ? body.slice(1) : body).replace(/[\\\]^]/g, "\\$&")}]`,
+          "s",
+        );
+        push({ test: (other) => set.test(other) });
+        index = end + 1;
+      } else literal(char);
+    }
+    if (nested) throw new Error("unclosed brace");
+    done.push(...current);
+    return done;
+  };
+  return group(false);
+}
+
+/** Wildcard matching with a single backtrack point, so it runs in polynomial time. */
+function matchTokens(tokens: GlobToken[], text: string): boolean {
+  let token = 0,
+    char = 0,
+    star = -1,
+    resume = 0;
+  while (char < text.length) {
+    const current = tokens[token];
+    if (current?.star) {
+      star = token++;
+      resume = char;
+    } else if (current && current.test(text[char]!)) {
+      token++;
+      char++;
+    } else if (star !== -1) {
+      token = star + 1;
+      char = ++resume;
+    } else return false;
+  }
+  while (tokens[token]?.star) token++;
+  return token === tokens.length;
 }
 
 /** Rules run in order; the first one that answers ends the watch. */
