@@ -1392,12 +1392,26 @@ test("the authenticated Effect workflow tool shares approvals, scope and outcome
       (await call(effect, await mint({ sub: "user_bob" }), { _approval })).body.result
         .structuredContent.error.code,
     ).toBe("approval.required");
-    const mismatched = effect.modernRequest(writer, "tools/call", {
-      name: "workflow_run",
-      arguments: { repo: "alice/demo", workflow: "ci.yml", ref: "main", _approval },
-    });
-    mismatched.headers.set("Mcp-Name", "repo_view");
-    expect((await effect.app(mismatched)).status).toBe(400);
+    const malformed = async (target: typeof sdk, header: string, value: string | null) => {
+      const request = target.modernRequest(writer, "tools/call", {
+        name: "workflow_run",
+        arguments: { repo: "alice/demo", workflow: "ci.yml", ref: "main", _approval },
+      });
+      if (value === null) request.headers.delete(header);
+      else request.headers.set(header, value);
+      const response = await target.app(request);
+      return { status: response.status, body: await response.json() };
+    };
+    for (const [header, value, status] of [
+      ["Content-Type", "text/plain", 415],
+      ["Mcp-Name", "repo_view", 400],
+      ["Mcp-Name", null, 400],
+      ["Mcp-Method", "tools/list", 400],
+    ] as const) {
+      const expected = await malformed(sdk, header, value);
+      expect(expected.status).toBe(status);
+      expect(await malformed(effect, header, value)).toEqual(expected);
+    }
     expect(sends).toHaveLength(0);
     const succeeded = await call(effect, writer, { _approval });
     expect(succeeded).toEqual(await call(sdk, writer, { _approval }));
