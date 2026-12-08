@@ -1224,6 +1224,23 @@ test("modern SDK compatibility responses and the write scope challenge survive E
     expect(replacement.status).toBe(old.status);
     expect(await replacement.json()).toEqual(await old.json());
   }
+  // These names are accepted by the SDK but decoded differently by Effect 4.2.
+  const sdkServersBeforeNames = effect.sdkServers();
+  for (const [name, header] of [
+    ["repo_view", "=?base64?77u/cmVwb192aWV3?="],
+    ["unknowné", "unknowné"],
+  ] as const) {
+    const request = effect.modernRequest(token, "tools/call", {
+      name,
+      arguments: { host: "other" },
+    });
+    request.headers.set("Mcp-Name", header);
+    const [old, replacement] = await Promise.all([sdk.app(request.clone()), effect.app(request)]);
+    expect(old.status).toBe(200);
+    expect(replacement.status).toBe(old.status);
+    expect(await replacement.json()).toEqual(await old.json());
+  }
+  expect(effect.sdkServers()).toBe(sdkServersBeforeNames);
   const cursor = { cursor: "ignored-by-sdk" };
   expect(await effect.modern(token, "tools/list", cursor)).toEqual(
     await sdk.modern(token, "tools/list", cursor),

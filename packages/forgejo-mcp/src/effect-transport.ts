@@ -110,12 +110,18 @@ export function createEffectTransport(
     request: Request,
     user: AuthenticatedUser,
     signal: AbortSignal,
-    admission: { method: string; declaresTasks: boolean },
-  ) =>
-    projectStandardResponse(
+    admission: { method: string; declaresTasks: boolean; normalizedNameHeader: string | undefined },
+  ) => {
+    if (admission.normalizedNameHeader !== undefined) {
+      const headers = new Headers(request.headers);
+      headers.set("Mcp-Name", admission.normalizedNameHeader);
+      request = new Request(request, { headers, signal });
+    }
+    return projectStandardResponse(
       admission.method,
       await fetch(request, user, signal, admission.declaresTasks),
     );
+  };
 
   // Effect 4.2 only offers sessionful adapters for 2025 revisions. The SDK keeps the
   // public stateless handshake, batching and JSON framing; registered tools still run here.

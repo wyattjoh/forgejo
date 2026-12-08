@@ -10,6 +10,7 @@ import {
   type Server,
 } from "@modelcontextprotocol/server";
 import type { connectForgejo } from "@wyattjoh/forgejo";
+import { McpServer } from "effect/ai";
 import type { McpConfig } from "./config";
 import { createEffectTransport } from "./effect-transport";
 import { AuthFailure, type AuthenticatedUser, type McpAuth } from "./auth";
@@ -248,10 +249,12 @@ function standardModernRequest(
   )
     return;
   const { method, params } = route.message;
+  let normalizedNameHeader: string | undefined;
   if (method === "tools/call") {
     const name = params?.name;
     if (
       typeof name !== "string" ||
+      mcpNameHeader === undefined ||
       name !== decodeRoutingName(mcpNameHeader) ||
       mutations.has(name) ||
       (hasTasks && name === watchPrName) ||
@@ -260,6 +263,11 @@ function standardModernRequest(
       return;
     // Preserve the SDK's continuation error rather than treating a retry as a new call.
     if (params?.requestState !== undefined || params?.inputResponses !== undefined) return;
+    if (McpServer.decodeNameHeader(mcpNameHeader) !== name) {
+      // Re-encode the SDK-validated name for the internal hop (e.g. UTF-8 BOM or Latin-1).
+      normalizedNameHeader = `=?base64?${Buffer.from(name, "utf8").toString("base64")}?=`;
+      if (McpServer.decodeNameHeader(normalizedNameHeader) !== name) return;
+    }
   } else if (method === "tools/list") {
     // The SDK currently ignores cursors; Effect rejects them.
     if (params?.cursor !== undefined) return;
@@ -267,5 +275,9 @@ function standardModernRequest(
   const capabilities = params?._meta?.[CLIENT_CAPABILITIES_META_KEY] as
     | { extensions?: Record<string, unknown> }
     | undefined;
-  return { method, declaresTasks: capabilities?.extensions?.[TASKS_EXTENSION] !== undefined };
+  return {
+    method,
+    normalizedNameHeader,
+    declaresTasks: capabilities?.extensions?.[TASKS_EXTENSION] !== undefined,
+  };
 }
