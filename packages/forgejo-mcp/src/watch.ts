@@ -32,7 +32,12 @@ export type Observation = { error: CommandOutcome } | { sha: string; evaluation:
 export const watchPrDescription =
   "Watch a pull request's CI on its current head commit. Answers as an MCP task that completes when every considered status check has finished (all statuses, or only the base branch's required contexts with requiredOnly; with failFast, on the first failure or error), or directly when CI has already finished. A red CI is a normal result with outcome failure. requiredOnly with nothing required succeeds at once. A push to the pull request ends the watch as superseded, no status within min(10, timeoutMinutes) minutes as no_checks, and the deadline as timeout";
 
-/** Reads the pull request and the pinned commit's combined status once, then evaluates it. */
+/**
+ * Reads the pull request and the pinned commit's combined status once, then evaluates it.
+ *
+ * Custom clients can return JavaScript objects whose field reads or coercions throw.
+ * Treat those projection defects as failed observations without recovering interruptions.
+ */
 export const observeWatch = Effect.fn("watch.observe")(function* (
   client: ForgejoClient,
   input: WatchInput,
@@ -83,7 +88,7 @@ export const observeWatch = Effect.fn("watch.observe")(function* (
       ? { ...evaluation, result: echo(evaluation.result) }
       : { ...evaluation, snapshot: echo(evaluation.snapshot) },
   };
-});
+}, Effect.catchDefect(Effect.fail));
 
 /** Forgejo caps a page at its own maximum (50 by default), so ask for that and follow the pages. */
 const statusPageSize = 50;

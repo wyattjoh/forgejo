@@ -1,5 +1,43 @@
 import { expect, test } from "bun:test";
-import { createCommandCatalog, execute, HostSession, type CapabilitySet } from "@wyattjoh/forgejo";
+import {
+  createCommandCatalog,
+  createIssuesGateway,
+  createPullRequestsGateway,
+  execute,
+  HostSession,
+  type CapabilitySet,
+} from "@wyattjoh/forgejo";
+
+test("public gateway writes reject malformed path encoding without starting a request", async () => {
+  let sends = 0;
+  const fetchAdapter = async () => {
+    sends++;
+    throw new Error("unexpected request");
+  };
+  const issue = createIssuesGateway(fetchAdapter);
+  const pull = createPullRequestsGateway(fetchAdapter);
+  const host = "https://forgejo.example";
+  const owner = "\ud800";
+  const input = {
+    title: "title",
+    body: undefined,
+    assignees: undefined,
+    milestone: "a named milestone",
+  };
+  const issueInput = { ...input, dueDate: undefined, state: undefined };
+  const pullInput = { ...input, base: "main", head: "branch" };
+  for (const write of [
+    () => issue.create(host, "token", owner, "repo", issueInput),
+    () => issue.edit(host, "token", owner, "repo", 7, issueInput),
+    () => pull.create(host, "token", owner, "repo", pullInput),
+    () => pull.edit(host, "token", owner, "repo", 7, pullInput),
+  ]) {
+    const result = write();
+    expect(result).toBeInstanceOf(Promise);
+    await expect(result).rejects.toBeInstanceOf(URIError);
+  }
+  expect(sends).toBe(0);
+});
 
 test("the public catalog still validates repo view selectors with Zod", () => {
   const definition = createCommandCatalog().find((leaf) => leaf.name === "repo view")!;

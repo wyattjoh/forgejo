@@ -2306,9 +2306,14 @@ test("watch_pr returns a pollable durable task", async () => {
   expect(f.sdkServers()).toBe(0);
 });
 
-test.each(["standalone SDK", "native HTTP"] as const)(
-  "%s sanitizes malformed watch replies and retries only on the next poll",
-  async (transport) => {
+test.each([
+  ["standalone SDK", "status conversion"],
+  ["standalone SDK", "body getter"],
+  ["native HTTP", "status conversion"],
+  ["native HTTP", "body getter"],
+] as const)(
+  "%s sanitizes watch %s failures and retries only on the next poll",
+  async (transport, defect) => {
     let malformed: "pull" | "status" | undefined = "pull";
     const reads: string[] = [];
     const wrapClient = (client: Awaited<ReturnType<typeof connectForgejo>>) => ({
@@ -2319,10 +2324,17 @@ test.each(["standalone SDK", "native HTTP"] as const)(
         const outcome = await client.invoke(...args);
         const step = path.includes("/commits/") ? "status" : "pull";
         if (malformed !== step) return outcome;
-        return {
-          ...outcome,
-          result: { ...outcome.result, status: { toString: null, valueOf: null } },
-        };
+        if (defect === "status conversion")
+          return {
+            ...outcome,
+            result: { ...outcome.result, status: { toString: null, valueOf: null } },
+          };
+        const body = Object.defineProperty({}, step === "pull" ? "head" : "statuses", {
+          get() {
+            throw new Error("opaque reply getter");
+          },
+        });
+        return { ...outcome, result: { ...outcome.result, status: 200, body } };
       },
     });
     const f = fixture({ readOnly: true }, ":memory:", {

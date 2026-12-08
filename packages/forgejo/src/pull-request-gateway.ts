@@ -239,9 +239,9 @@ export function createPullRequestsGateway(fetchAdapter: FetchAdapter): PullReque
         repo,
         await pullCall(fetchAdapter, host, token, pullPath(owner, repo, index), { method: "GET" }),
       ),
-    create: (host, token, owner, repo, input) =>
+    create: async (host, token, owner, repo, input) =>
       Effect.runPromise(writePull(host, token, owner, repo, pullsPath(owner, repo), "POST", input)),
-    edit: (host, token, owner, repo, index, input) =>
+    edit: async (host, token, owner, repo, index, input) =>
       Effect.runPromise(
         writePull(host, token, owner, repo, pullPath(owner, repo, index), "PATCH", input),
       ),

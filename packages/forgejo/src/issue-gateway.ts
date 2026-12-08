@@ -254,11 +254,11 @@ export function createIssuesGateway(fetchAdapter: FetchAdapter): IssuesGateway {
           "issue",
         ),
       ),
-    create: (host, token, owner, repo, input) =>
+    create: async (host, token, owner, repo, input) =>
       Effect.runPromise(
         writeIssue(host, token, owner, repo, issuesPath(owner, repo), "POST", input),
       ),
-    edit: (host, token, owner, repo, index, input) =>
+    edit: async (host, token, owner, repo, index, input) =>
       Effect.runPromise(
         writeIssue(host, token, owner, repo, issuePath(owner, repo, index), "PATCH", input),
       ),
