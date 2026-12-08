@@ -393,7 +393,14 @@ function fakeUpstream(settingsWithDefaults: McpConfig, issues?: string) {
 function fixture(
   settings: Partial<McpConfig> = {},
   databasePath = ":memory:",
-  upstream?: { workflow?: string; issues?: string; sdkConnect?: typeof connectForgejo },
+  upstream?: {
+    workflow?: string;
+    issues?: string;
+    sdkConnect?: typeof connectForgejo;
+    wrapClient?: (
+      client: Awaited<ReturnType<typeof connectForgejo>>,
+    ) => Awaited<ReturnType<typeof connectForgejo>>;
+  },
 ) {
   const settingsWithDefaults = { ...config, ...settings };
   const store = new TaskDatabase(databasePath, settingsWithDefaults.encryptionKey);
@@ -412,9 +419,10 @@ function fixture(
     });
   let sdkServers = 0;
   let effectConnections = 0;
-  const connectEffect: typeof connectForgejo = (args) => {
+  const connectEffect: typeof connectForgejo = async (args) => {
     effectConnections++;
-    return connect(args);
+    const client = await connect(args);
+    return upstream?.wrapClient?.(client) ?? client;
   };
   const app = createApp(
     settingsWithDefaults,
@@ -2265,6 +2273,69 @@ test("watch_pr returns a pollable durable task", async () => {
   f.ci.statuses.c0ffee1 = [{ context: "build", status: "success" }];
   expect((await get()).body.result.result.structuredContent.outcome).toBe("failure");
   expect(f.sdkServers()).toBe(0);
+});
+
+test("an interrupted poll does not commit a late terminal Forgejo result", async () => {
+  const controller = new AbortController();
+  const reading = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let hold = false;
+  const f = fixture({ readOnly: true }, ":memory:", {
+    wrapClient: (client) => ({
+      ...client,
+      async invoke(...args) {
+        const result = await client.invoke(...args);
+        if (hold && String(args[1].endpoint).includes("/commits/")) {
+          reading.resolve();
+          // A compatibility client may finish even after its caller stopped waiting.
+          await release.promise;
+        }
+        return result;
+      },
+    }),
+  });
+  const token = await mint({ scope: "forgejo:read" });
+  const { body } = await f.modern(
+    token,
+    "tools/call",
+    {
+      name: "watch_pr",
+      arguments: { repo: "alice/demo", pr: 7 },
+    },
+    tasksCapability,
+  );
+  const params = { taskId: body.result.taskId };
+  f.ci.statuses.c0ffee1 = [{ context: "build", status: "success" }];
+  hold = true;
+  const poll = f.app(
+    new Request(f.modernRequest(token, "tasks/get", params, tasksCapability), {
+      signal: controller.signal,
+    }),
+  );
+  try {
+    await Promise.race([
+      reading.promise,
+      poll.then(() => {
+        throw new Error("Poll did not read Forgejo");
+      }),
+    ]);
+    controller.abort();
+    expect((await poll).status).toBe(499);
+  } finally {
+    release.resolve();
+  }
+  await Bun.sleep(25);
+  hold = false;
+  f.ci.statuses.c0ffee1 = [];
+  expect((await f.modern(token, "tasks/get", params, tasksCapability)).body.result.status).toBe(
+    "working",
+  );
+  expect(
+    (await f.modern(token, "tasks/cancel", params, tasksCapability)).body.result.resultType,
+  ).toBe("complete");
+  expect((await f.modern(token, "tasks/get", params, tasksCapability)).body.result.status).toBe(
+    "cancelled",
+  );
 });
 
 test("watch_pr answers directly when CI has already finished, and reports tool errors", async () => {

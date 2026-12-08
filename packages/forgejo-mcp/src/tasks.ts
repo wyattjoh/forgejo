@@ -7,6 +7,7 @@ import {
   type Server,
   type ServerContext,
 } from "@modelcontextprotocol/server";
+import { Effect, type Scope } from "effect";
 import { z } from "zod";
 
 /**
@@ -91,12 +92,13 @@ export const taskParams = z.object({ taskId: z.string().min(1).max(1024) });
 export function registerTaskHandlers(
   server: Server,
   { get, cancel }: ReturnType<typeof taskOperations>,
+  signal: AbortSignal,
 ): void {
   server.setRequestHandler("tasks/get", { params: taskParams }, ({ taskId }, ctx) =>
-    get(taskId, declaresTasks(ctx)),
+    Effect.runPromise(Effect.scoped(get(taskId, declaresTasks(ctx))), { signal }),
   );
   server.setRequestHandler("tasks/cancel", { params: taskParams }, ({ taskId }, ctx) =>
-    cancel(taskId, declaresTasks(ctx)),
+    Effect.runPromise(cancel(taskId, declaresTasks(ctx)), { signal }),
   );
 }
 
@@ -104,30 +106,33 @@ export function registerTaskHandlers(
 export function taskOperations(
   store: TaskStore,
   owner: TaskOwner,
-  poll: (task: TaskRecord) => Promise<TaskProgress>,
+  poll: (task: TaskRecord) => Effect.Effect<TaskProgress, unknown, Scope.Scope>,
 ) {
-  const find = (taskId: string) => {
-    const task = store.get(owner, taskId);
-    if (!task) throw unknownTask();
+  const find = Effect.fnUntraced(function* (taskId: string) {
+    const task = yield* Effect.try(() => store.get(owner, taskId));
+    if (!task) return yield* Effect.fail(unknownTask());
     return task;
-  };
-  const get = async (taskId: string, negotiated: boolean) => {
-    if (!negotiated) throw tasksRequired();
-    let task = find(taskId);
+  });
+  const get = Effect.fn("tasks.get")(function* (taskId: string, negotiated: boolean) {
+    if (!negotiated) return yield* Effect.fail(tasksRequired());
+    let task = yield* find(taskId);
     let statusMessage: string | undefined;
     if (task.status === "working") {
-      const progress = await poll(task);
+      const progress = yield* poll(task);
       // A concurrent cancel wins; report whatever the store now holds.
       if (progress.status === "working") {
-        task = find(taskId);
+        task = yield* find(taskId);
         if (task.status === "working") statusMessage = progress.statusMessage;
-      } else
-        task =
+      } else {
+        const finished = yield* Effect.try(() =>
           store.finish(owner, taskId, {
             status: "completed",
             result: progress.result,
             now: Date.now(),
-          }) ?? find(taskId);
+          }),
+        );
+        task = finished ?? (yield* find(taskId));
+      }
     }
     return {
       resultType: "complete",
@@ -135,14 +140,19 @@ export function taskOperations(
       ...(statusMessage ? { statusMessage } : {}),
       ...(task.status === "completed" && task.result ? { result: task.result } : {}),
     };
-  };
-  const cancel = async (taskId: string, negotiated: boolean) => {
-    if (!negotiated) throw tasksRequired();
-    const task = find(taskId);
-    if (!store.finish(owner, task.id, { status: "cancelled", now: Date.now() }))
-      throw new ProtocolError(ProtocolErrorCode.InvalidParams, `Task is already ${task.status}`);
+  });
+  const cancel = Effect.fn("tasks.cancel")(function* (taskId: string, negotiated: boolean) {
+    if (!negotiated) return yield* Effect.fail(tasksRequired());
+    const task = yield* find(taskId);
+    const cancelled = yield* Effect.try(() =>
+      store.finish(owner, task.id, { status: "cancelled", now: Date.now() }),
+    );
+    if (!cancelled)
+      return yield* Effect.fail(
+        new ProtocolError(ProtocolErrorCode.InvalidParams, `Task is already ${task.status}`),
+      );
     return { resultType: "complete" };
-  };
+  });
   return { get, cancel };
 }
 

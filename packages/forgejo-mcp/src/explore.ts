@@ -1,5 +1,6 @@
 import type { CommandOutcome, ForgejoClient } from "@wyattjoh/forgejo";
 import type { CallToolResult } from "@modelcontextprotocol/server";
+import { Effect } from "effect";
 import { z } from "zod";
 
 export const selector = z
@@ -245,12 +246,30 @@ export function exploreTools(): ExploreTool[] {
 }
 
 /** Issues one GET through the core `api` command and turns an unhappy status into an error. */
-export async function get(
+export function get(client: ForgejoClient, command: string, endpoint: string): Promise<Answer> {
+  return Effect.runPromise(getEffect(client, command, endpoint));
+}
+
+/**
+ * Issues one Forgejo GET using the core client's compatibility API.
+ * @param client Authenticated client tied to the operation's abort signal.
+ * @param command Tool name used in failures.
+ * @param endpoint Forgejo API path to read.
+ * @returns The normalized command outcome and response body.
+ */
+export const getEffect = Effect.fnUntraced(function* (
   client: ForgejoClient,
   command: string,
   endpoint: string,
-): Promise<Answer> {
-  const outcome = await client.invoke("api", { endpoint });
+) {
+  const outcome = yield* Effect.tryPromise({
+    try: () => client.invoke("api", { endpoint }),
+    catch: (error) => error,
+  });
+  return normalizeAnswer(command, outcome);
+});
+
+function normalizeAnswer(command: string, outcome: CommandOutcome): Answer {
   if (outcome.status === "error") return { outcome: { ...outcome, command }, body: undefined };
   const status = Number(outcome.result?.status);
   const body = outcome.result?.body;

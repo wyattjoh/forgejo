@@ -9,7 +9,7 @@ import packageJson from "../package.json";
 import type { AuthenticatedUser } from "./auth";
 import type { McpConfig } from "./config";
 import type { TaskStore } from "./tasks";
-import { connectAuthenticated, createWatchTasks } from "./tools";
+import { createWatchTasks, watchConnection } from "./tools";
 
 const jsonHeaders = { "Content-Type": "application/json" };
 
@@ -27,20 +27,20 @@ export async function serveTaskRequest(
   store: TaskStore,
   request: TaskRequest,
 ): Promise<Response> {
-  const operation = Effect.tryPromise({
-    try: async (signal) => {
-      const tasks = createWatchTasks(store, user, () =>
-        connectAuthenticated(config, user, signal, connect),
-      );
-      if (request.method === "tools/call") return tasks.watch(request.args, request.declaresTasks);
-      const run = request.method === "tasks/get" ? tasks.get : tasks.cancel;
-      return run(request.taskId, request.declaresTasks);
-    },
-    catch: (error) =>
+  const tasks = createWatchTasks(store, user, watchConnection(config, user, connect));
+  const operation = Effect.gen(function* () {
+    if (request.method === "tools/call")
+      return yield* tasks.watch(request.args, request.declaresTasks);
+    if (request.method === "tasks/get")
+      return yield* tasks.get(request.taskId, request.declaresTasks);
+    return yield* tasks.cancel(request.taskId, request.declaresTasks);
+  }).pipe(
+    Effect.scoped,
+    Effect.mapError((error) =>
       error instanceof ProtocolError
         ? error
         : new ProtocolError(ProtocolErrorCode.InternalError, "Internal error"),
-  }).pipe(
+    ),
     Effect.map((result) =>
       Response.json(
         {

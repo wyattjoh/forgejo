@@ -7,7 +7,7 @@ import {
   type CommandOutcome,
 } from "@wyattjoh/forgejo";
 import { Server, type CallToolResult, type Tool } from "@modelcontextprotocol/server";
-import { Effect } from "effect";
+import { Effect, type Scope } from "effect";
 import { z } from "zod";
 import type { AuthenticatedUser } from "./auth";
 import { cacheSwagger } from "./swagger-cache";
@@ -294,67 +294,97 @@ export function watchDescriptor(config: McpConfig): StandardTool["tool"] {
 const retentionMinutes = 60;
 
 /**
- * Binds watch creation and polling to the authenticated identity and its current Forgejo connection.
+ * Connects Forgejo with a signal that stays live through the whole watch operation.
+ * @param config Deployment configuration.
+ * @param user Admitted identity.
+ * @param connect Optional connection override.
+ * @returns A connection scoped to the watch request, opened only if needed.
+ */
+export const watchConnection = Effect.fnUntraced(function* (
+  config: McpConfig,
+  user: AuthenticatedUser,
+  connect: typeof connectForgejo | undefined,
+) {
+  const signal = yield* Effect.abortSignal;
+  return yield* Effect.tryPromise(() => connectAuthenticated(config, user, signal, connect));
+});
+
+/**
+ * Binds watch creation, polling, and cancellation to the admitted identity.
+ * @param tasks Durable storage opened by the application.
+ * @param user Admitted identity.
+ * @param connection Lazy Forgejo connection for an observation.
+ * @returns Effect operations shared by both protocol adapters.
  */
 export function createWatchTasks(
   tasks: TaskStore,
   user: AuthenticatedUser,
-  connected: () => Promise<ForgejoClient>,
+  connection: Effect.Effect<ForgejoClient, unknown, Scope.Scope>,
 ) {
   const owner: TaskOwner = { identityId: user.identity.id, clientId: user.clientId };
-  /** Re-evaluates a working watch with the caller's current Forgejo token. */
-  const pollWatch = async (task: TaskRecord): Promise<TaskProgress> => {
+  const pollWatch = Effect.fn("watch.poll")(function* (
+    task: TaskRecord,
+  ): Effect.fn.Return<TaskProgress, unknown, Scope.Scope> {
     const payload = task.payload as WatchPayload;
-    /** A failed reading is retried on the next poll, until the deadline ends the watch. */
+    // A failed reading is retried only on the next poll, until the deadline ends the watch.
     const retry = (statusMessage: string): TaskProgress =>
       Date.now() >= task.deadline
         ? { status: "completed", result: toolResult(unobservedTimeout(payload), false) }
         : { status: "working", statusMessage };
-    try {
-      const observed = await observeWatch(await connected(), payload, payload.sha, {
+    const read = Effect.gen(function* () {
+      const client = yield* connection;
+      const observed = yield* observeWatch(client, payload, payload.sha, {
         createdAt: task.createdAt,
         deadline: task.deadline,
         now: Date.now(),
       });
-      if ("error" in observed)
-        // Only a definitive answer ends the watch; anything else is retried on the next poll.
-        return observed.error.error?.code === "repository.not_found"
-          ? { status: "completed", result: toolResult(observed.error, true) }
-          : retry(observed.error.error?.message ?? "Forgejo request failed");
-      if (observed.evaluation.terminal)
-        return { status: "completed", result: toolResult(observed.evaluation.result, false) };
-      // Keep the latest reading so a deadline that Forgejo cannot answer still reports it.
-      tasks.update(owner, task.id, { ...payload, last: observed.evaluation.snapshot });
-      return { status: "working", statusMessage: observed.evaluation.statusMessage };
-    } catch {
-      return retry("Could not reach Forgejo; retrying");
-    }
-  };
-  const watch = async (args: Record<string, unknown>, negotiated: boolean) => {
-    if (!negotiated) throw tasksRequired();
+      return yield* Effect.try((): TaskProgress => {
+        if ("error" in observed)
+          // Only a definitive answer ends the watch; anything else is retried on the next poll.
+          return observed.error.error?.code === "repository.not_found"
+            ? { status: "completed", result: toolResult(observed.error, true) }
+            : retry(observed.error.error?.message ?? "Forgejo request failed");
+        if (observed.evaluation.terminal)
+          return { status: "completed", result: toolResult(observed.evaluation.result, false) };
+        // Keep the latest reading so a deadline that Forgejo cannot answer still reports it.
+        tasks.update(owner, task.id, { ...payload, last: observed.evaluation.snapshot });
+        return { status: "working", statusMessage: observed.evaluation.statusMessage };
+      });
+    });
+    return yield* read.pipe(
+      Effect.catch(() => Effect.try(() => retry("Could not reach Forgejo; retrying"))),
+    );
+  });
+  const watch = Effect.fn("watch.create")(function* (
+    args: Record<string, unknown>,
+    negotiated: boolean,
+  ) {
+    if (!negotiated) return yield* Effect.fail(tasksRequired());
     const parsed = watchPrSchema.safeParse(args);
     if (!parsed.success) return toolFailure("Invalid tool arguments");
-    try {
-      const now = Date.now(),
-        deadline = now + parsed.data.timeoutMinutes * minute;
-      const observed = await observeWatch(await connected(), parsed.data, undefined, {
+    const now = Date.now(),
+      deadline = now + parsed.data.timeoutMinutes * minute;
+    const create = Effect.gen(function* () {
+      const client = yield* connection;
+      const observed = yield* observeWatch(client, parsed.data, undefined, {
         createdAt: now,
         deadline,
         now,
       });
-      if ("error" in observed) return toolResult(observed.error, true);
-      if (observed.evaluation.terminal) return toolResult(observed.evaluation.result, false);
-      const task = tasks.create(owner, {
-        payload: { ...parsed.data, sha: observed.sha } satisfies WatchPayload,
-        deadline,
-        ttlMs: (parsed.data.timeoutMinutes + retentionMinutes) * minute,
-        now,
+      return yield* Effect.try(() => {
+        if ("error" in observed) return toolResult(observed.error, true);
+        if (observed.evaluation.terminal) return toolResult(observed.evaluation.result, false);
+        const task = tasks.create(owner, {
+          payload: { ...parsed.data, sha: observed.sha } satisfies WatchPayload,
+          deadline,
+          ttlMs: (parsed.data.timeoutMinutes + retentionMinutes) * minute,
+          now,
+        });
+        return createTaskResult(task);
       });
-      return createTaskResult(task);
-    } catch {
-      return failedRequest;
-    }
-  };
+    });
+    return yield* create.pipe(Effect.catch(() => Effect.succeed(failedRequest)));
+  });
   return { watch, ...taskOperations(tasks, owner, pollWatch) };
 }
 
@@ -400,7 +430,7 @@ export function createMcpServer(
   );
   let client: Promise<ForgejoClient> | undefined;
   const connected = () => (client ??= connectAuthenticated(config, user, signal, connect));
-  const watches = tasks && createWatchTasks(tasks, user, connected);
+  const watches = tasks && createWatchTasks(tasks, user, watchConnection(config, user, connect));
   const tools = legacyTools ? [] : standardTools(config);
   server.setRequestHandler("tools/list", async (_request, ctx) => {
     const negotiated = declaresTasks(ctx);
@@ -412,10 +442,13 @@ export function createMcpServer(
       ],
     };
   });
-  if (watches) registerTaskHandlers(server, watches);
+  if (watches) registerTaskHandlers(server, watches, signal);
   server.setRequestHandler("tools/call", async (request, ctx) => {
     if (watches && request.params.name === watchPrName) {
-      return watches.watch(request.params.arguments ?? {}, declaresTasks(ctx));
+      return Effect.runPromise(
+        Effect.scoped(watches.watch(request.params.arguments ?? {}, declaresTasks(ctx))),
+        { signal },
+      );
     }
     if (legacyTools) return legacyTools.call(request.params.name, request.params.arguments ?? {});
     const entry = tools.find(({ tool }) => tool.name === request.params.name);
