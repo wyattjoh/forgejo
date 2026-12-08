@@ -17,7 +17,7 @@ import { schemaVersion } from "@wyattjoh/forgejo/internal/runtime";
 import { buildStamp, cliVersion, versionLine } from "./version";
 import type { HumanInterface } from "./human-interface";
 import { Effect } from "effect";
-import { repoView, repoViewClientLayer, type RepoViewClient } from "@wyattjoh/forgejo";
+import { repoView, repoViewClientLayer } from "@wyattjoh/forgejo";
 
 /** Dependencies injected at the Human and Request CLI boundary. */
 export type CliDependencies = {
@@ -25,7 +25,13 @@ export type CliDependencies = {
   catalog: CommandDefinition[];
   human: HumanInterface | undefined;
   /** Opt-in Effect execution seam for the existing read-only repo view leaf. */
-  effectRepoView?: RepoViewClient["Service"];
+  effectRepoView?: {
+    invoke(
+      command: string,
+      input: Record<string, unknown>,
+      invocation?: Invocation,
+    ): Promise<CommandOutcome>;
+  };
 };
 
 type ParsedHumanCommand = {
@@ -214,7 +220,12 @@ export async function run(
       : decoded.command === "repo view" && dependencies.effectRepoView
         ? await Effect.runPromise(
             repoView(decoded.input).pipe(
-              Effect.provide(repoViewClientLayer(dependencies.effectRepoView)),
+              Effect.provide(
+                repoViewClientLayer({
+                  invoke: (command, input) =>
+                    dependencies.effectRepoView!.invoke(command, input, decoded),
+                }),
+              ),
             ),
           )
         : await execute(decoded, dependencies.catalog, dependencies.capabilities);
