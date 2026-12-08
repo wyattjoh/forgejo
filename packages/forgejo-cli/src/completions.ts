@@ -112,18 +112,33 @@ function generate(
 
 function preserveBashBareFlags(script: string, tree: Completions.CommandDescriptor): string {
   const families = tree.subcommands.filter(({ subcommands }) => subcommands.length);
+  const standalone = tree.subcommands.filter(({ subcommands }) => !subcommands.length);
   const familyCases = families.length
-    ? `    2)\n      case "\${COMP_WORDS[1]}" in\n        ${families.map(({ name }) => name).join("|")}) COMPREPLY+=(--agent) ;;\n      esac ;;\n`
+    ? `    ${families.map(({ name }) => name).join("|")})\n      if (( COMP_CWORD == 2 )) || { (( COMP_CWORD == 3 )) && [[ "\${COMP_WORDS[2]}" != -* ]]; }; then\n        COMPREPLY+=(--agent)\n      fi ;;\n`
     : "";
-  // Effect offers flags only after a dash; keep the existing bare-tab selector suggestions.
+  const standaloneCases = standalone.length
+    ? `    ${standalone.map(({ name }) => name).join("|")})\n      [[ -n "\${COMPREPLY[*]}" ]] || COMPREPLY+=(--agent --dry-run --approve --input-output) ;;\n`
+    : "";
+  // Effect offers flags only after a dash; keep the existing bare-tab suggestions without
+  // displacing generated positional candidates.
   return script.replace("\n_forgejo()\n", "\n_forgejo_effect()\n").replace(
     "complete -F _forgejo forgejo",
     `_forgejo() {
   _forgejo_effect "$@"
   [[ -z "$2" ]] || return 0
-  case "$COMP_CWORD" in
-    1) COMPREPLY+=(--version) ;;
-${familyCases}  esac
+  if (( COMP_CWORD == 1 )); then
+    COMPREPLY+=(--version)
+    return 0
+  fi
+  local i
+  for ((i = 1; i + 1 < COMP_CWORD; i++)); do
+    if [[ "\${COMP_WORDS[i]}" == --input-output && "\${COMP_WORDS[i+1]}" == json ]]; then
+      COMPREPLY+=(--dry-run --approve)
+      return 0
+    fi
+  done
+  case "\${COMP_WORDS[1]}" in
+${familyCases}${standaloneCases}  esac
 }
 complete -F _forgejo forgejo`,
   );

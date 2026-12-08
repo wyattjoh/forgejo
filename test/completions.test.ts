@@ -54,10 +54,12 @@ test("Bash completes leaf-specific flags and preserves the existing safety sugge
          COMP_LINE="${"${COMP_WORDS[*]}"}"
          COMP_POINT=${"${#COMP_LINE}"}
          _forgejo forgejo "${"${!#}"}"
-         printf '%s\\n' "${"${COMPREPLY[@]}"}"
+         printf '%s\\n' "${"${COMPREPLY[*]}"}"
        }
        suggest ''
        suggest issue ''
+       suggest api ''
+       suggest --input-output json ''
        suggest --ver
        suggest issue cr
        suggest issue create --
@@ -73,7 +75,14 @@ test("Bash completes leaf-specific flags and preserves the existing safety sugge
   ]);
   expect(stderr).toBe("");
   expect(exit).toBe(0);
-  expect(stdout.split("\n")).toEqual(
+  const [root, family, standalone, request] = stdout.split("\n").map((line) => line.split(" "));
+  expect(root).toEqual(expect.arrayContaining(["issue", "--version"]));
+  expect(family).toEqual(expect.arrayContaining(["create", "--agent"]));
+  expect(standalone).toEqual(
+    expect.arrayContaining(["--agent", "--dry-run", "--approve", "--input-output"]),
+  );
+  expect(request).toEqual(expect.arrayContaining(["issue", "--dry-run", "--approve"]));
+  expect(stdout.split(/\s+/)).toEqual(
     expect.arrayContaining([
       "--version",
       "create",
@@ -88,8 +97,6 @@ test("Bash completes leaf-specific flags and preserves the existing safety sugge
       "scripts",
     ]),
   );
-  expect(stdout.split("\n").filter((value) => value === "--version").length).toBeGreaterThan(2);
-  expect(stdout.split("\n").filter((value) => value === "--agent").length).toBeGreaterThan(1);
   expect(stdout).not.toContain("--clear-labels");
 });
 

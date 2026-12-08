@@ -3079,12 +3079,24 @@ _forgejo_run_rerun()
 _forgejo() {
   _forgejo_effect "$@"
   [[ -z "$2" ]] || return 0
-  case "$COMP_CWORD" in
-    1) COMPREPLY+=(--version) ;;
-    2)
-      case "${COMP_WORDS[1]}" in
-        smoke|auth|repo|issue|pr|workflow|run) COMPREPLY+=(--agent) ;;
-      esac ;;
+  if (( COMP_CWORD == 1 )); then
+    COMPREPLY+=(--version)
+    return 0
+  fi
+  local i
+  for ((i = 1; i + 1 < COMP_CWORD; i++)); do
+    if [[ "${COMP_WORDS[i]}" == --input-output && "${COMP_WORDS[i+1]}" == json ]]; then
+      COMPREPLY+=(--dry-run --approve)
+      return 0
+    fi
+  done
+  case "${COMP_WORDS[1]}" in
+    smoke|auth|repo|issue|pr|workflow|run)
+      if (( COMP_CWORD == 2 )) || { (( COMP_CWORD == 3 )) && [[ "${COMP_WORDS[2]}" != -* ]]; }; then
+        COMPREPLY+=(--agent)
+      fi ;;
+    api)
+      [[ -n "${COMPREPLY[*]}" ]] || COMPREPLY+=(--agent --dry-run --approve --input-output) ;;
   esac
 }
 complete -F _forgejo forgejo
