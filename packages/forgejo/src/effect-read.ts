@@ -38,7 +38,8 @@ export function decodeCommandInput(
   input: CommandDefinition["input"],
   value: unknown,
 ): { success: true; data: Record<string, unknown> } | { success: false; issues: z.ZodIssue[] } {
-  const decoded = inputDecoders.get(input)?.(value);
+  const decoder = inputDecoders.get(input);
+  const decoded = decoder && wireObject(value) ? decoder(value) : undefined;
   if (decoded?._tag === "Success") return { success: true, data: decoded.success };
   const legacy = input.safeParse(value);
   if (!legacy.success) return { success: false, issues: legacy.error.issues };
@@ -48,6 +49,17 @@ export function decodeCommandInput(
       issues: [{ code: "custom", path: [], message: decoded.failure.message }],
     };
   return { success: true, data: legacy.data };
+}
+
+// Promise callers can pass JS-only objects. Zod's strict objects check enumerable
+// string keys (including inherited ones); Effect's excess-key check uses own keys.
+function wireObject(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return true;
+  const prototype = Object.getPrototypeOf(value);
+  return (
+    (prototype === Object.prototype || prototype === null) &&
+    Reflect.ownKeys(value).length === Object.keys(value).length
+  );
 }
 
 /**

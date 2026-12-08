@@ -157,6 +157,9 @@ test("repo view's public Zod object and Promise executor retain selector validat
     { host, repo: "octo/demo/extra" },
     { host, repo: 42 },
     { host, repo: "octo/demo", extra: true },
+    Object.assign(Object.create({ extra: true }), { host, repo: "octo/demo" }),
+    { host, repo: "octo/demo", [Symbol("metadata")]: true },
+    Object.defineProperty({ host, repo: "octo/demo" }, "metadata", { value: true }),
   ]) {
     const original = legacyInput.safeParse(input);
     const projected = schema.safeParse(input);
