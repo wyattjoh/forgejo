@@ -16,7 +16,7 @@ import {
 import { schemaVersion } from "@wyattjoh/forgejo/internal/runtime";
 import { buildStamp, cliVersion, versionLine } from "./version";
 import type { HumanInterface } from "./human-interface";
-import { parseEffectHuman } from "./effect-human";
+import { parseEffectHuman, type HumanLeaf } from "./effect-human";
 import { Effect } from "effect";
 import { repoView, repoViewClientLayer } from "@wyattjoh/forgejo";
 
@@ -416,19 +416,11 @@ async function decodeEffectHuman(
   catalog: CommandDefinition[],
 ): Promise<ParsedHumanCommand | CommandOutcome | undefined> {
   let parsed: ParsedHumanCommand | undefined;
+  const { leaves, descriptions } = effectHumanMetadata(catalog);
   const error = await parseEffectHuman(
     argv,
-    catalog.map((definition) => {
-      const surface = humanSurface(definition);
-      return {
-        name: definition.name,
-        description: definition.description,
-        positional: surface.positional,
-        options: [...commonOptions, ...surface.options],
-        repeated: repeatableOptions(definition.name),
-      };
-    }),
-    familyDescriptions,
+    leaves,
+    descriptions,
     versionLine(),
     stdout,
     stderr,
@@ -561,6 +553,31 @@ export function humanSurface(definition: CommandDefinition): {
     positional,
     fields: Object.keys(inputShape(definition.input)),
     options: leafOptions(definition, positional),
+  };
+}
+
+/**
+ * Projects the catalog into the metadata shared by Effect argv parsing and completions.
+ *
+ * @param catalog Every command to describe, regardless of its execution path.
+ * @returns Human leaf options, positionals, and descriptions of their command families.
+ */
+export function effectHumanMetadata(catalog: CommandDefinition[]): {
+  leaves: HumanLeaf[];
+  descriptions: Record<string, string>;
+} {
+  return {
+    leaves: catalog.map((definition) => {
+      const surface = humanSurface(definition);
+      return {
+        name: definition.name,
+        description: definition.description,
+        positional: surface.positional,
+        options: [...commonOptions, ...surface.options],
+        repeated: repeatableOptions(definition.name),
+      };
+    }),
+    descriptions: familyDescriptions,
   };
 }
 

@@ -1,5 +1,5 @@
 {
-  "lockHash": "05dc428b98e09105fa561b402e96ab52c1db4b229d9df773898f6f05d9bae254",
+  "lockHash": "6cf3a56384f114dcab8ca31607041b785fcbd1f166debceeab782a1f713d6a94",
   "workspaces": [
     {
       "path": "packages/forgejo",

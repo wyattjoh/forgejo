@@ -1,22 +1,1347 @@
 #compdef forgejo
-# Zsh completion for forgejo. Generated from the Command catalog; do not edit.
+###-begin-forgejo-completions-###
+#
+# Static completion script for Zsh
+#
+# Generated from the Forgejo command catalog; do not edit.
+# Install completions/_forgejo for zsh.
+#
 
 _forgejo() {
-  if (( CURRENT == 2 )); then
-    _values 'command family' 'api' 'auth' 'issue' 'pr' 'repo' 'run' 'smoke' 'workflow' '--version[print CLI version]'
-    return
-  fi
+  local context state state_descr line
+  typeset -A opt_args
 
-  case "$words[2]" in
-    auth) _values 'leaf command' 'login' 'status' 'logout' '--agent[emit a typed outcome without prompting or inference]' ;;
-    issue) _values 'leaf command' 'list' 'view' 'create' 'edit' 'close' 'reopen' 'comment' 'delete' 'pin' 'unpin' 'status' '--agent[emit a typed outcome without prompting or inference]' ;;
-    pr) _values 'leaf command' 'list' 'view' 'create' 'edit' 'comment' 'diff' 'checkout' 'checks' 'review' 'merge' '--agent[emit a typed outcome without prompting or inference]' ;;
-    repo) _values 'leaf command' 'list' 'view' 'clone' 'create' 'edit' 'rename' 'archive' 'unarchive' 'delete' 'fork' '--agent[emit a typed outcome without prompting or inference]' ;;
-    run) _values 'leaf command' 'list' 'view' 'cancel' 'delete' 'download' 'watch' 'rerun' '--agent[emit a typed outcome without prompting or inference]' ;;
-    smoke) _values 'leaf command' 'echo' '--agent[emit a typed outcome without prompting or inference]' ;;
-    workflow) _values 'leaf command' 'list' 'view' 'run' '--agent[emit a typed outcome without prompting or inference]' ;;
-    *) _arguments '--agent[emit a typed outcome without prompting or inference]' '--dry-run[plan without mutation]' '--approve[approve a mutation plan]:approval grant:' '--input-output[use strict Request mode]:format:(json)' ;;
+  local -a commands
+  commands=(
+    'api:Call an advertised Forgejo API operation directly'
+    'smoke:Verify the request, approval, and output path'
+    'auth:Manage credentials for Forgejo hosts'
+    'repo:Create, inspect, and manage repositories'
+    'issue:Create, inspect, and manage issues'
+    'pr:Create, inspect, review, and merge pull requests'
+    'workflow:Inspect local workflow files and dispatch them on the Host'
+    'run:Inspect and manage Actions runs'
+  )
+
+  local -a specs
+  specs=(
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '1:command:->command'
+    '*::arg:->args'
+  )
+
+  _arguments -C "${specs[@]}"
+
+  case "$state" in
+    command)
+      _describe -t commands 'commands' commands
+      ;;
+    args)
+      case "$words[1]" in
+        api)
+          _forgejo_api
+          ;;
+        smoke)
+          _forgejo_smoke
+          ;;
+        auth)
+          _forgejo_auth
+          ;;
+        repo)
+          _forgejo_repo
+          ;;
+        issue)
+          _forgejo_issue
+          ;;
+        pr)
+          _forgejo_pr
+          ;;
+        workflow)
+          _forgejo_workflow
+          ;;
+        run)
+          _forgejo_run
+          ;;
+      esac
+      ;;
   esac
 }
 
-_forgejo "$@"
+_forgejo_api() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--method)--method[HTTP method]:value:'
+    '*--header[HTTP header, repeatable]:value:'
+    '*--raw-field[Raw request field, repeatable]:value:'
+    '*--field[Request field, repeatable]:value:'
+    '(--input)--input[Read request bytes from a file or standard input]:file:_files'
+    '(--page)--page[Page number]:value:'
+    '(--limit)--limit[Maximum results per page]:value:'
+    '(--all)--all[Include all results]'
+    '(--include)--include[Include response headers]'
+    '(--output)--output[Write output to a file]:file:_files'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':endpoint:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_smoke() {
+  local context state state_descr line
+  typeset -A opt_args
+
+  local -a commands
+  commands=(
+    'echo:Echo a value back to verify the request and approval path'
+  )
+
+  local -a specs
+  specs=(
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '1:command:->command'
+    '*::arg:->args'
+  )
+
+  _arguments -C "${specs[@]}"
+
+  case "$state" in
+    command)
+      _describe -t commands 'commands' commands
+      ;;
+    args)
+      case "$words[1]" in
+        echo)
+          _forgejo_smoke_echo
+          ;;
+      esac
+      ;;
+  esac
+}
+
+_forgejo_smoke_echo() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--value)--value[Value to echo]:value:'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_auth() {
+  local context state state_descr line
+  typeset -A opt_args
+
+  local -a commands
+  commands=(
+    'login:Store credentials for a Forgejo host'
+    'status:Show stored credential and profile status for a host'
+    'logout:Remove stored credentials for a host'
+  )
+
+  local -a specs
+  specs=(
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '1:command:->command'
+    '*::arg:->args'
+  )
+
+  _arguments -C "${specs[@]}"
+
+  case "$state" in
+    command)
+      _describe -t commands 'commands' commands
+      ;;
+    args)
+      case "$words[1]" in
+        login)
+          _forgejo_auth_login
+          ;;
+        status)
+          _forgejo_auth_status
+          ;;
+        logout)
+          _forgejo_auth_logout
+          ;;
+      esac
+      ;;
+  esac
+}
+
+_forgejo_auth_login() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--url)--url[Forgejo host URL]:value:'
+    '(--token-stdin)--token-stdin[Read the token from standard input]'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_auth_status() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_auth_logout() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_repo() {
+  local context state state_descr line
+  typeset -A opt_args
+
+  local -a commands
+  commands=(
+    'list:List repositories for an owner or the authenticated account'
+    'view:Show a repository'\''s metadata'
+    'clone:Clone a repository and configure its Git remote'
+    'create:Create a repository, optionally wiring it to a local source'
+    'edit:Change a repository'\''s description, website, default branch, or visibility'
+    'rename:Rename a repository'
+    'archive:Archive a repository, making it read-only'
+    'unarchive:Restore an archived repository to writable'
+    'delete:Permanently delete a repository'
+    'fork:Fork a repository under an account or organization'
+  )
+
+  local -a specs
+  specs=(
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '1:command:->command'
+    '*::arg:->args'
+  )
+
+  _arguments -C "${specs[@]}"
+
+  case "$state" in
+    command)
+      _describe -t commands 'commands' commands
+      ;;
+    args)
+      case "$words[1]" in
+        list)
+          _forgejo_repo_list
+          ;;
+        view)
+          _forgejo_repo_view
+          ;;
+        clone)
+          _forgejo_repo_clone
+          ;;
+        create)
+          _forgejo_repo_create
+          ;;
+        edit)
+          _forgejo_repo_edit
+          ;;
+        rename)
+          _forgejo_repo_rename
+          ;;
+        archive)
+          _forgejo_repo_archive
+          ;;
+        unarchive)
+          _forgejo_repo_unarchive
+          ;;
+        delete)
+          _forgejo_repo_delete
+          ;;
+        fork)
+          _forgejo_repo_fork
+          ;;
+      esac
+      ;;
+  esac
+}
+
+_forgejo_repo_list() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--owner)--owner[Repository owner]:value:'
+    '(--page)--page[Page number]:value:'
+    '(--limit)--limit[Maximum results per page]:value:'
+    '(--visibility)--visibility[Repository visibility]:value:'
+    '(--archived)--archived[Include archived repositories]:value:'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':owner:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_repo_view() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':repo:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_repo_clone() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--remote)--remote[Git remote name]:value:'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':repo:'
+    ':directory:_directories'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_repo_create() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--owner)--owner[Repository owner]:value:'
+    '(--description)--description[Repository description]:value:'
+    '(--private)--private[Make the repository private]'
+    '(--init)--init[Initialize the repository]'
+    '(--default-branch)--default-branch[Default branch name]:value:'
+    '(--source)--source[Source repository]:value:'
+    '(--remote)--remote[Git remote name]:value:'
+    '(--push)--push[Push the current branch after creation]'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':name:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_repo_edit() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--description)--description[Repository description]:value:'
+    '(--website)--website[Repository website URL]:value:'
+    '(--default-branch)--default-branch[Default branch name]:value:'
+    '(--visibility)--visibility[Repository visibility]:value:'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':repo:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_repo_rename() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':name:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_repo_archive() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':repo:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_repo_unarchive() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':repo:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_repo_delete() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':repo:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_repo_fork() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--owner)--owner[Repository owner]:value:'
+    '(--name)--name[Repository name]:value:'
+    '(--clone)--clone[Clone the fork locally]'
+    '(--remote)--remote[Git remote name]:value:'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':repo:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_issue() {
+  local context state state_descr line
+  typeset -A opt_args
+
+  local -a commands
+  commands=(
+    'list:List issues in a repository'
+    'view:Show one issue, optionally with its comments'
+    'create:Open an issue, with optional labels and assignees'
+    'edit:Change an issue'\''s title, body, labels, assignees, or due date'
+    'close:Close an issue'
+    'reopen:Reopen a closed issue'
+    'comment:Add a comment to an issue'
+    'delete:Permanently delete an issue'
+    'pin:Pin an issue to the top of the list'
+    'unpin:Remove an issue'\''s pin'
+    'status:Summarize open issues in a repository'
+  )
+
+  local -a specs
+  specs=(
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '1:command:->command'
+    '*::arg:->args'
+  )
+
+  _arguments -C "${specs[@]}"
+
+  case "$state" in
+    command)
+      _describe -t commands 'commands' commands
+      ;;
+    args)
+      case "$words[1]" in
+        list)
+          _forgejo_issue_list
+          ;;
+        view)
+          _forgejo_issue_view
+          ;;
+        create)
+          _forgejo_issue_create
+          ;;
+        edit)
+          _forgejo_issue_edit
+          ;;
+        close)
+          _forgejo_issue_close
+          ;;
+        reopen)
+          _forgejo_issue_reopen
+          ;;
+        comment)
+          _forgejo_issue_comment
+          ;;
+        delete)
+          _forgejo_issue_delete
+          ;;
+        pin)
+          _forgejo_issue_pin
+          ;;
+        unpin)
+          _forgejo_issue_unpin
+          ;;
+        status)
+          _forgejo_issue_status
+          ;;
+      esac
+      ;;
+  esac
+}
+
+_forgejo_issue_list() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--state)--state[Issue or pull request state]:value:'
+    '*--label[Label, repeatable]:value:'
+    '*--assignee[Assignee, repeatable]:value:'
+    '(--author)--author[Author login]:value:'
+    '(--mention)--mention[Mentioned login]:value:'
+    '(--milestone)--milestone[Milestone name]:value:'
+    '(--search)--search[Search query]:value:'
+    '(--type)--type[Issue type]:value:'
+    '(--sort)--sort[Sort field]:value:'
+    '(--page)--page[Page number]:value:'
+    '(--limit)--limit[Maximum results per page]:value:'
+    '(--all)--all[Include all results]'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_issue_view() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--comments)--comments[Include comments]'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':index:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_issue_create() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--title)--title[Title]:value:'
+    '(--body)--body[Body text]:value:'
+    '(--body-file)--body-file[Read body text from a file]:file:_files'
+    '*--assignee[Assignee, repeatable]:value:'
+    '*--label[Label, repeatable]:value:'
+    '(--milestone)--milestone[Milestone name]:value:'
+    '(--due-date)--due-date[Due date]:value:'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_issue_edit() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--title)--title[Title]:value:'
+    '(--body)--body[Body text]:value:'
+    '(--body-file)--body-file[Read body text from a file]:file:_files'
+    '*--assignee[Assignee, repeatable]:value:'
+    '*--label[Label, repeatable]:value:'
+    '(--clear-labels)--clear-labels[Remove every label]'
+    '(--milestone)--milestone[Milestone name]:value:'
+    '(--due-date)--due-date[Due date]:value:'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':index:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_issue_close() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':index:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_issue_reopen() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':index:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_issue_comment() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--body)--body[Body text]:value:'
+    '(--body-file)--body-file[Read body text from a file]:file:_files'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':index:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_issue_delete() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':index:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_issue_pin() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':index:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_issue_unpin() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':index:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_issue_status() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_pr() {
+  local context state state_descr line
+  typeset -A opt_args
+
+  local -a commands
+  commands=(
+    'list:List pull requests in a repository'
+    'view:Show one pull request, optionally with its comments'
+    'create:Open a pull request from a head branch onto a base'
+    'edit:Change a pull request'\''s title, body, base, labels, or assignees'
+    'comment:Add a comment to a pull request'
+    'diff:Fetch a pull request'\''s diff or patch'
+    'checkout:Check out a pull request'\''s head branch locally'
+    'checks:Report check runs for a pull request'
+    'review:Submit a review approving, commenting, or requesting changes'
+    'merge:Merge a pull request using exactly one merge method'
+  )
+
+  local -a specs
+  specs=(
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '1:command:->command'
+    '*::arg:->args'
+  )
+
+  _arguments -C "${specs[@]}"
+
+  case "$state" in
+    command)
+      _describe -t commands 'commands' commands
+      ;;
+    args)
+      case "$words[1]" in
+        list)
+          _forgejo_pr_list
+          ;;
+        view)
+          _forgejo_pr_view
+          ;;
+        create)
+          _forgejo_pr_create
+          ;;
+        edit)
+          _forgejo_pr_edit
+          ;;
+        comment)
+          _forgejo_pr_comment
+          ;;
+        diff)
+          _forgejo_pr_diff
+          ;;
+        checkout)
+          _forgejo_pr_checkout
+          ;;
+        checks)
+          _forgejo_pr_checks
+          ;;
+        review)
+          _forgejo_pr_review
+          ;;
+        merge)
+          _forgejo_pr_merge
+          ;;
+      esac
+      ;;
+  esac
+}
+
+_forgejo_pr_list() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--state)--state[Issue or pull request state]:value:'
+    '(--base)--base[Base branch]:value:'
+    '(--head)--head[Head branch]:value:'
+    '(--author)--author[Author login]:value:'
+    '*--label[Label, repeatable]:value:'
+    '(--milestone)--milestone[Milestone name]:value:'
+    '(--sort)--sort[Sort field]:value:'
+    '(--page)--page[Page number]:value:'
+    '(--limit)--limit[Maximum results per page]:value:'
+    '(--all)--all[Include all results]'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_pr_view() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--comments)--comments[Include comments]'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':index:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_pr_create() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--title)--title[Title]:value:'
+    '(--body)--body[Body text]:value:'
+    '(--body-file)--body-file[Read body text from a file]:file:_files'
+    '(--base)--base[Base branch]:value:'
+    '(--head)--head[Head branch]:value:'
+    '*--assignee[Assignee, repeatable]:value:'
+    '*--label[Label, repeatable]:value:'
+    '(--milestone)--milestone[Milestone name]:value:'
+    '*--reviewer[Reviewer, repeatable]:value:'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_pr_edit() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--title)--title[Title]:value:'
+    '(--body)--body[Body text]:value:'
+    '(--body-file)--body-file[Read body text from a file]:file:_files'
+    '(--base)--base[Base branch]:value:'
+    '*--assignee[Assignee, repeatable]:value:'
+    '*--label[Label, repeatable]:value:'
+    '(--clear-labels)--clear-labels[Remove every label]'
+    '(--milestone)--milestone[Milestone name]:value:'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':index:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_pr_comment() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--body)--body[Body text]:value:'
+    '(--body-file)--body-file[Read body text from a file]:file:_files'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':index:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_pr_diff() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--patch)--patch[Request patch output]'
+    '(--binary)--binary[Include binary changes]'
+    '(--output)--output[Write output to a file]:file:_files'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':index:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_pr_checkout() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--branch)--branch[Local branch name]:value:'
+    '(--force)--force[Force the operation]'
+    '(--remote)--remote[Git remote name]:value:'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':index:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_pr_checks() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--watch)--watch[Wait for completion]'
+    '(--interval)--interval[Polling interval, such as 5s or 1m]:value:'
+    '(--timeout)--timeout[Polling timeout, such as 5m or 1h]:value:'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':index:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_pr_review() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--request-changes)--request-changes[Request changes]'
+    '(--comment)--comment[Leave a comment review]'
+    '(--body)--body[Body text]:value:'
+    '(--body-file)--body-file[Read body text from a file]:file:_files'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':index:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_pr_merge() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--merge)--merge[Merge with a merge commit]'
+    '(--rebase)--rebase[Merge by rebasing]'
+    '(--rebase-merge)--rebase-merge[Rebase then merge]'
+    '(--squash)--squash[Squash commits when merging]'
+    '(--fast-forward-only)--fast-forward-only[Allow only fast-forward merges]'
+    '(--delete-branch)--delete-branch[Delete the branch after merging]'
+    '(--match-head)--match-head[Match pull requests by head branch]:value:'
+    '(--when-checks-succeed)--when-checks-succeed[Wait for required checks]'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':index:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_workflow() {
+  local context state state_descr line
+  typeset -A opt_args
+
+  local -a commands
+  commands=(
+    'list:List workflow files in the local working directory'
+    'view:Show a workflow file from the local working directory'
+    'run:Dispatch a workflow on the Host'
+  )
+
+  local -a specs
+  specs=(
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '1:command:->command'
+    '*::arg:->args'
+  )
+
+  _arguments -C "${specs[@]}"
+
+  case "$state" in
+    command)
+      _describe -t commands 'commands' commands
+      ;;
+    args)
+      case "$words[1]" in
+        list)
+          _forgejo_workflow_list
+          ;;
+        view)
+          _forgejo_workflow_view
+          ;;
+        run)
+          _forgejo_workflow_run
+          ;;
+      esac
+      ;;
+  esac
+}
+
+_forgejo_workflow_list() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_workflow_view() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':workflow:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_workflow_run() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--ref)--ref[Git ref; run list reads a short name as refs/heads/<branch>]:value:'
+    '*--field[Workflow input field, sent verbatim, repeatable]:value:'
+    '(--watch)--watch[Wait for completion]'
+    '(--interval)--interval[Polling interval, such as 5s or 1m]:value:'
+    '(--timeout)--timeout[Polling timeout, such as 5m or 1h]:value:'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':workflow:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_run() {
+  local context state state_descr line
+  typeset -A opt_args
+
+  local -a commands
+  commands=(
+    'list:List Actions runs in a repository'
+    'view:Show one Actions run, optionally with job logs'
+    'cancel:Cancel an in-progress Actions run'
+    'delete:Delete an Actions run and its logs'
+    'download:Download an Actions run'\''s artifacts'
+    'watch:Poll an Actions run until it settles'
+    'rerun:Rerun an Actions run, which needs a Host extension'
+  )
+
+  local -a specs
+  specs=(
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '1:command:->command'
+    '*::arg:->args'
+  )
+
+  _arguments -C "${specs[@]}"
+
+  case "$state" in
+    command)
+      _describe -t commands 'commands' commands
+      ;;
+    args)
+      case "$words[1]" in
+        list)
+          _forgejo_run_list
+          ;;
+        view)
+          _forgejo_run_view
+          ;;
+        cancel)
+          _forgejo_run_cancel
+          ;;
+        delete)
+          _forgejo_run_delete
+          ;;
+        download)
+          _forgejo_run_download
+          ;;
+        watch)
+          _forgejo_run_watch
+          ;;
+        rerun)
+          _forgejo_run_rerun
+          ;;
+      esac
+      ;;
+  esac
+}
+
+_forgejo_run_list() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--workflow)--workflow[Workflow name or ID]:value:'
+    '(--event)--event[Workflow event]:value:'
+    '(--status)--status[Run status]:value:'
+    '(--ref)--ref[Git ref; run list reads a short name as refs/heads/<branch>]:value:'
+    '(--commit)--commit[Commit SHA]:value:'
+    '(--run-number)--run-number[Run number]:value:'
+    '(--page)--page[Page number]:value:'
+    '(--limit)--limit[Maximum results per page]:value:'
+    '(--all)--all[Include all results]'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_run_view() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--job)--job[Job name]:value:'
+    '(--job-id)--job-id[Job ID]:value:'
+    '(--log)--log[Include job logs]'
+    '(--log-failed)--log-failed[Include failed job logs]'
+    '(--output)--output[Write output to a file]:file:_files'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':run:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_run_cancel() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':run:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_run_delete() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':run:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_run_download() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '*--artifact[Artifact name, repeatable]:value:'
+    '(--dir)--dir[Download directory]:directory:_directories'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':run:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_run_watch() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--interval)--interval[Polling interval, such as 5s or 1m]:value:'
+    '(--timeout)--timeout[Polling timeout, such as 5m or 1h]:value:'
+    '(--exit-status)--exit-status[Exit nonzero when the run fails]'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':run:'
+  )
+  _arguments "${specs[@]}"
+}
+
+_forgejo_run_rerun() {
+  local -a specs
+  specs=(
+    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '(--dry-run)--dry-run[Show planned effects without executing them]'
+    '(--host)--host[Forgejo host URL or configured host name]:value:'
+    '(--repo)--repo[Repository selector]:value:'
+    '(--job)--job[Job name]:value:'
+    '(--job-id)--job-id[Job ID]:value:'
+    '(--version -V)--version[Print CLI version]'
+    '(--version -V)-V[Print CLI version]'
+    '(--agent)--agent[Emit a typed outcome without prompting or inference]'
+    '(--input-output)--input-output[Use strict Request mode]:value:(json)'
+    ':run:'
+  )
+  _arguments "${specs[@]}"
+}
+
+# Handle both direct invocation and autoload
+if [[ "${zsh_eval_context[-1]}" == "loadautofunc" ]]; then
+  _forgejo "$@"
+else
+  compdef _forgejo forgejo
+fi
+###-end-forgejo-completions-###

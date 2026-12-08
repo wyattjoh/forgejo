@@ -22,6 +22,13 @@ export type HumanLeaf = {
 
 const bareApproval = "\0";
 
+type OnCommand = (
+  name: string,
+  positionals: string[],
+  options: Record<string, unknown>,
+  approval: (boolean | string)[],
+) => void;
+
 // The CLI runner includes wizard, file, and subprocess facilities in its environment.
 // This adapter enables only help/version and string/boolean params; no platform I/O is exposed.
 const parserEnvironment = Layer.mergeAll(
@@ -45,21 +52,19 @@ const parserEnvironment = Layer.mergeAll(
   ),
 );
 
-/** Parses Human argv with catalog-derived Effect commands and the legacy output channels. */
-export async function parseEffectHuman(
-  argv: string[],
+/**
+ * Builds the shared Effect command tree without running a handler or acquiring platform services.
+ *
+ * @param leaves The catalog's Human-mode argument and flag metadata.
+ * @param descriptions One-line descriptions keyed by command family.
+ * @param onCommand Optional callback to receive parsed input when the tree is run.
+ * @returns The Effect command tree and the set of family names used by argv normalization.
+ */
+export function makeEffectHuman(
   leaves: HumanLeaf[],
   descriptions: Record<string, string>,
-  version: string,
-  stdout: (text: string) => void,
-  stderr: (text: string) => void,
-  onCommand: (
-    name: string,
-    positionals: string[],
-    options: Record<string, unknown>,
-    approval: (boolean | string)[],
-  ) => void,
-): Promise<string | undefined> {
+  onCommand?: OnCommand,
+) {
   type Subcommand = Command.Command<string, never, unknown, CliError.CliError>;
   const families = new Map<string, Subcommand[]>();
   const children: Subcommand[] = [];
@@ -108,7 +113,7 @@ export async function parseEffectHuman(
         const approvals = Array.isArray(approve)
           ? approve.map((value: string) => (value === bareApproval ? true : value))
           : [];
-        onCommand(
+        onCommand?.(
           leaf.name,
           parsed.params.flatMap((value) =>
             typeof value === "string" ? [value] : Option.toArray(value),
@@ -137,6 +142,20 @@ export async function parseEffectHuman(
     Command.withDescription("A safe CLI for Forgejo"),
     Command.withSubcommands(children),
   );
+  return { program, families };
+}
+
+/** Parses Human argv with catalog-derived Effect commands and the legacy output channels. */
+export async function parseEffectHuman(
+  argv: string[],
+  leaves: HumanLeaf[],
+  descriptions: Record<string, string>,
+  version: string,
+  stdout: (text: string) => void,
+  stderr: (text: string) => void,
+  onCommand: OnCommand,
+): Promise<string | undefined> {
+  const { program, families } = makeEffectHuman(leaves, descriptions, onCommand);
   const formatter = CliOutput.defaultFormatter({ colors: false });
   const helpFlag = {
     ...GlobalFlag.Help,
