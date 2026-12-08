@@ -108,18 +108,20 @@ intended read/write policy.
 
 ## Effect MCP compatibility testing
 
-The Bun service still selects the SDK path by default. The authenticated HTTP application can
-exercise the replacement via `createApp(..., { effectStandardTools: true })` (the fifth argument).
-Effect serves `server/discover`, `tools/list`, and read-only `tools/call`, using the same tool
-schemas and Forgejo core as the SDK path. Both paths share the existing HTTP admission, OAuth,
-and database handling.
+The Bun service still selects the SDK path by default. In tests, pass
+`{ effectMutations: true }` as the fifth argument to `createApp` to exercise standard discovery,
+listings and catalog calls through Effect, including writes allowed by the deployment's existing
+policy. `{ effectStandardTools: true }` opts into discovery, listings and reads only;
+`{ effectWorkflowDispatch: true }` retains the separate modern `workflow_run` tracer. All paths
+share HTTP admission, OAuth, the catalog's validation and approvals, and the task database.
 
 - Legacy clients keep the SDK's stateless HTTP framing for initialization, notifications, batches,
   and JSON replies. Effect 4.2's 2025 HTTP adapters are sessionful. The legacy framing delegates
-  standard listings and reads to Effect, so it does not maintain a separate tool implementation.
+  standard listings and calls to Effect in the full opt-in, including writes.
 - The modern SDK retains its routing, envelope, and continuation errors. It also handles
   `tools/list` with a cursor: the existing handler ignores cursors, but Effect rejects them.
-  Mutations and other non-migrated methods keep their existing handlers.
+  These are decisions made before execution. If the SDK admits a write in the full opt-in, it
+  delegates to the same Effect tool handler; no call falls back after dispatch.
 - Effect advertises the Tasks extension and lists `watch_pr` only when the request declares it.
   Effect 4.2.0 has no `tasks/get` or `tasks/cancel` handler, and its tool result schema requires
   `content` rather than supporting `resultType: "task"`. A first-party adapter serves those three
@@ -132,7 +134,10 @@ and database handling.
 `bun test test/mcp-oauth.test.ts` checks both eras at the authenticated `/mcp` endpoint, including
 legacy negotiation and stateless batches, modern validation errors, and watch creation, polling,
 results, cancellation, ownership, restart and token rotation, and expiry and pruning with Effect
-opted in.
+opted in. The write tests use a loopback Forgejo upstream and verify that a lost mutation answer
+reports `unknown` without retrying. The same staged HTTP write transport is available to
+`connectForgejo({ ..., effectWrites: true })` and to the CLI via `FORGEJO_EFFECT_WRITES=1`.
+It leaves GET lookups alone and does not follow redirects on state-changing requests.
 
 ## Native Nix packaging
 

@@ -1,6 +1,12 @@
 import { createHash } from "node:crypto";
+import { Effect } from "effect";
 import { abandonBody } from "./adapters";
-import { compareManifest, type Diagnostic, type TransmittedFailure } from "./runtime";
+import {
+  compareManifest,
+  wasTransmitted,
+  type Diagnostic,
+  type TransmittedFailure,
+} from "./runtime";
 
 /**
  * The one bound on how much of a response this client reads into memory.
@@ -15,9 +21,9 @@ export type HttpResponse = { status: number; headers: Headers; body: Uint8Array 
 /**
  * Internal transport result that never exposes raw credentials.
  *
- * A failure reports whether the request reached the Host. Only an answer is evidence that it did,
- * so a send that produced none is reported as untransmitted even though a Host may still have read
- * it, while an answer this client could not finish reading means the Host has already acted.
+ * A failure reports whether the Host may have received the request. The compatibility transport
+ * requires response headers as evidence; guarded writes also account for a lost answer after
+ * handing the request to fetch.
  *
  * A response past the read bound is its own kind rather than a `network` failure. The transport
  * worked, the size is the problem, and the two imply opposite recoveries: retrying a request whose
@@ -41,6 +47,58 @@ export type StreamResult =
   | { kind: "timeout" | "cancelled" | "network"; message: string; transmitted: boolean };
 /** Minimal fetch seam for deterministic transport tests. */
 export type FetchAdapter = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+class WriteInterrupted extends Error {
+  constructor(readonly reason: unknown) {
+    super("Guarded write interrupted");
+  }
+}
+class WriteNotStarted extends Error {
+  constructor() {
+    super("command.cancelled");
+  }
+}
+
+const sendWrite = Effect.fn("forgejo.sendWrite")(function* (
+  fetchAdapter: FetchAdapter,
+  input: RequestInfo | URL,
+  init: RequestInit,
+  signal: AbortSignal | undefined,
+  cancelled: (() => boolean) | undefined,
+) {
+  const caller = init.signal ?? (input instanceof Request ? input.signal : undefined);
+  const abort = signal && caller ? AbortSignal.any([signal, caller]) : (signal ?? caller);
+  if (abort?.aborted || cancelled?.()) return yield* Effect.fail(new WriteNotStarted());
+  // Once fetch takes a mutation, do not follow redirects, retry or interrupt the Effect runner.
+  // The fetch signal can stop waiting for an answer but cannot prove the write did not happen.
+  return yield* Effect.tryPromise({
+    try: () => fetchAdapter(input, { ...init, redirect: "error", signal: abort ?? null }),
+    catch: (error) => new WriteInterrupted(error),
+  });
+});
+
+/**
+ * Stages the one-send transport for state-changing HTTP methods only.
+ * @param fetchAdapter Downstream HTTP adapter, called once per admitted write.
+ * @param signal Optional invocation signal, passed on to fetch.
+ * @param cancelled Optional cancellation check at the send boundary.
+ * @returns A fetch adapter leaving reads and preflight calls untouched.
+ */
+export function guardWrites(
+  fetchAdapter: FetchAdapter,
+  signal: AbortSignal | undefined = undefined,
+  cancelled: (() => boolean) | undefined = undefined,
+): FetchAdapter {
+  return async (input, init = {}) => {
+    const method = init.method ?? (input instanceof Request ? input.method : undefined);
+    if (!changesState(method)) return fetchAdapter(input, init);
+    const result = await Effect.runPromise(
+      sendWrite(fetchAdapter, input, init, signal, cancelled).pipe(Effect.result),
+    );
+    if (result._tag === "Failure") throw result.failure;
+    return result.success;
+  };
+}
+
 /** Fetches one bounded response and classifies infrastructure failures. */
 export async function request(
   fetchAdapter: FetchAdapter,
@@ -52,6 +110,8 @@ export async function request(
   try {
     response = await fetchAdapter(input, init);
   } catch (error) {
+    if (error instanceof WriteNotStarted) throw error;
+    if (error instanceof WriteInterrupted) return interrupted(error.reason, true);
     return interrupted(error, false);
   }
   let body: Uint8Array | undefined;
@@ -89,8 +149,42 @@ function interrupted(
     : { kind: "network", message: "Request failed", transmitted };
 }
 
+class IncompleteAnswer extends Error {}
+
 /**
- * Marks a failure raised once the Host had received a request that changes its state.
+ * Retains the distinction between a rejected response and a missing or interrupted response.
+ * @param domain Gateway namespace for the existing public error code.
+ * @param result The failed transfer, including possible transmission.
+ * @param init The request that was sent.
+ * @returns A classifiable error for the runtime's execution ledger.
+ */
+export function transferFailure(
+  domain: string,
+  result: Extract<
+    TransportResult,
+    { transmitted: boolean; message: string; kind: "timeout" | "cancelled" | "network" }
+  >,
+  init: RequestInit,
+): Error {
+  return markTransmitted(
+    new IncompleteAnswer(`${domain}.${result.kind}`),
+    init,
+    result.transmitted,
+  );
+}
+
+/**
+ * Returns ledger details when a failed transfer cannot rule out a write.
+ * @param error A gateway failure.
+ * @returns Details for an unknown effect, or undefined for a known refusal or an unsent request.
+ */
+export function uncertainTransfer(error: unknown): { transmitted: true } | undefined {
+  if (error instanceof IncompleteAnswer && wasTransmitted(error)) return { transmitted: true };
+  return undefined;
+}
+
+/**
+ * Marks a failure raised after possible transmission of a request that changes Host state.
  *
  * A command that fails after its mutation was sent must not report its effects as `planned`, which
  * is the pre-execution state and reads as never attempted; the executor promotes a marked

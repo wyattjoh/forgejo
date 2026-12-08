@@ -13,7 +13,7 @@ import {
 import { createHostConfigStore, forgejoConfigRoot } from "./host-config-store";
 import { createHttpHostInspector } from "@wyattjoh/forgejo/internal/host-inspector";
 import { HostSession, type HostCredentialStore } from "@wyattjoh/forgejo/internal/host-session";
-import type { FetchAdapter } from "@wyattjoh/forgejo/internal/infrastructure";
+import { guardWrites, type FetchAdapter } from "@wyattjoh/forgejo/internal/infrastructure";
 import type { CapabilitySet } from "@wyattjoh/forgejo/internal/runtime";
 import { createRepositoryGateway } from "@wyattjoh/forgejo/internal/repository-gateway";
 import { createGitOperations } from "@wyattjoh/forgejo/internal/git-operations";
@@ -48,6 +48,10 @@ export type RuntimeAdapters = {
 export function composeCapabilities(adapters: RuntimeAdapters): CapabilitySet {
   const configRoot = forgejoConfigRoot(adapters.environment, adapters.home);
   const cacheRoot = forgejoCacheRoot(adapters.environment, adapters.home);
+  const effectWrites = adapters.environment.FORGEJO_EFFECT_WRITES === "1";
+  const gatewayFetch = effectWrites
+    ? guardWrites(adapters.fetch, undefined, adapters.cancelled)
+    : adapters.fetch;
   return {
     clock: adapters.clock,
     sleep: (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
@@ -64,16 +68,16 @@ export function composeCapabilities(adapters: RuntimeAdapters): CapabilitySet {
       process.platform === "darwin" ? createGitCredentialConfigurator(adapters.process) : undefined,
     ),
     gateway: { smoke: async ({ value }) => ({ echoed: value }) },
-    repositories: createRepositoryGateway(adapters.fetch),
-    issues: createIssuesGateway(adapters.fetch),
-    pullRequests: createPullRequestsGateway(adapters.fetch),
+    repositories: createRepositoryGateway(gatewayFetch),
+    issues: createIssuesGateway(gatewayFetch),
+    pullRequests: createPullRequestsGateway(gatewayFetch),
     actions: createActionsGateway(
-      adapters.fetch,
-      adapters.environment.FORGEJO_EFFECT_WORKFLOW_DISPATCH === "1"
+      gatewayFetch,
+      !effectWrites && adapters.environment.FORGEJO_EFFECT_WORKFLOW_DISPATCH === "1"
         ? { signal: undefined }
         : undefined,
     ),
-    rawApi: createRawApiGateway(adapters.fetch),
+    rawApi: createRawApiGateway(gatewayFetch),
     workflows: createWorkflowGateway(adapters.filesystem),
     git: createGitOperations(adapters.process, adapters.filesystem, adapters.cancelled),
     output: adapters.output,

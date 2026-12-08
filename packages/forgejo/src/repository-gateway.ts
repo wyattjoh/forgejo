@@ -4,6 +4,7 @@ import {
   readAnswer,
   request,
   responseTooLarge,
+  transferFailure,
   type FetchAdapter,
 } from "./infrastructure";
 
@@ -95,8 +96,7 @@ export function createRepositoryGateway(fetchAdapter: FetchAdapter): RepositoryG
     // Host sent, so it marks too.
     if (response.kind === "too_large")
       throw markTransmitted(responseTooLarge("repository", response), init, response.transmitted);
-    if (response.kind !== "response")
-      throw markTransmitted(new Error(`repository.${response.kind}`), init, response.transmitted);
+    if (response.kind !== "response") throw transferFailure("repository", response, init);
     if (response.response.status < 200 || response.response.status >= 300) {
       if (response.response.status === 401 || response.response.status === 403)
         throw markTransmitted(new Error("auth.required"), init);

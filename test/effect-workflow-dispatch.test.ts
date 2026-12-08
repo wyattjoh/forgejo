@@ -6,6 +6,12 @@ const swagger = Bun.file(new URL("../swagger.v1.json", import.meta.url));
 const input = { repo: "alice/demo", workflow: "ci.yml", ref: "main" };
 const path = "/api/v1/repos/alice/demo/actions/workflows/ci.yml/dispatches";
 
+function inspect(path: string): Response | undefined {
+  if (path === "/api/v1/version") return Response.json({ version: "16.0.5" });
+  if (path === "/api/v1/user") return Response.json({ id: 1, login: "alice" });
+  if (path === "/swagger.v1.json") return new Response(swagger);
+}
+
 function approval(outcome: CommandOutcome): string {
   const step = outcome.next_steps.find((candidate) => candidate.action === "approve");
   if (step?.action !== "approve") throw new Error("Expected an approval grant");
@@ -20,22 +26,13 @@ test("the Promise client distinguishes an interrupted dispatch from a command ne
     hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
-      switch (new URL(request.url).pathname) {
-        case "/api/v1/version":
-          return Response.json({ version: "16.0.5" });
-        case "/api/v1/user":
-          return Response.json({ id: 1, login: "alice" });
-        case "/swagger.v1.json":
-          return new Response(swagger);
-        case path:
-          expect(request.method).toBe("POST");
-          writes++;
-          received.resolve();
-          await release.promise;
-          return new Response(null, { status: 204 });
-        default:
-          return new Response(null, { status: 404 });
-      }
+      const target = new URL(request.url).pathname;
+      if (target !== path) return inspect(target) ?? new Response(null, { status: 404 });
+      expect(request.method).toBe("POST");
+      writes++;
+      received.resolve();
+      await release.promise;
+      return new Response(null, { status: 204 });
     },
   });
   const controller = new AbortController();
@@ -69,6 +66,100 @@ test("the Promise client distinguishes an interrupted dispatch from a command ne
     expect(writes).toBe(1);
   } finally {
     release.resolve();
+    server.stop(true);
+  }
+});
+
+test("guarded REST writes do not follow redirects or confuse failed lookups with possible writes", async () => {
+  const observed: string[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const path = new URL(request.url).pathname;
+      const inspected = inspect(path);
+      if (inspected) return inspected;
+      observed.push(`${request.method} ${path}`);
+      if (path === "/api/v1/repos/alice/demo/milestones")
+        return new Response(null, { status: 503 });
+      if (path === "/api/v1/repos/alice/demo/issues")
+        return new Response(null, { status: 307, headers: { Location: "/resend" } });
+      return new Response(null, { status: 404 });
+    },
+  });
+  try {
+    const host = `http://127.0.0.1:${server.port}`;
+    const client = await connectForgejo({ host, token: "loopback-token", effectWrites: true });
+    const approved = async (command: string, input: Record<string, unknown>) =>
+      client.invoke(command, input, { approval: approval(await client.invoke(command, input)) });
+    const lookup = await approved("issue create", {
+      repo: "alice/demo",
+      title: "new",
+      milestone: "v1",
+    });
+    expect(lookup).toMatchObject({
+      error: { code: "issue.request_failed" },
+      effects: [{ state: "planned" }],
+    });
+    const write = await approved("api", {
+      endpoint: "/repos/alice/demo/issues",
+      method: "POST",
+      field: ["title=new"],
+    });
+    expect(write).toMatchObject({
+      error: { code: "api.network" },
+      effects: [{ state: "unknown", details: { transmitted: true } }],
+      next_steps: [],
+    });
+    expect(observed).toEqual([
+      "GET /api/v1/repos/alice/demo/milestones",
+      "POST /api/v1/repos/alice/demo/issues",
+    ]);
+  } finally {
+    server.stop(true);
+  }
+});
+
+test("an interrupted label write retains the succeeded issue edit without replay", async () => {
+  const requests: string[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const path = new URL(request.url).pathname;
+      const inspected = inspect(path);
+      if (inspected) return inspected;
+      const route = `${request.method} ${path}`;
+      requests.push(route);
+      if (route === "PATCH /api/v1/repos/alice/demo/issues/7")
+        return Response.json({ number: 7, title: "updated", state: "open" });
+      if (route === "DELETE /api/v1/repos/alice/demo/issues/7/labels")
+        return new Response(null, { status: 307, headers: { Location: "/resend" } });
+      return new Response(null, { status: 404 });
+    },
+  });
+  try {
+    const client = await connectForgejo({
+      host: `http://127.0.0.1:${server.port}`,
+      token: "loopback-token",
+      effectWrites: true,
+    });
+    const input = { repo: "alice/demo", index: 7, title: "updated", label: [] };
+    const grant = approval(await client.invoke("issue edit", input));
+    expect(await client.invoke("issue edit", input, { approval: grant })).toMatchObject({
+      result: { title: "updated" },
+      error: { code: "issue.network" },
+      effects: [
+        { action: "issue.edit", state: "succeeded" },
+        { action: "issue.labels.replace", state: "unknown", details: { transmitted: true } },
+      ],
+      next_steps: [],
+    });
+    expect(requests).toEqual([
+      "PATCH /api/v1/repos/alice/demo/issues/7",
+      "DELETE /api/v1/repos/alice/demo/issues/7/labels",
+    ]);
+  } finally {
     server.stop(true);
   }
 });

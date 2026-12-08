@@ -50,6 +50,8 @@ export type McpAppOptions = {
   effectStandardTools?: boolean;
   /** Exercise workflow_run through Effect MCP for authenticated modern single calls. */
   effectWorkflowDispatch?: boolean;
+  /** Opt into Effect for standard tools and the guarded write transport, without changing policy. */
+  effectMutations?: boolean;
   /** Override Effect's Forgejo connection for tests. */
   connect?: typeof connectForgejo;
 };
@@ -65,21 +67,23 @@ export function createApp(
     effectRepoView = false,
     effectStandardTools = false,
     effectWorkflowDispatch = false,
+    effectMutations = false,
     connect,
   }: McpAppOptions = {},
 ) {
+  const useStandard = effectStandardTools || effectMutations;
   const effect =
-    effectStandardTools || effectRepoView
+    useStandard || effectRepoView
       ? createEffectTransport(
           config,
           connect,
-          effectStandardTools ? "standard" : "tracer",
+          effectMutations ? "all" : useStandard ? "standard" : "tracer",
           tasks !== undefined,
         )
       : undefined;
   const mutations = mutationToolNames(config);
   const workflowDispatch =
-    effectWorkflowDispatch && mutations.has("workflow_run")
+    !effectMutations && effectWorkflowDispatch && mutations.has("workflow_run")
       ? createEffectTransport(config, connect, "workflow", false)
       : undefined;
   // No per-peer limit on /mcp: behind the Funnel sidecar every client shares one socket peer.
@@ -88,13 +92,18 @@ export function createApp(
   // The SDK owns modern exchanges by default, and compatible replies for requests outside
   // the opt-in Effect path. Keep its JSON mode for a single exchange per call.
   const modern = createMcpHandler(
-    ({ authInfo, requestInfo }) =>
-      serverFactory(
+    ({ authInfo, requestInfo }) => {
+      const user = authInfo!.extra!.user as AuthenticatedUser;
+      const signal = requestInfo?.signal ?? new AbortController().signal;
+      // If the SDK accepts an envelope outside the native route, it still delegates writes.
+      return serverFactory(
         config,
-        authInfo!.extra!.user as AuthenticatedUser,
-        requestInfo?.signal ?? new AbortController().signal,
+        user,
+        signal,
         tasks,
-      ),
+        effectMutations ? effect?.legacyTools(user, signal, true) : undefined,
+      );
+    },
     { legacy: "reject", responseMode: "json" },
   );
   // 2025-era clients keep the stateless JSON wiring they had before; the SDK's own legacy
@@ -105,7 +114,7 @@ export function createApp(
       user,
       request.signal,
       tasks,
-      effectStandardTools ? effect?.legacyTools(user, request.signal) : undefined,
+      useStandard ? effect?.legacyTools(user, request.signal) : undefined,
     );
     const transport = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true });
     try {
@@ -198,17 +207,34 @@ export function createApp(
         new Response("Method not allowed", { status: 405, headers: { Allow: "POST" } }),
       );
     const isLegacy = await isLegacyRequest(request, parsedBody);
-    if (workflowDispatch && write && !isLegacy && isModernWorkflowDispatch(request, parsedBody))
-      return respond(await workflowDispatch.fetch(request, user, signal));
-    if (effect && !isLegacy && !(workflowDispatch && write)) {
-      if (!effectStandardTools) return respond(await effect.fetch(request, user, signal));
-      const admission = standardModernRequest(request, parsedBody, mutations, tasks !== undefined);
-      if (tasks && admission?.kind === "task") {
+    if (!isLegacy) {
+      const admission =
+        useStandard || workflowDispatch
+          ? standardModernRequest(
+              request,
+              parsedBody,
+              tasks !== undefined,
+              (name) =>
+                !mutations.has(name) ||
+                effectMutations ||
+                (workflowDispatch !== undefined && name === "workflow_run"),
+            )
+          : undefined;
+      if (useStandard && tasks && admission?.kind === "task")
         return respond(await serveTaskRequest(config, connect, user, signal, tasks, admission));
-      }
       if (admission?.kind === "standard") {
-        return respond(await effect.fetchStandard(request, user, signal, admission));
+        const transport =
+          admission.toolName === "workflow_run" && workflowDispatch
+            ? workflowDispatch
+            : useStandard
+              ? effect
+              : undefined;
+        if (transport)
+          return respond(await transport.fetchStandard(request, user, signal, admission));
       }
+      // The original repo view tracer is deliberately narrower than the full replacement.
+      if (effect && !useStandard && !write)
+        return respond(await effect.fetch(request, user, signal));
     }
     const authInfo: AuthInfo = {
       token: request.headers.get("authorization")!.replace(/^Bearer /i, ""),
@@ -225,35 +251,6 @@ export function createApp(
       await Promise.all([modern.close(), effect?.dispose(), workflowDispatch?.dispose()]);
     },
   });
-}
-
-// Admit only the guarded modern single call; never fall back after handing it to Effect.
-function isModernWorkflowDispatch(request: Request, body: unknown): boolean {
-  const protocolVersionHeader = request.headers.get("mcp-protocol-version");
-  const mcpMethodHeader = request.headers.get("mcp-method");
-  const mcpNameHeader = request.headers.get("mcp-name");
-  if (
-    !isJsonContentType(request.headers.get("content-type") ?? undefined) ||
-    protocolVersionHeader !== "2026-07-28" ||
-    mcpMethodHeader !== "tools/call" ||
-    mcpNameHeader !== "workflow_run"
-  )
-    return false;
-  const route = classifyInboundRequest({
-    httpMethod: request.method,
-    protocolVersionHeader,
-    mcpMethodHeader,
-    mcpNameHeader,
-    body,
-  });
-  return (
-    route.kind === "modern" &&
-    route.messageKind === "request" &&
-    route.message.method === mcpMethodHeader &&
-    route.message.params?.name === mcpNameHeader &&
-    isSpecType.CallToolRequest(route.message) &&
-    !("inputResponses" in route.message.params || "requestState" in route.message.params)
-  );
 }
 
 // SEP-2243 names can be plain text or a canonical UTF-8 Base64 sentinel.
@@ -273,8 +270,8 @@ function decodeRoutingName(header: string | undefined): string | undefined {
 function standardModernRequest(
   request: Request,
   body: unknown,
-  mutations: Set<string>,
   hasTasks: boolean,
+  canCall: (name: string) => boolean,
 ) {
   if (!isJsonContentType(request.headers.get("content-type") ?? undefined)) return;
   const protocolVersionHeader = request.headers.get("mcp-protocol-version") ?? undefined;
@@ -302,13 +299,14 @@ function standardModernRequest(
     return { kind: "task", id, method, declaresTasks, taskId: parsed.data.taskId } as const;
   }
   let normalizedNameHeader: string | undefined;
+  let toolName: string | undefined;
   if (method === "tools/call") {
     const name = params?.name;
     if (
       typeof name !== "string" ||
       mcpNameHeader === undefined ||
       name !== decodeRoutingName(mcpNameHeader) ||
-      mutations.has(name) ||
+      !canCall(name) ||
       !isSpecType.CallToolRequest(route.message)
     )
       return;
@@ -318,6 +316,7 @@ function standardModernRequest(
       const args = route.message.params.arguments ?? {};
       return { kind: "task", id, method, declaresTasks, args } as const;
     }
+    toolName = name;
     if (McpServer.decodeNameHeader(mcpNameHeader) !== name) {
       // Re-encode the SDK-validated name for the internal hop (e.g. UTF-8 BOM or Latin-1).
       normalizedNameHeader = `=?base64?${Buffer.from(name, "utf8").toString("base64")}?=`;
@@ -327,5 +326,5 @@ function standardModernRequest(
     // The SDK currently ignores cursors; Effect rejects them.
     if (params?.cursor !== undefined) return;
   } else if (method !== "server/discover") return;
-  return { kind: "standard" as const, method, normalizedNameHeader, declaresTasks };
+  return { kind: "standard" as const, method, toolName, normalizedNameHeader, declaresTasks };
 }

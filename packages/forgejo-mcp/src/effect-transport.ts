@@ -29,15 +29,22 @@ class AuthorizedRequest extends Context.Service<
 
 /**
  * Builds the opt-in, request-scoped Effect MCP server. Only use after HTTP admission and auth.
+ * @param config Deployment policy and approved origins.
+ * @param connect Optional Forgejo connection override.
+ * @param mode Catalog tools offered and write transport options.
+ * @param hasTasks Whether a Tasks adapter owns watch and Tasks calls.
+ * @returns Authenticated HTTP handlers and their disposal boundary.
  */
 export function createEffectTransport(
   config: McpConfig,
   connect: typeof connectForgejo | undefined,
-  mode: "tracer" | "standard" | "workflow",
+  mode: "tracer" | "standard" | "workflow" | "all",
   hasTasks: boolean,
 ) {
   const tracer = mode === "tracer";
   const dispatch = mode === "workflow";
+  const all = mode === "all";
+  const standard = mode === "standard" || all;
   const entries = standardTools(config).filter(({ command }) =>
     dispatch
       ? command?.name === "workflow run" && command.mutation
@@ -45,17 +52,16 @@ export function createEffectTransport(
   );
   const tools = new Map(entries.map((entry) => [entry.tool.name, entry]));
   const descriptors = entries.map(({ tool }) => new McpSchema.Tool(tool));
-  const watch =
-    hasTasks && mode === "standard" ? new McpSchema.Tool(watchDescriptor(config)) : undefined;
+  const watch = hasTasks && standard ? new McpSchema.Tool(watchDescriptor(config)) : undefined;
   const registrations = McpServer.toolSource({
     list: Effect.map(AuthorizedRequest, ({ declaresTasks }) =>
       declaresTasks && watch ? [...descriptors, watch] : descriptors,
     ),
-    owns: mode === "standard" ? undefined : (name) => tools.has(name),
+    owns: standard ? undefined : (name) => tools.has(name),
     call: Effect.fnUntraced(
       function* (name, args) {
         const entry = tools.get(name);
-        if (!entry || (!dispatch && entry.command?.mutation))
+        if (!entry || (!all && !dispatch && entry.command?.mutation))
           return new McpSchema.CallToolResult(toolFailure("Unknown or unauthorized tool"));
         const parsed = entry.schema.safeParse(args);
         if (!parsed.success)
@@ -86,7 +92,7 @@ export function createEffectTransport(
   );
   const connection = (user: AuthenticatedUser, signal: AbortSignal) => {
     let client: Promise<ForgejoClient> | undefined;
-    return () => (client ??= connectAuthenticated(config, user, signal, connect, dispatch));
+    return () => (client ??= connectAuthenticated(config, user, signal, connect, dispatch, all));
   };
   const invoke = (
     request: Request,
@@ -128,8 +134,12 @@ export function createEffectTransport(
   };
 
   // Effect 4.2 only offers sessionful adapters for 2025 revisions. The SDK keeps the
-  // public stateless handshake, batching and JSON framing; registered tools still run here.
-  const legacyTools = (user: AuthenticatedUser, signal: AbortSignal): LegacyToolHandlers => {
+  // stateless handshake, batching and JSON framing; admitted tools still run here.
+  const legacyTools = (
+    user: AuthenticatedUser,
+    signal: AbortSignal,
+    writesOnly = false,
+  ): LegacyToolHandlers => {
     const context = { user, connected: connection(user, signal), declaresTasks: false };
     const dispatch = async (
       method: "tools/list" | "tools/call",
@@ -164,6 +174,11 @@ export function createEffectTransport(
       return projectStandardResponse(method, await invoke(request, signal, context));
     };
     return {
+      ...(writesOnly ? { sdkList: true } : {}),
+      shouldCall: (name) => {
+        const mutation = tools.get(name)?.command?.mutation === true;
+        return writesOnly ? mutation : all || !mutation;
+      },
       async list() {
         const response = await dispatch("tools/list");
         const body = response.ok ? await response.json() : undefined;

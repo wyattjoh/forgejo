@@ -141,12 +141,14 @@ export async function connectAuthenticated(
   signal: AbortSignal,
   connect: typeof connectForgejo = connectCached,
   effectWorkflowDispatch = false,
+  effectWrites = false,
 ): Promise<ForgejoClient> {
   const client = await connect({
     host: config.forgejoHost,
     token: user.forgejoToken,
     signal,
     ...(effectWorkflowDispatch ? { effectWorkflowDispatch } : {}),
+    ...(effectWrites ? { effectWrites } : {}),
   });
   if (client.profile.identity?.id !== user.identity.id) throw new Error("Forgejo identity changed");
   return client;
@@ -343,6 +345,8 @@ export function createWatchTasks(
  * Standard tool handlers used behind the legacy SDK's HTTP framing.
  */
 export type LegacyToolHandlers = {
+  sdkList?: boolean;
+  shouldCall?: (name: string) => boolean;
   list(): Promise<{ tools: Tool[] }>;
   call(name: string, args: Record<string, unknown>): Promise<CallToolResult>;
 };
@@ -373,7 +377,7 @@ export function createMcpServer(
   const watchTool = watchDescriptor(config);
   const tools = standardTools(config);
   server.setRequestHandler("tools/list", async (_request, ctx) => {
-    if (legacyTools) return legacyTools.list();
+    if (legacyTools && !legacyTools.sdkList) return legacyTools.list();
     return {
       tools: [
         ...tools.map(({ tool }) => tool),
@@ -387,7 +391,7 @@ export function createMcpServer(
       return watches.watch(request.params.arguments ?? {}, declaresTasks(ctx));
     }
     const entry = tools.find(({ tool }) => tool.name === request.params.name);
-    if (legacyTools && !entry?.command?.mutation)
+    if (legacyTools && (legacyTools.shouldCall?.(request.params.name) ?? !entry?.command?.mutation))
       return legacyTools.call(request.params.name, request.params.arguments ?? {});
     if (!entry)
       return { content: [{ type: "text", text: "Unknown or unauthorized tool" }], isError: true };

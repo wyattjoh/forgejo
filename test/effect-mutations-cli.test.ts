@@ -1,0 +1,271 @@
+import { expect, test } from "bun:test";
+import { once } from "node:events";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { CommandOutcome } from "../packages/forgejo/src/runtime";
+
+const executable = fileURLToPath(new URL("../packages/forgejo-cli/src/main.ts", import.meta.url));
+const repository = "alice/demo";
+const repositoryPath = `/api/v1/repos/${repository}`;
+const authorization = "token loopback-token";
+
+type WireRequest = {
+  method: string;
+  path: string;
+  authorization: string | null;
+  body: unknown;
+};
+
+type CliResult = { exit: number; stdout: string; stderr: string };
+type CliFixture = {
+  host: string;
+  sends: WireRequest[];
+  run: (args: string[], stdin?: string) => Promise<CliResult>;
+};
+
+async function withCli(reply: Response | null, check: (fixture: CliFixture) => Promise<void>) {
+  const answer = await reply?.text();
+  const directory = await mkdtemp(join(tmpdir(), "forgejo-mutations-cli-"));
+  const sends: WireRequest[] = [];
+  const server = createServer((request, response) => {
+    let raw = "";
+    request.setEncoding("utf8");
+    request.on("data", (chunk: string) => (raw += chunk));
+    request.on("end", () => {
+      let body: unknown;
+      try {
+        body = raw ? JSON.parse(raw) : null;
+      } catch {
+        body = raw;
+      }
+      sends.push({
+        method: request.method ?? "",
+        path: request.url ?? "",
+        authorization: request.headers.authorization ?? null,
+        body,
+      });
+      if (!reply) {
+        // Close only this socket before response headers; keep listening to catch any replay.
+        request.socket.destroy();
+        return;
+      }
+      response.writeHead(reply.status, Object.fromEntries(reply.headers));
+      response.end(answer);
+    });
+  });
+  try {
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Expected loopback address");
+    const host = `http://127.0.0.1:${address.port}`;
+    const preload = join(directory, "secrets.ts");
+    await Promise.all([
+      writeFile(
+        join(directory, "config.json"),
+        JSON.stringify({
+          schema_version: 1,
+          hosts: [
+            {
+              url: host,
+              identity: { id: "1", login: "alice" },
+              server_version: null,
+              swagger_sha256: null,
+            },
+          ],
+        }),
+      ),
+      writeFile(
+        preload,
+        `Bun.secrets = { get: async () => "loopback-token" };
+const fetchLoopback = globalThis.fetch;
+globalThis.fetch = (input, init) => {
+  const url = new URL(input instanceof Request ? input.url : input);
+  if (url.origin !== ${JSON.stringify(host)}) throw new Error("Unexpected test upstream");
+  return fetchLoopback(input, init);
+};`,
+      ),
+    ]);
+    await check({
+      host,
+      sends,
+      async run(args, stdin) {
+        const child = Bun.spawn([process.execPath, "--preload", preload, executable, ...args], {
+          cwd: directory,
+          stdin: stdin === undefined ? "ignore" : new Blob([stdin]),
+          stdout: "pipe",
+          stderr: "pipe",
+          env: {
+            ...process.env,
+            FORGEJO_CONFIG_DIR: directory,
+            FORGEJO_CACHE_DIR: directory,
+            FORGEJO_HOST: host,
+            FORGEJO_EFFECT_READS: "1",
+            FORGEJO_EFFECT_WRITES: "1",
+            NO_PROXY: "127.0.0.1",
+            no_proxy: "127.0.0.1",
+          },
+          timeout: 3000,
+        });
+        const [exit, stdout, stderr] = await Promise.all([
+          child.exited,
+          new Response(child.stdout).text(),
+          new Response(child.stderr).text(),
+        ]);
+        return { exit, stdout, stderr };
+      },
+    });
+  } finally {
+    const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+    server.closeAllConnections();
+    await closed;
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+function outcome(result: CliResult, exit: number): CommandOutcome {
+  expect(result.stderr).toBe("");
+  expect(result.exit).toBe(exit);
+  return JSON.parse(result.stdout);
+}
+
+function approval(result: CliResult, action: string): string {
+  const denied = outcome(result, 1);
+  expect(denied).toMatchObject({
+    status: "error",
+    error: { code: "approval.required" },
+    effects: [{ action, state: "planned" }],
+  });
+  const approve = denied.next_steps.find((step) => step.action === "approve");
+  if (!approve) throw new Error("Expected an approval grant");
+  return approve.grant;
+}
+
+test("Human repo edit keeps planning, approval, and leaf-local flags with the Effect parser", async () => {
+  await withCli(
+    Response.json({ name: "demo", owner: { login: "alice" }, description: "Local fixture" }),
+    async ({ host, sends, run }) => {
+      const args = ["repo", "edit", repository, "--host", host, "--description=Local fixture"];
+      const refused = await run(args);
+      expect(refused.exit).toBe(1);
+      expect(refused.stderr).toContain("approval.required");
+      const grant = approval(await run([...args, "--agent"]), "repository.edit");
+
+      const preview = await run([...args, "--approve", grant, "--dry-run"]);
+      expect(preview.exit).toBe(0);
+      expect(preview.stderr).toBe("");
+      expect(preview.stdout).toContain("planned");
+
+      const invalid = await run([...args, "--approve", grant, "--archived"]);
+      expect(invalid.exit).toBe(2);
+      expect(invalid.stderr).toContain("--archived");
+      expect(sends).toEqual([]);
+
+      const edited = await run([...args, "--approve", grant]);
+      expect(edited.exit).toBe(0);
+      expect(edited.stderr).toBe("");
+      expect(edited.stdout).toContain("succeeded");
+      expect(sends).toEqual([
+        {
+          method: "PATCH",
+          path: repositoryPath,
+          authorization,
+          body: { description: "Local fixture" },
+        },
+      ]);
+    },
+  );
+}, 15_000);
+
+test("Agent pr review distinguishes the review action from the write grant", async () => {
+  await withCli(Response.json({ id: 11 }, { status: 201 }), async ({ host, sends, run }) => {
+    const args = ["pr", "review", "7", "--repo", repository, "--host", host, "--agent"];
+    const preview = outcome(await run([...args, "--approve", "--dry-run"]), 0);
+    expect(preview).toMatchObject({
+      command: "pr review",
+      request_id: null,
+      status: "success",
+      effects: [{ action: "pull_request.review", state: "planned" }],
+      next_steps: [],
+    });
+    const grant = approval(
+      await run([...args, "--approve", "invalid", "--approve"]),
+      "pull_request.review",
+    );
+    const approved = [...args, "--approve", grant, "--approve"];
+    expect(outcome(await run([...approved, "--request-changes"]), 2)).toMatchObject({
+      error: { code: "request.invalid" },
+      effects: [],
+    });
+    expect(sends).toEqual([]);
+
+    expect(outcome(await run(approved), 0)).toMatchObject({
+      command: "pr review",
+      status: "success",
+      effects: [{ action: "pull_request.review", state: "succeeded" }],
+    });
+    expect(sends).toEqual([
+      {
+        method: "POST",
+        path: `${repositoryPath}/pulls/7/reviews`,
+        authorization,
+        body: { event: "APPROVED" },
+      },
+    ]);
+  });
+}, 15_000);
+
+test("Request issue comment refuses stray inputs and reports a lost answer without replaying the POST", async () => {
+  await withCli(null, async ({ host, sends, run }) => {
+    const args = ["issue", "comment", "--input-output", "json"];
+    const request_id = "comment-1";
+    const request = {
+      schema_version: 1,
+      request_id,
+      input: { host, repo: repository, index: 7, body: "Once only" },
+    };
+    const body = JSON.stringify(request);
+    expect(outcome(await run([...args, "--dry-run"], body), 0)).toMatchObject({
+      request_id,
+      status: "success",
+      effects: [{ action: "issue.comment.create", state: "planned" }],
+      next_steps: [],
+    });
+    const grant = approval(await run(args, body), "issue.comment.create");
+    const approved = [...args, "--approve", grant];
+    expect(outcome(await run([...approved, "--body", "Override"], body), 2)).toMatchObject({
+      request_id,
+      error: { code: "argv.invalid" },
+      effects: [],
+    });
+    const extraKey = JSON.stringify({ ...request, input: { ...request.input, force: true } });
+    expect(outcome(await run(approved, extraKey), 2)).toMatchObject({
+      request_id,
+      error: { code: "request.invalid" },
+      effects: [],
+    });
+    expect(sends).toEqual([]);
+
+    const interrupted = outcome(await run(approved, body), 1);
+    expect(sends).toEqual([
+      {
+        method: "POST",
+        path: `${repositoryPath}/issues/7/comments`,
+        authorization,
+        body: { body: "Once only" },
+      },
+    ]);
+    expect(interrupted).toMatchObject({
+      command: "issue comment",
+      request_id,
+      status: "error",
+      error: { code: "issue.network" },
+      effects: [
+        { action: "issue.comment.create", state: "unknown", details: { transmitted: true } },
+      ],
+      next_steps: [],
+    });
+  });
+}, 15_000);

@@ -1,6 +1,7 @@
 import { Effect as Fx } from "effect";
 import { z } from "zod";
-import { defineRead, readIO } from "./effect-read";
+import { commandIO, defineCommand, defineRead, readIO } from "./effect-read";
+import { uncertainTransfer } from "./infrastructure";
 import {
   deliver,
   isErrorCode,
@@ -16,7 +17,6 @@ import { authenticatedContext, type RepositoryContext } from "./repository-conte
 import type { IssuesGateway } from "./issue-gateway";
 import type {
   CombinedStatus,
-  MergeOutcome,
   PullRequest,
   PullRequestInput,
   PullRequestListInput,
@@ -89,15 +89,18 @@ export function createPullRequestCatalog(): CommandDefinition[] {
       "Add a comment to a pull request",
       scoped({ index, body: z.string().min(1) }),
       "pull_request.comment.create",
-      async (input, resolved) => ({
-        comment: await resolved.gateway.comment(
-          resolved.host,
-          resolved.token,
-          owner(resolved),
-          repo(resolved),
-          number(input.index),
-          String(input.body),
-        ),
+      Fx.fnUntraced(function* (input, resolved) {
+        const comment = yield* commandIO(() =>
+          resolved.gateway.comment(
+            resolved.host,
+            resolved.token,
+            owner(resolved),
+            repo(resolved),
+            number(input.index),
+            String(input.body),
+          ),
+        );
+        return { comment };
       }),
     ),
     read(
@@ -159,62 +162,57 @@ function create(): CommandDefinition {
         );
       return effects;
     },
-    async (input, resolved) => {
-      const created = await resolved.gateway.create(
-        resolved.host,
-        resolved.token,
-        owner(resolved),
-        repo(resolved),
-        pullInput(input),
+    Fx.fnUntraced(function* (input, resolved) {
+      const created = yield* commandIO(() =>
+        resolved.gateway.create(
+          resolved.host,
+          resolved.token,
+          owner(resolved),
+          repo(resolved),
+          pullInput(input),
+        ),
       );
       const effects = [
         effect("pull_request.create", "pull_request.create", target(created), "succeeded"),
       ];
       // Create defaults `label` to an empty list, which means "none", not "clear".
       const labeled = labels(input).length
-        ? await replaceLabels(input, resolved, created, effects)
+        ? yield* replaceLabels(input, resolved, created, effects)
         : { ...created, effects };
-      if (labeled.partial_error || reviewers(input).length === 0) return labeled;
-      try {
-        await resolved.gateway.reviewers(
-          resolved.host,
-          resolved.token,
-          owner(resolved),
-          repo(resolved),
-          created.index,
-          reviewers(input),
-        );
+      if (("partial_error" in labeled && labeled.partial_error) || reviewers(input).length === 0)
+        return labeled;
+      const requested = yield* Fx.result(
+        commandIO(() =>
+          resolved.gateway.reviewers(
+            resolved.host,
+            resolved.token,
+            owner(resolved),
+            repo(resolved),
+            created.index,
+            reviewers(input),
+          ),
+        ),
+      );
+      const action = "pull_request.reviewers.request";
+      if (requested._tag === "Failure") {
+        const details = uncertainTransfer(requested.failure);
         return {
           ...labeled,
           effects: [
-            ...(labeled.effects as Effect[]),
-            effect(
-              "pull_request.reviewers.request",
-              "pull_request.reviewers.request",
-              target(created),
-              "succeeded",
-            ),
-          ],
-        };
-      } catch (error) {
-        return {
-          ...labeled,
-          effects: [
-            ...(labeled.effects as Effect[]),
-            effect(
-              "pull_request.reviewers.request",
-              "pull_request.reviewers.request",
-              target(created),
-              "failed",
-            ),
+            ...labeled.effects,
+            effect(action, action, target(created), details ? "unknown" : "failed", details),
           ],
           partial_error: partial(
-            error,
+            requested.failure,
             "Pull request was created, but requesting reviewers failed",
           ),
         };
       }
-    },
+      return {
+        ...labeled,
+        effects: [...labeled.effects, effect(action, action, target(created), "succeeded")],
+      };
+    }),
   );
 }
 function edit(): CommandDefinition {
@@ -245,23 +243,27 @@ function edit(): CommandDefinition {
           ]
         : []),
     ],
-    async (input, resolved) => {
+    Fx.fnUntraced(function* (input, resolved) {
       // A labels-only edit has nothing to PATCH, so read the pull request for the result instead
       // of sending the Host an empty change.
-      if (!sendsPatch(input))
-        return replaceLabels(input, resolved, await pull(input, resolved), []);
-      const edited = await resolved.gateway.edit(
-        resolved.host,
-        resolved.token,
-        owner(resolved),
-        repo(resolved),
-        number(input.index),
-        pullInput(input),
+      if (!sendsPatch(input)) {
+        const item = yield* commandIO(() => pull(input, resolved));
+        return yield* replaceLabels(input, resolved, item, []);
+      }
+      const edited = yield* commandIO(() =>
+        resolved.gateway.edit(
+          resolved.host,
+          resolved.token,
+          owner(resolved),
+          repo(resolved),
+          number(input.index),
+          pullInput(input),
+        ),
       );
-      return replaceLabels(input, resolved, edited, [
+      return yield* replaceLabels(input, resolved, edited, [
         effect("pull_request.edit", "pull_request.edit", target(edited), "succeeded"),
       ]);
-    },
+    }),
   );
 }
 function checkout(): CommandDefinition {
@@ -283,7 +285,7 @@ function checkout(): CommandDefinition {
         remote: value.remote ?? null,
       }),
     ],
-    async (value, resolved) => {
+    Fx.fnUntraced(function* (value, resolved) {
       // Remote inference runs in exactly one configuration: Human mode, no explicit repository,
       // and a working directory whose remote matches a configured Host profile. An explicit
       // remote is the only way the same Git work is reachable anywhere else, Request mode above
@@ -301,7 +303,8 @@ function checkout(): CommandDefinition {
             details: { recovery: value.__mode === "human" ? "--remote NAME" : "input.remote" },
           },
         };
-      if (!resolved.git)
+      const git = resolved.git;
+      if (!git)
         return {
           effects: [
             effect("git.checkout", "checkout_pull_request", String(value.index), "failed", {
@@ -315,12 +318,8 @@ function checkout(): CommandDefinition {
           },
         };
       const branch = stringOrUndefined(value.branch) ?? `pr-${number(value.index)}`;
-      const checkedOut = await resolved.git.checkoutPull(
-        resolved.cwd,
-        remote,
-        number(value.index),
-        branch,
-        value.force === true,
+      const checkedOut = yield* commandIO(() =>
+        git.checkoutPull(resolved.cwd, remote, number(value.index), branch, value.force === true),
       );
       if (!checkedOut.ok)
         return {
@@ -345,7 +344,7 @@ function checkout(): CommandDefinition {
         ],
         diagnostics: checkedOut.diagnostics,
       };
-    },
+    }),
   );
 }
 function review(): CommandDefinition {
@@ -367,23 +366,25 @@ function review(): CommandDefinition {
     "Submit a review approving, commenting, or requesting changes",
     input,
     "pull_request.review",
-    async (input, resolved) => {
+    Fx.fnUntraced(function* (input, resolved) {
       const event = input.approve
         ? "APPROVED"
         : input.request_changes
           ? "REQUEST_CHANGES"
           : "COMMENT";
-      await resolved.gateway.review(
-        resolved.host,
-        resolved.token,
-        owner(resolved),
-        repo(resolved),
-        number(input.index),
-        event,
-        stringOrUndefined(input.body),
+      yield* commandIO(() =>
+        resolved.gateway.review(
+          resolved.host,
+          resolved.token,
+          owner(resolved),
+          repo(resolved),
+          number(input.index),
+          event,
+          stringOrUndefined(input.body),
+        ),
       );
       return {};
-    },
+    }),
   );
 }
 function merge(): CommandDefinition {
@@ -411,7 +412,7 @@ function merge(): CommandDefinition {
     "Merge a pull request using exactly one merge method",
     input,
     planned,
-    async (input, resolved) => {
+    Fx.fnUntraced(function* (input, resolved) {
       const method = input.merge
         ? "merge"
         : input.rebase
@@ -422,26 +423,27 @@ function merge(): CommandDefinition {
               ? "squash"
               : "fast-forward-only";
       const target = indexTarget(input, resolved);
-      let merged: MergeOutcome;
-      try {
-        merged = await resolved.gateway.merge(
-          resolved.host,
-          resolved.token,
-          owner(resolved),
-          repo(resolved),
-          number(input.index),
-          method,
-          input.delete_branch === true,
-          stringOrUndefined(input.match_head),
-          input.when_checks_succeed === true,
-        );
-      } catch (error) {
-        return reconcileMerge(error, input, resolved, target);
-      }
+      const merged = yield* Fx.result(
+        commandIO(() =>
+          resolved.gateway.merge(
+            resolved.host,
+            resolved.token,
+            owner(resolved),
+            repo(resolved),
+            number(input.index),
+            method,
+            input.delete_branch === true,
+            stringOrUndefined(input.match_head),
+            input.when_checks_succeed === true,
+          ),
+        ),
+      );
+      if (merged._tag === "Failure")
+        return yield* reconcileMerge(merged.failure, input, resolved, target);
       // A scheduled merge has not merged and has deleted nothing, so only the merge itself is
       // reported. Its outcome is unknown rather than planned: the Host accepted it and will run it
       // later, which is not the same as never having tried.
-      if (merged.scheduled)
+      if (merged.success.scheduled)
         return {
           scheduled: true,
           effects: [
@@ -457,7 +459,7 @@ function merge(): CommandDefinition {
           state: "succeeded" as const,
         })),
       };
-    },
+    }),
   );
 }
 /**
@@ -469,30 +471,29 @@ function merge(): CommandDefinition {
  * refusal to merge at all, so the pull request is asked what happened rather than the status being
  * read as an answer it cannot give.
  *
- * Three answers rethrow instead, which leaves the executor to state the plan's own effects: a
- * failure raised before the request reached the Host, which merged nothing; a Host that will not
- * answer the question, which leaves the outcome unresolved; and an unmerged pull request under
- * `when_checks_succeed`, since that is also what a merge the Host accepted and scheduled looks
- * like.
+ * Rethrow to leave the executor to state the plan's own effects if the request was never sent,
+ * the Host will not answer the read, or the pull request remains unmerged after a lost answer or
+ * a possible scheduled merge. Neither of those last two cases confirms a refusal.
  */
-async function reconcileMerge(
+const reconcileMerge = Fx.fn("pr.merge.reconcile")(function* (
   error: unknown,
   input: Input,
   resolved: Resolved,
   target: string,
-): Promise<Record<string, unknown>> {
-  if (!wasTransmitted(error)) throw error;
-  const item = await pull(input, resolved).catch(() => undefined);
-  if (item === undefined) throw error;
-  if (!item.merged) {
-    if (input.when_checks_succeed === true) throw error;
-    throw {
+) {
+  if (!wasTransmitted(error)) return yield* Fx.fail(error);
+  const item = yield* Fx.result(commandIO(() => pull(input, resolved)));
+  if (item._tag === "Failure") return yield* Fx.fail(error);
+  const details = uncertainTransfer(error);
+  if (!item.success.merged) {
+    if (details || input.when_checks_succeed === true) return yield* Fx.fail(error);
+    return yield* Fx.fail({
       ...partial(error, "Merging the pull request failed"),
       effects: mergeEffects(input, target).map((effect) => ({
         ...effect,
         state: "failed" as const,
       })),
-    };
+    });
   }
   const deleting = input.delete_branch === true;
   return {
@@ -511,7 +512,7 @@ async function reconcileMerge(
         }
       : partial(error, "Pull request is merged, but the merge call reported a failure"),
   };
-}
+});
 /**
  * Plans the merge and, when requested, the Host-side branch deletion it performs in the same call.
  */
@@ -550,15 +551,15 @@ function mutation(
   description: string,
   input: z.ZodType<Input>,
   action: string,
-  handler: (input: Input, resolved: Resolved) => Promise<Record<string, unknown>>,
+  handler: (input: Input, resolved: Resolved) => Fx.Effect<Record<string, unknown>, unknown>,
 ): CommandDefinition {
   return multi(
     name,
     description,
     input,
     (value) => [effect(action, action, String(value.index))],
-    async (input, resolved) => {
-      const outcome = await handler(input, resolved);
+    Fx.fnUntraced(function* (input, resolved) {
+      const outcome = yield* handler(input, resolved);
       // Append rather than assign, so a handler that reports its own extra effect keeps it
       // instead of having it silently dropped here.
       return {
@@ -568,7 +569,7 @@ function mutation(
           effect(action, action, indexTarget(input, resolved), "succeeded"),
         ],
       };
-    },
+    }),
   );
 }
 function multi(
@@ -576,22 +577,24 @@ function multi(
   description: string,
   input: z.ZodType<Input>,
   planned: (input: Input) => Effect[],
-  handler: (input: Input, resolved: Resolved) => Promise<Record<string, unknown>>,
+  handler: (input: Input, resolved: Resolved) => Fx.Effect<Record<string, unknown>, unknown>,
 ): CommandDefinition {
-  return {
-    name,
-    description,
-    input,
-    mutation: true,
-    plan: (input) => ({
-      command: name,
+  return defineCommand(
+    {
+      name,
+      description,
       input,
-      targets: planned(input).map((item) => item.target),
-      effects: planned(input),
-    }),
-    handler: async (input, capabilities) => {
-      const resolved = await resolve(input, capabilities);
-      const handled = await handler(input, resolved);
+      mutation: true,
+      plan: (input) => ({
+        command: name,
+        input,
+        targets: planned(input).map((item) => item.target),
+        effects: planned(input),
+      }),
+    },
+    Fx.fn(name)(function* (input, capabilities) {
+      const resolved = yield* resolveEffect(input, capabilities);
+      const handled = yield* handler(input, resolved);
       const { effects, partial_error, diagnostics, ...result } = handled;
       return {
         result,
@@ -602,8 +605,8 @@ function multi(
           ? { diagnostics: diagnostics as import("./runtime").Diagnostic[] }
           : {}),
       };
-    },
-  };
+    }),
+  );
 }
 const list = Fx.fn("pull.list")(function* (input: Input, resolved: Resolved) {
   const filter = toList(input);
@@ -716,59 +719,45 @@ function settledChecks(polled: { combined: CombinedStatus }): boolean {
   const statuses = polled.combined.statuses;
   return statuses.length > 0 && !statuses.some((status) => status.state === "pending");
 }
-async function replaceLabels(
+const replaceLabels = Fx.fn("pull_request.labels.replace")(function* (
   value: Input,
   resolved: Resolved,
   item: PullRequest,
   effects: Effect[],
-): Promise<Record<string, unknown>> {
+) {
   if (!Array.isArray(value.label)) return { ...item, effects };
-  try {
-    // An empty set is an explicit clear, so it is sent rather than skipped.
-    await resolved.issues.replaceLabels(
-      resolved.host,
-      resolved.token,
-      owner(resolved),
-      repo(resolved),
-      item.index,
-      labels(value),
-    );
+  // An empty set is an explicit clear, so it is sent rather than skipped.
+  const replacement = yield* Fx.result(
+    commandIO(() =>
+      resolved.issues.replaceLabels(
+        resolved.host,
+        resolved.token,
+        owner(resolved),
+        repo(resolved),
+        item.index,
+        labels(value),
+      ),
+    ),
+  );
+  const action = "pull_request.labels.replace";
+  if (replacement._tag === "Failure") {
+    const details = uncertainTransfer(replacement.failure);
     return {
       ...item,
       effects: [
         ...effects,
-        effect(
-          "pull_request.labels.replace",
-          "pull_request.labels.replace",
-          target(item),
-          "succeeded",
-        ),
-      ],
-    };
-  } catch (error) {
-    return {
-      ...item,
-      effects: [
-        ...effects,
-        effect(
-          "pull_request.labels.replace",
-          "pull_request.labels.replace",
-          target(item),
-          "failed",
-        ),
+        effect(action, action, target(item), details ? "unknown" : "failed", details),
       ],
       partial_error: partial(
-        error,
+        replacement.failure,
         effects.length
           ? "Pull request was changed, but replacing labels failed"
           : "Replacing the pull request's labels failed",
       ),
     };
   }
-}
-async function resolve(input: Input, capabilities: CapabilitySet): Promise<Resolved> {
-  return Fx.runPromise(resolveEffect(input, capabilities));
-}
+  return { ...item, effects: [...effects, effect(action, action, target(item), "succeeded")] };
+});
 const resolveEffect = Fx.fn("pull-request.resolve")(function* (
   input: Input,
   capabilities: CapabilitySet,

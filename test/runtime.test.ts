@@ -1420,9 +1420,9 @@ test("every caught failure is bound as `error`, which is the name the read scan 
       names.add(bound);
     }
   }
-  // A floor below the count at the time of writing (29), so a scan that stops matching fails here
-  // rather than reporting an empty set of names.
-  expect(bindings).toBeGreaterThan(20);
+  // A floor below the remaining Promise boundaries (15) now that catalog recovery uses Effects.
+  // Keep it high enough that a scan that stops matching cannot report an empty set of names.
+  expect(bindings).toBeGreaterThan(10);
   expect([...names]).toEqual(["error"]);
 });
 

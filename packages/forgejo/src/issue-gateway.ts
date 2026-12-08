@@ -4,6 +4,7 @@ import {
   readAnswer,
   request,
   responseTooLarge,
+  transferFailure,
   type FetchAdapter,
 } from "./infrastructure";
 
@@ -380,8 +381,7 @@ async function send(
   // an answer arrived at all, so whatever the request asked for has already happened.
   if (response.kind === "too_large")
     throw markTransmitted(responseTooLarge(domain, response), init, response.transmitted);
-  if (response.kind !== "response")
-    throw markTransmitted(new Error(`${domain}.${response.kind}`), init, response.transmitted);
+  if (response.kind !== "response") throw transferFailure(domain, response, init);
   if (response.response.status < 200 || response.response.status >= 300) {
     if (response.response.status === 401 || response.response.status === 403)
       throw markTransmitted(new Error("auth.required"), init);

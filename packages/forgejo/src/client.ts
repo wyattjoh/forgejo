@@ -14,7 +14,7 @@ import {
   type HostProfile,
 } from "./host-session";
 import { selectedOperations } from "./generated/operation-types";
-import { validateAdvertisedContract, type FetchAdapter } from "./infrastructure";
+import { guardWrites, validateAdvertisedContract, type FetchAdapter } from "./infrastructure";
 import { execute, type CapabilitySet, type CommandOutcome } from "./runtime";
 
 export type ForgejoClientOptions = {
@@ -24,6 +24,8 @@ export type ForgejoClientOptions = {
   signal?: AbortSignal;
   /** Use the experimental Effect implementation of the guarded workflow dispatch. */
   effectWorkflowDispatch?: boolean;
+  /** Use the staged one-send transport for all mutating REST operations. */
+  effectWrites?: boolean;
 };
 export type InvokeOptions = { approval?: string | undefined; dryRun?: boolean; requestId?: string };
 
@@ -79,16 +81,21 @@ const connect = Effect.fn("connectForgejo")(function* (options: ForgejoClientOpt
       throw new Error("auth.managed_externally");
     },
   };
+  const gatewayFetch = options.effectWrites
+    ? guardWrites(fetchAdapter, options.signal)
+    : fetchAdapter;
   const capabilities: CapabilitySet = {
     host: session,
-    repositories: createRepositoryGateway(fetchAdapter),
-    issues: createIssuesGateway(fetchAdapter),
-    pullRequests: createPullRequestsGateway(fetchAdapter),
+    repositories: createRepositoryGateway(gatewayFetch),
+    issues: createIssuesGateway(gatewayFetch),
+    pullRequests: createPullRequestsGateway(gatewayFetch),
     actions: createActionsGateway(
-      fetchAdapter,
-      options.effectWorkflowDispatch ? { signal: options.signal } : undefined,
+      gatewayFetch,
+      !options.effectWrites && options.effectWorkflowDispatch
+        ? { signal: options.signal }
+        : undefined,
     ),
-    rawApi: createRawApiGateway(fetchAdapter),
+    rawApi: createRawApiGateway(gatewayFetch),
     git: undefined,
     gateway: { smoke: async ({ value }) => ({ echoed: value }) },
     environment: {},

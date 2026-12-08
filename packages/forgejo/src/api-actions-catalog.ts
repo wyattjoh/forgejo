@@ -1,6 +1,6 @@
-import { Effect as Fx } from "effect";
+import { Cause, Effect as Fx } from "effect";
 import { z } from "zod";
-import { defineRead, readIO } from "./effect-read";
+import { commandIO, defineCommand, defineRead, readIO } from "./effect-read";
 import type { ActionArtifact, ActionJob, ActionRun, ActionsGateway } from "./actions-gateway";
 import type { RawApiGateway } from "./raw-api-gateway";
 import type { WorkflowGateway } from "./workflow-gateway";
@@ -108,7 +108,7 @@ function api(): CommandDefinition {
           message: "--input and field flags are mutually exclusive",
         });
     });
-  return defineRead(
+  return defineCommand(
     {
       name: "api",
       description: "Call an advertised Forgejo API operation directly",
@@ -268,33 +268,36 @@ function workflowRun(): CommandDefinition {
     (value) => [effect("workflow.dispatch", "workflow.dispatch", String(value.workflow))],
     // Dispatch is a Host-side operation, so it never reads the local working directory. The
     // workflow inspection commands are the local ones, and the Host answers not-found itself.
-    async (value, resolved, capabilities) => {
-      const created = await resolved.actions.dispatch(
-        resolved.host,
-        resolved.token,
-        owner(resolved),
-        repo(resolved),
-        String(value.workflow),
-        String(value.ref),
-        dispatchInputs(value),
+    Fx.fnUntraced(function* (value, resolved, capabilities) {
+      const created = yield* commandIO(() =>
+        resolved.actions.dispatch(
+          resolved.host,
+          resolved.token,
+          owner(resolved),
+          repo(resolved),
+          String(value.workflow),
+          String(value.ref),
+          dispatchInputs(value),
+        ),
       );
       if (!created) return { run: null, watching: false, complete: false, attempts: 0 };
       if (value.watch !== true)
         return { run: created, watching: false, complete: complete(created), attempts: 1 };
-      try {
-        return await Fx.runPromise(watch(created, value, resolved, capabilities));
-      } catch (error) {
-        // The run is already queued, so a failed poll must not report the dispatch as unfinished.
-        // Re-dispatching on that reading would queue the job a second time.
-        return {
-          run: created,
-          watching: false,
-          complete: false,
-          attempts: 1,
-          partial_error: partial(error, "Workflow was dispatched, but watching its run failed"),
-        };
-      }
-    },
+      const observed = yield* Fx.result(Fx.sandbox(watch(created, value, resolved, capabilities)));
+      if (observed._tag === "Success") return observed.success;
+      // The run is already queued, so a failed poll must not report the dispatch as unfinished.
+      // Re-dispatching on that reading would queue the job a second time.
+      return {
+        run: created,
+        watching: false,
+        complete: false,
+        attempts: 1,
+        partial_error: partial(
+          Cause.squash(observed.failure),
+          "Workflow was dispatched, but watching its run failed",
+        ),
+      };
+    }),
   );
 }
 function runList(): CommandDefinition {
@@ -429,16 +432,18 @@ function runCancel(): CommandDefinition {
     "run cancel",
     "Cancel an in-progress Actions run",
     "run.cancel",
-    async (run, resolved) => {
-      await resolved.actions.cancel(
-        resolved.host,
-        resolved.token,
-        owner(resolved),
-        repo(resolved),
-        run.id,
+    Fx.fnUntraced(function* (run, resolved) {
+      yield* commandIO(() =>
+        resolved.actions.cancel(
+          resolved.host,
+          resolved.token,
+          owner(resolved),
+          repo(resolved),
+          run.id,
+        ),
       );
       return {};
-    },
+    }),
   );
 }
 function runDelete(): CommandDefinition {
@@ -446,16 +451,18 @@ function runDelete(): CommandDefinition {
     "run delete",
     "Delete an Actions run and its logs",
     "run.delete",
-    async (run, resolved) => {
-      await resolved.actions.remove(
-        resolved.host,
-        resolved.token,
-        owner(resolved),
-        repo(resolved),
-        run.id,
+    Fx.fnUntraced(function* (run, resolved) {
+      yield* commandIO(() =>
+        resolved.actions.remove(
+          resolved.host,
+          resolved.token,
+          owner(resolved),
+          repo(resolved),
+          run.id,
+        ),
       );
       return {};
-    },
+    }),
   );
 }
 function runDownload(): CommandDefinition {
@@ -469,15 +476,17 @@ function runDownload(): CommandDefinition {
     "Download an Actions run's artifacts",
     input,
     (value) => [effect("artifact.download", "artifact.download", JSON.stringify(value.artifact))],
-    async (value, resolved, capabilities) => {
-      const run = await resolveRun(value, resolved);
-      const available = await resolved.actions.artifacts(
-        resolved.host,
-        resolved.token,
-        owner(resolved),
-        repo(resolved),
-        run.id,
-        undefined,
+    Fx.fnUntraced(function* (value, resolved, capabilities) {
+      const run = yield* commandIO(() => resolveRun(value, resolved));
+      const available = yield* commandIO(() =>
+        resolved.actions.artifacts(
+          resolved.host,
+          resolved.token,
+          owner(resolved),
+          repo(resolved),
+          run.id,
+          undefined,
+        ),
       );
       // Every selector resolves before the first download, because the ledger declares one
       // `artifact.download` effect for the whole list and so cannot report that some of the
@@ -487,24 +496,27 @@ function runDownload(): CommandDefinition {
       );
       const result = [];
       for (const item of selected) {
-        result.push({
-          artifact: item,
-          ...(await streamedDelivery(
+        const response = yield* commandIO(() =>
+          resolved.actions.downloadArtifact(
+            resolved.host,
+            resolved.token,
+            owner(resolved),
+            repo(resolved),
+            item.id,
+          ),
+        );
+        const delivery = yield* commandIO(() =>
+          streamedDelivery(
             capabilities,
-            await resolved.actions.downloadArtifact(
-              resolved.host,
-              resolved.token,
-              owner(resolved),
-              repo(resolved),
-              item.id,
-            ),
+            response,
             "application/zip",
             `${String(value.dir).replace(/\/$/, "")}/${safeName(item.name)}.zip`,
-          )),
-        });
+          ),
+        );
+        result.push({ artifact: item, ...delivery });
       }
       return { run, artifacts: result };
-    },
+    }),
   );
 }
 function runWatch(): CommandDefinition {
@@ -531,41 +543,45 @@ function runRerun(): CommandDefinition {
       required_capability: "actions-rerun@1",
     }),
   ];
-  return {
-    name: "run rerun",
-    description: "Rerun an Actions run, which needs a Host extension",
-    input,
-    mutation: true,
-    preflightBeforeApproval: true,
-    plan: (value) => ({
-      command: "run rerun",
-      input: value,
-      targets: planned(value).map((item) => item.target),
-      effects: planned(value),
-    }),
-    preflight: async (value, capabilities) => {
-      const resolved = await resolve(value, capabilities);
-      const target = await rerunTarget(value, resolved);
-      return { result: target, context: context(resolved.context) };
+  return defineCommand(
+    {
+      name: "run rerun",
+      description: "Rerun an Actions run, which needs a Host extension",
+      input,
+      mutation: true,
+      preflightBeforeApproval: true,
+      plan: (value) => ({
+        command: "run rerun",
+        input: value,
+        targets: planned(value).map((item) => item.target),
+        effects: planned(value),
+      }),
+      preflight: async (value, capabilities) => {
+        const resolved = await resolve(value, capabilities);
+        const target = await rerunTarget(value, resolved);
+        return { result: target, context: context(resolved.context) };
+      },
     },
-    handler: async (value, capabilities) => {
-      const resolved = await resolve(value, capabilities);
-      const target = await rerunTarget(value, resolved);
-      const result = await resolved.actions.rerun(
-        resolved.host,
-        resolved.token,
-        owner(resolved),
-        repo(resolved),
-        target.run.id,
-        target.job?.id,
+    Fx.fn("run rerun")(function* (value, capabilities) {
+      const resolved = yield* resolveEffect(value, capabilities);
+      const target = yield* commandIO(() => rerunTarget(value, resolved));
+      const result = yield* commandIO(() =>
+        resolved.actions.rerun(
+          resolved.host,
+          resolved.token,
+          owner(resolved),
+          repo(resolved),
+          target.run.id,
+          target.job?.id,
+        ),
       );
       return {
         result: { ...result, resolved: target },
         context: context(resolved.context),
         effects: planned(value).map((item) => ({ ...item, state: "succeeded" as const })),
       };
-    },
-  };
+    }),
+  );
 }
 async function rerunTarget(
   value: Input,
@@ -602,14 +618,17 @@ function runMutation(
   name: string,
   description: string,
   action: string,
-  handler: (run: ActionRun, resolved: Resolved) => Promise<Record<string, unknown>>,
+  handler: (run: ActionRun, resolved: Resolved) => Fx.Effect<Record<string, unknown>, unknown>,
 ): CommandDefinition {
   return mutation(
     name,
     description,
     scoped({ run: runSelector }),
     (value) => [effect(action, action, JSON.stringify(value.run))],
-    async (value, resolved) => handler(await resolveRun(value, resolved), resolved),
+    Fx.fnUntraced(function* (value, resolved) {
+      const run = yield* commandIO(() => resolveRun(value, resolved));
+      return yield* handler(run, resolved);
+    }),
   );
 }
 function read(
@@ -646,22 +665,24 @@ function mutation(
     value: Input,
     resolved: Resolved,
     capabilities: CapabilitySet,
-  ) => Promise<Record<string, unknown>>,
+  ) => Fx.Effect<Record<string, unknown>, unknown>,
 ): CommandDefinition {
-  return {
-    name,
-    description,
-    input,
-    mutation: true,
-    plan: (value) => ({
-      command: name,
-      input: value,
-      targets: planned(value).map((item) => item.target),
-      effects: planned(value),
-    }),
-    handler: async (value, capabilities) => {
-      const resolved = await resolve(value, capabilities);
-      const handled = await handler(value, resolved, capabilities);
+  return defineCommand(
+    {
+      name,
+      description,
+      input,
+      mutation: true,
+      plan: (value) => ({
+        command: name,
+        input: value,
+        targets: planned(value).map((item) => item.target),
+        effects: planned(value),
+      }),
+    },
+    Fx.fn(name)(function* (value, capabilities) {
+      const resolved = yield* resolveEffect(value, capabilities);
+      const handled = yield* handler(value, resolved, capabilities);
       // A handler may report its own effects and an explicit partial failure, so an effect that
       // already landed stays visible when a later step fails.
       const { effects, partial_error, diagnostics, ...result } = handled;
@@ -674,8 +695,8 @@ function mutation(
         ...(partial_error ? { partial_error: partial_error as CommandError } : {}),
         ...(Array.isArray(diagnostics) ? { diagnostics: diagnostics as Diagnostic[] } : {}),
       };
-    },
-  };
+    }),
+  );
 }
 function local(
   name: string,
