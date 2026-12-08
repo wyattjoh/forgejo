@@ -32,6 +32,9 @@ function callsMutation(body: unknown, mutations: Set<string>): boolean {
   });
 }
 
+/**
+ * Builds a per-request SDK server for legacy framing or modern compatibility handling.
+ */
 export type ServerFactory = (
   config: McpConfig,
   user: AuthenticatedUser,
@@ -41,68 +44,43 @@ export type ServerFactory = (
 ) => Server;
 
 /**
- * Opt-in options for exercising authenticated Effect MCP alongside the shipping SDK path.
+ * Optional dependencies for the MCP HTTP handler.
  */
 export type McpAppOptions = {
-  /** Serve only the repo_view tracer for modern requests. Legacy clients still use the SDK. */
-  effectRepoView?: boolean;
-  /** Opt into Effect for standard discovery and read-only tools. */
-  effectStandardTools?: boolean;
-  /** Exercise workflow_run through Effect MCP for authenticated modern single calls. */
-  effectWorkflowDispatch?: boolean;
-  /** Opt into Effect for standard tools and the guarded write transport, without changing policy. */
-  effectMutations?: boolean;
-  /** Override Effect's Forgejo connection for tests. */
+  /**
+   * Overrides the shared Forgejo connection for protocol integration tests.
+   */
   connect?: typeof connectForgejo;
 };
 
-/** Fetch handler separated from the listening socket for protocol-level integration tests. */
+/**
+ * Creates the authenticated MCP fetch handler and its disposal boundary.
+ * @param config Deployment configuration and policy.
+ * @param auth OAuth resource server and authentication.
+ * @param tasks Enables watch and Tasks operations when a store is supplied.
+ * @param serverFactory Optional SDK server factory for compatibility requests.
+ * @param options Optional dependencies.
+ * @returns The fetch handler with a dispose method for shutdown.
+ */
 export function createApp(
   config: McpConfig,
   auth: McpAuth,
   tasks?: TaskStore,
-  serverFactory: ServerFactory = (options, user, signal, tasks, legacyTools) =>
-    createMcpServer(options, user, signal, { tasks, legacyTools }),
-  {
-    effectRepoView = false,
-    effectStandardTools = false,
-    effectWorkflowDispatch = false,
-    effectMutations = false,
-    connect,
-  }: McpAppOptions = {},
+  serverFactory: ServerFactory = (config, user, signal, tasks, legacyTools) =>
+    createMcpServer(config, user, signal, { tasks, legacyTools, connect }),
+  { connect }: McpAppOptions = {},
 ) {
-  const useStandard = effectStandardTools || effectMutations;
-  const effect =
-    useStandard || effectRepoView
-      ? createEffectTransport(
-          config,
-          connect,
-          effectMutations ? "all" : useStandard ? "standard" : "tracer",
-          tasks !== undefined,
-        )
-      : undefined;
+  const effect = createEffectTransport(config, connect, tasks !== undefined);
   const mutations = mutationToolNames(config);
-  const workflowDispatch =
-    !effectMutations && effectWorkflowDispatch && mutations.has("workflow_run")
-      ? createEffectTransport(config, connect, "workflow", false)
-      : undefined;
   // No per-peer limit on /mcp: behind the Funnel sidecar every client shares one socket peer.
   // Verification is offline and the JWKS refetch has a cooldown; the one expensive step, the
   // Forgejo token exchange, is limited per user inside ClerkAuth.
-  // The SDK owns modern exchanges by default, and compatible replies for requests outside
-  // the opt-in Effect path. Keep its JSON mode for a single exchange per call.
+  // Requests outside Effect's admission keep the SDK's exact wire errors and JSON framing.
   const modern = createMcpHandler(
     ({ authInfo, requestInfo }) => {
       const user = authInfo!.extra!.user as AuthenticatedUser;
       const signal = requestInfo?.signal ?? new AbortController().signal;
-      // If the SDK accepts an envelope outside the native route, it still delegates writes.
-      return serverFactory(
-        config,
-        user,
-        signal,
-        tasks,
-        effectMutations ? effect?.legacyTools(user, signal, true) : undefined,
-      );
+      return serverFactory(config, user, signal, tasks, effect.legacyTools(user, signal));
     },
     { legacy: "reject", responseMode: "json" },
   );
@@ -114,7 +92,7 @@ export function createApp(
       user,
       request.signal,
       tasks,
-      useStandard ? effect?.legacyTools(user, request.signal) : undefined,
+      effect.legacyTools(user, request.signal),
     );
     const transport = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true });
     try {
@@ -208,33 +186,11 @@ export function createApp(
       );
     const isLegacy = await isLegacyRequest(request, parsedBody);
     if (!isLegacy) {
-      const admission =
-        useStandard || workflowDispatch
-          ? standardModernRequest(
-              request,
-              parsedBody,
-              tasks !== undefined,
-              (name) =>
-                !mutations.has(name) ||
-                effectMutations ||
-                (workflowDispatch !== undefined && name === "workflow_run"),
-            )
-          : undefined;
-      if (useStandard && tasks && admission?.kind === "task")
+      const admission = standardModernRequest(request, parsedBody, tasks !== undefined);
+      if (tasks && admission?.kind === "task")
         return respond(await serveTaskRequest(config, connect, user, signal, tasks, admission));
-      if (admission?.kind === "standard") {
-        const transport =
-          admission.toolName === "workflow_run" && workflowDispatch
-            ? workflowDispatch
-            : useStandard
-              ? effect
-              : undefined;
-        if (transport)
-          return respond(await transport.fetchStandard(request, user, signal, admission));
-      }
-      // The original repo view tracer is deliberately narrower than the full replacement.
-      if (effect && !useStandard && !(workflowDispatch && write))
-        return respond(await effect.fetch(request, user, signal));
+      if (admission?.kind === "standard")
+        return respond(await effect.fetchStandard(request, user, signal, admission));
     }
     const authInfo: AuthInfo = {
       token: request.headers.get("authorization")!.replace(/^Bearer /i, ""),
@@ -248,7 +204,7 @@ export function createApp(
   };
   return Object.assign(fetch, {
     dispose: async () => {
-      await Promise.all([modern.close(), effect?.dispose(), workflowDispatch?.dispose()]);
+      await Promise.all([modern.close(), effect.dispose()]);
     },
   });
 }
@@ -267,12 +223,7 @@ function decodeRoutingName(header: string | undefined): string | undefined {
 }
 
 /** Leave rejected modern envelopes with the SDK so its exact HTTP and RPC errors survive. */
-function standardModernRequest(
-  request: Request,
-  body: unknown,
-  hasTasks: boolean,
-  canCall: (name: string) => boolean,
-) {
+function standardModernRequest(request: Request, body: unknown, hasTasks: boolean) {
   if (!isJsonContentType(request.headers.get("content-type") ?? undefined)) return;
   const protocolVersionHeader = request.headers.get("mcp-protocol-version") ?? undefined;
   const mcpMethodHeader = request.headers.get("mcp-method") ?? undefined;
@@ -299,24 +250,21 @@ function standardModernRequest(
     return { kind: "task", id, method, declaresTasks, taskId: parsed.data.taskId } as const;
   }
   let normalizedNameHeader: string | undefined;
-  let toolName: string | undefined;
   if (method === "tools/call") {
     const name = params?.name;
     if (
       typeof name !== "string" ||
       mcpNameHeader === undefined ||
       name !== decodeRoutingName(mcpNameHeader) ||
-      !canCall(name) ||
       !isSpecType.CallToolRequest(route.message)
     )
       return;
-    // Preserve the SDK's continuation error rather than treating a retry as a new call.
+    // Preserve the SDK's continuation handling before delegating any admitted call.
     if (params?.requestState !== undefined || params?.inputResponses !== undefined) return;
     if (hasTasks && name === watchPrName) {
       const args = route.message.params.arguments ?? {};
       return { kind: "task", id, method, declaresTasks, args } as const;
     }
-    toolName = name;
     if (McpServer.decodeNameHeader(mcpNameHeader) !== name) {
       // Re-encode the SDK-validated name for the internal hop (e.g. UTF-8 BOM or Latin-1).
       normalizedNameHeader = `=?base64?${Buffer.from(name, "utf8").toString("base64")}?=`;
@@ -326,5 +274,5 @@ function standardModernRequest(
     // The SDK currently ignores cursors; Effect rejects them.
     if (params?.cursor !== undefined) return;
   } else if (method !== "server/discover") return;
-  return { kind: "standard" as const, method, toolName, normalizedNameHeader, declaresTasks };
+  return { kind: "standard" as const, method, normalizedNameHeader, declaresTasks };
 }

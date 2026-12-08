@@ -140,22 +140,14 @@ export async function connectAuthenticated(
   user: AuthenticatedUser,
   signal: AbortSignal,
   connect: typeof connectForgejo = connectCached,
-  effectWorkflowDispatch = false,
-  effectWrites = false,
 ): Promise<ForgejoClient> {
-  const client = await connect({
-    host: config.forgejoHost,
-    token: user.forgejoToken,
-    signal,
-    ...(effectWorkflowDispatch ? { effectWorkflowDispatch } : {}),
-    ...(effectWrites ? { effectWrites } : {}),
-  });
+  const client = await connect({ host: config.forgejoHost, token: user.forgejoToken, signal });
   if (client.profile.identity?.id !== user.identity.id) throw new Error("Forgejo identity changed");
   return client;
 }
 
 /** Prepare the catalog input and apply the shared MCP control fields at invocation. */
-export function catalogInvocation(
+function catalogInvocation(
   config: McpConfig,
   user: AuthenticatedUser,
   client: ForgejoClient,
@@ -226,7 +218,6 @@ export function catalogTool(config: McpConfig, definition: CommandDefinition) {
 type StandardTool = {
   tool: ReturnType<typeof catalogTool>["tool"];
   schema: z.ZodType<Record<string, unknown>>;
-  command: CommandDefinition | undefined;
   run(
     user: AuthenticatedUser,
     client: ForgejoClient,
@@ -241,14 +232,12 @@ export function standardTools(config: McpConfig): StandardTool[] {
   return [
     ...mcpCatalog(config).map((definition): StandardTool => ({
       ...catalogTool(config, definition),
-      command: definition,
       run: (user, client, args) => {
         const { input, invoke } = catalogInvocation(config, user, client, args);
         return invoke(definition.name, input);
       },
     })),
     ...exploreTools().map((explore): StandardTool => ({
-      command: undefined,
       schema: explore.schema,
       run: (_user, client, args) => explore.run(client, args),
       tool: {
@@ -342,17 +331,15 @@ export function createWatchTasks(
 }
 
 /**
- * Standard tool handlers used behind the legacy SDK's HTTP framing.
+ * Standard Effect tool handlers used behind the SDK's compatibility framing.
  */
 export type LegacyToolHandlers = {
-  sdkList?: boolean;
-  shouldCall?: (name: string) => boolean;
-  list(): Promise<{ tools: Tool[] }>;
+  list(declaresTasks: boolean): Promise<{ tools: Tool[] }>;
   call(name: string, args: Record<string, unknown>): Promise<CallToolResult>;
 };
 
 export type McpServerOptions = {
-  connect?: typeof connectForgejo;
+  connect?: typeof connectForgejo | undefined;
   legacyTools?: LegacyToolHandlers | undefined;
   /** Enables the tasks extension and watch_pr; without it neither is offered. */
   tasks?: TaskStore | undefined;
@@ -374,14 +361,14 @@ export function createMcpServer(
   let client: Promise<ForgejoClient> | undefined;
   const connected = () => (client ??= connectAuthenticated(config, user, signal, connect));
   const watches = tasks && createWatchTasks(tasks, user, connected);
-  const watchTool = watchDescriptor(config);
-  const tools = standardTools(config);
+  const tools = legacyTools ? [] : standardTools(config);
   server.setRequestHandler("tools/list", async (_request, ctx) => {
-    if (legacyTools && !legacyTools.sdkList) return legacyTools.list();
+    const negotiated = declaresTasks(ctx);
+    if (legacyTools) return legacyTools.list(negotiated);
     return {
       tools: [
         ...tools.map(({ tool }) => tool),
-        ...(tasks && declaresTasks(ctx) ? [watchTool] : []),
+        ...(tasks && negotiated ? [watchDescriptor(config)] : []),
       ],
     };
   });
@@ -390,11 +377,9 @@ export function createMcpServer(
     if (watches && request.params.name === watchPrName) {
       return watches.watch(request.params.arguments ?? {}, declaresTasks(ctx));
     }
+    if (legacyTools) return legacyTools.call(request.params.name, request.params.arguments ?? {});
     const entry = tools.find(({ tool }) => tool.name === request.params.name);
-    if (legacyTools && (legacyTools.shouldCall?.(request.params.name) ?? !entry?.command?.mutation))
-      return legacyTools.call(request.params.name, request.params.arguments ?? {});
-    if (!entry)
-      return { content: [{ type: "text", text: "Unknown or unauthorized tool" }], isError: true };
+    if (!entry) return toolFailure("Unknown or unauthorized tool");
     const parsed = entry.schema.safeParse(request.params.arguments ?? {});
     if (!parsed.success) return toolFailure("Invalid tool arguments");
     try {

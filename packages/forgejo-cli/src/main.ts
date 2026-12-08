@@ -14,7 +14,6 @@ import { randomUUID } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 import { createFileOutputFileSystem, createOutputStore } from "@wyattjoh/forgejo/internal/adapters";
 import { run } from "./cli";
-import { execute, type Invocation } from "@wyattjoh/forgejo/internal/runtime";
 import { composeCapabilities } from "./composition";
 import { createCommandCatalog } from "@wyattjoh/forgejo/internal/catalog";
 import { createClackHumanInterface } from "./human-interface";
@@ -77,26 +76,6 @@ const capabilities = composeCapabilities({
   cwd: process.cwd(),
 });
 const catalog = createCommandCatalog();
-const effectRepoView =
-  process.env.FORGEJO_EFFECT_REPO_VIEW === "1"
-    ? {
-        invoke: (command: string, input: Record<string, unknown>, invocation?: Invocation) =>
-          execute(
-            invocation
-              ? { ...invocation, command, input }
-              : ({
-                  command,
-                  input,
-                  requestId: null,
-                  approval: undefined,
-                  dryRun: false,
-                  mode: "human",
-                } satisfies Invocation),
-            catalog,
-            capabilities,
-          ),
-      }
-    : undefined;
 const argv = process.argv.slice(2);
 const inputIndex = argv.indexOf("--input");
 const stdin =
@@ -119,8 +98,6 @@ const exitCode = await run(
       isInteractive: process.stdin.isTTY === true && process.stdout.isTTY === true,
     }),
     catalog,
-    effectReads: process.env.FORGEJO_EFFECT_READS === "1",
-    ...(effectRepoView ? { effectRepoView } : {}),
   },
 );
 

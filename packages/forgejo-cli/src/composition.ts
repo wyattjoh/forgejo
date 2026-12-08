@@ -48,10 +48,7 @@ export type RuntimeAdapters = {
 export function composeCapabilities(adapters: RuntimeAdapters): CapabilitySet {
   const configRoot = forgejoConfigRoot(adapters.environment, adapters.home);
   const cacheRoot = forgejoCacheRoot(adapters.environment, adapters.home);
-  const effectWrites = adapters.environment.FORGEJO_EFFECT_WRITES === "1";
-  const gatewayFetch = effectWrites
-    ? guardWrites(adapters.fetch, undefined, adapters.cancelled)
-    : adapters.fetch;
+  const gatewayFetch = guardWrites(adapters.fetch, undefined, adapters.cancelled);
   return {
     clock: adapters.clock,
     sleep: (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
@@ -71,12 +68,7 @@ export function composeCapabilities(adapters: RuntimeAdapters): CapabilitySet {
     repositories: createRepositoryGateway(gatewayFetch),
     issues: createIssuesGateway(gatewayFetch),
     pullRequests: createPullRequestsGateway(gatewayFetch),
-    actions: createActionsGateway(
-      gatewayFetch,
-      !effectWrites && adapters.environment.FORGEJO_EFFECT_WORKFLOW_DISPATCH === "1"
-        ? { signal: undefined }
-        : undefined,
-    ),
+    actions: createActionsGateway(gatewayFetch),
     rawApi: createRawApiGateway(gatewayFetch),
     workflows: createWorkflowGateway(adapters.filesystem),
     git: createGitOperations(adapters.process, adapters.filesystem, adapters.cancelled),

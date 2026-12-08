@@ -101,7 +101,6 @@ test("Effect Human help exposes every catalog leaf and its existing flags", asyn
         capabilities: undefined as never,
         catalog,
         human: undefined,
-        effectReads: true,
       },
     );
     expect(exit).toBe(0);

@@ -102,8 +102,6 @@ globalThis.fetch = (input, init) => {
             FORGEJO_CONFIG_DIR: directory,
             FORGEJO_CACHE_DIR: directory,
             FORGEJO_HOST: host,
-            FORGEJO_EFFECT_READS: "1",
-            FORGEJO_EFFECT_WRITES: "1",
             NO_PROXY: "127.0.0.1",
             no_proxy: "127.0.0.1",
           },

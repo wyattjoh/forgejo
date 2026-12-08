@@ -17,23 +17,12 @@ import { schemaVersion } from "@wyattjoh/forgejo/internal/runtime";
 import { buildStamp, cliVersion, versionLine } from "./version";
 import type { HumanInterface } from "./human-interface";
 import { parseEffectHuman, type HumanLeaf } from "./effect-human";
-import { Effect } from "effect";
-import { repoView, repoViewClientLayer } from "@wyattjoh/forgejo";
 
 /** Dependencies injected at the Human and Request CLI boundary. */
 export type CliDependencies = {
   capabilities: CapabilitySet;
   catalog: CommandDefinition[];
   human: HumanInterface | undefined;
-  effectReads?: boolean;
-  /** Opt-in Effect execution seam for the existing read-only repo view leaf. */
-  effectRepoView?: {
-    invoke(
-      command: string,
-      input: Record<string, unknown>,
-      invocation?: Invocation,
-    ): Promise<CommandOutcome>;
-  };
 };
 
 type ParsedHumanCommand = {
@@ -214,24 +203,12 @@ export async function run(
           dependencies.human,
           dependencies.catalog,
           agentMode,
-          dependencies.effectReads === true,
         );
   if (decoded === undefined) return 0;
   let outcome =
     "status" in decoded
       ? decoded
-      : decoded.command === "repo view" && dependencies.effectRepoView
-        ? await Effect.runPromise(
-            repoView(decoded.input).pipe(
-              Effect.provide(
-                repoViewClientLayer({
-                  invoke: (command, input) =>
-                    dependencies.effectRepoView!.invoke(command, input, decoded),
-                }),
-              ),
-            ),
-          )
-        : await execute(decoded, dependencies.catalog, dependencies.capabilities);
+      : await execute(decoded, dependencies.catalog, dependencies.capabilities);
   if (!typedMode && !("status" in decoded) && outcome.error?.code === "host.required") {
     const profiles = await dependencies.capabilities.host?.profiles();
     const selectedHost =
@@ -361,8 +338,8 @@ function requestLeaf(selector: string[]): string {
 /**
  * Records failures whose text has already reached the caller in plain form.
  *
- * Commander writes argv failures and the usage that follows them itself, so the Human interface
- * skips these rather than decorating a second copy of the same line.
+ * Effect CLI already writes these failures, so the Human interface skips them rather than
+ * decorating a second copy of the same line.
  */
 const alreadyReported = new WeakSet<CommandOutcome>();
 
@@ -379,13 +356,11 @@ async function decodeHuman(
   stderr: (text: string) => void,
   human: HumanInterface | undefined,
   catalog: CommandDefinition[],
-  agentMode = false,
-  effectReads = false,
+  agentMode: boolean,
 ): Promise<Invocation | CommandOutcome | undefined> {
-  const parsed =
-    !agentMode && effectReads
-      ? await decodeEffectHuman(argv, stdout, stderr, catalog)
-      : await decodeCommander(argv, stdout, stderr, catalog, agentMode);
+  const parsed = agentMode
+    ? await decodeAgent(argv, catalog)
+    : await decodeEffectHuman(argv, stdout, stderr, catalog);
   if (!parsed || "status" in parsed) return parsed;
   const input = await materializeInput(parsed.input, stdin, parsed.command, agentMode);
   if ("schema_version" in input) return input as CommandOutcome;
@@ -439,12 +414,9 @@ async function decodeEffectHuman(
   return error === undefined ? parsed : reportedInvalid(commandName(argv), error);
 }
 
-async function decodeCommander(
+async function decodeAgent(
   argv: string[],
-  stdout: (text: string) => void,
-  stderr: (text: string) => void,
   catalog: CommandDefinition[],
-  agentMode: boolean,
 ): Promise<ParsedHumanCommand | CommandOutcome | undefined> {
   let parsed: ParsedHumanCommand | undefined;
   const program = new Command()
@@ -452,49 +424,21 @@ async function decodeCommander(
     .description("A safe CLI for Forgejo")
     .version(versionLine(), "-V, --version", "Show the version and the commit it was built on")
     .option("--agent", "Emit one typed JSON outcome without prompting or inference")
-    .showHelpAfterError()
     .exitOverride()
-    .configureOutput({
-      writeOut: agentMode ? () => {} : stdout,
-      writeErr: agentMode ? () => {} : stderr,
-      outputError: agentMode ? () => {} : stderr,
-    });
-  addHumanCommands(
-    program,
-    catalog,
-    (command) => {
+    .configureOutput({ writeOut: () => {}, writeErr: () => {} });
+  for (const definition of catalog)
+    addAgentLeaf(program, definition, (command) => {
       parsed = command;
-    },
-    agentMode,
-  );
+    });
   try {
     await program.parseAsync(argv, { from: "user" });
   } catch (error) {
-    // Help and version are answers, not failures, and commander has already written them.
-    if (
-      error instanceof CommanderError &&
-      (error.code === "commander.helpDisplayed" || error.code === "commander.version")
-    )
+    if (!(error instanceof CommanderError)) throw error;
+    if (error.code === "commander.helpDisplayed" || error.code === "commander.version")
       return undefined;
-    // Commander has already written the message and the usage that follows it, both as plain
-    // text. Rendering the same failure again through the Human interface would repeat it inside
-    // a decorated block, so this reports the outcome as already stated.
-    if (error instanceof CommanderError) return reportedInvalid(commandName(argv), error.message);
-    throw error;
+    return invalid(commandName(argv), error.message);
   }
-  return (
-    parsed ??
-    (agentMode ? invalid("unknown", "Agent mode requires an exact command leaf") : undefined)
-  );
-}
-
-function addHumanCommands(
-  program: Command,
-  catalog: CommandDefinition[],
-  onCommand: (command: ParsedHumanCommand) => void,
-  agentMode: boolean,
-): void {
-  for (const definition of catalog) addLeaf(program, definition, onCommand, agentMode);
+  return parsed ?? invalid("unknown", "Agent mode requires an exact command leaf");
 }
 
 /**
@@ -590,11 +534,10 @@ function leafOptions(definition: CommandDefinition, positional: string): OptionD
     .flatMap((field) => overrides[field] ?? fieldOptions[field] ?? []);
 }
 
-function addLeaf(
+function addAgentLeaf(
   program: Command,
   definition: CommandDefinition,
   onCommand: (command: ParsedHumanCommand) => void,
-  agentMode: boolean,
 ): void {
   const name = definition.name;
   const positional = positionalArguments(name);
@@ -625,7 +568,7 @@ function addLeaf(
     const positionals = arguments_
       .slice(0, -1)
       .filter((value): value is string => typeof value === "string");
-    assignPositionals(name, positionals, input, agentMode);
+    assignPositionals(name, positionals, input, true);
     const approve = commandOptions.opts().approve;
     if (
       name === "pr review" &&

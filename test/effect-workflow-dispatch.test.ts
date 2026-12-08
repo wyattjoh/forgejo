@@ -41,7 +41,6 @@ test("the Promise client distinguishes an interrupted dispatch from a command ne
       host: `http://127.0.0.1:${server.port}`,
       token: "loopback-token",
       signal: controller.signal,
-      effectWorkflowDispatch: true,
     });
     const plan = await client.invoke("workflow run", input);
     const call = client.invoke("workflow run", input, { approval: approval(plan) });
@@ -89,7 +88,7 @@ test("guarded REST writes do not follow redirects or confuse failed lookups with
   });
   try {
     const host = `http://127.0.0.1:${server.port}`;
-    const client = await connectForgejo({ host, token: "loopback-token", effectWrites: true });
+    const client = await connectForgejo({ host, token: "loopback-token" });
     const approved = async (command: string, input: Record<string, unknown>) =>
       client.invoke(command, input, { approval: approval(await client.invoke(command, input)) });
     const lookup = await approved("issue create", {
@@ -121,18 +120,15 @@ test("guarded REST writes do not follow redirects or confuse failed lookups with
 });
 
 test.each([
-  [false, "malformed", "issue.invalid_response"],
-  [true, "malformed", "issue.invalid_response"],
-  [false, "interrupted", "issue.network"],
-  [true, "interrupted", "issue.network"],
-  [true, "oversized", "issue.request_failed"],
-  [false, "gateway-timeout", "issue.request_failed"],
-  [true, "gateway-timeout", "issue.request_failed"],
-  [true, "oversized-timeout", "issue.request_failed"],
-  [true, "refused", "auth.required"],
+  ["malformed", "issue.invalid_response"],
+  ["interrupted", "issue.network"],
+  ["oversized", "issue.request_failed"],
+  ["gateway-timeout", "issue.request_failed"],
+  ["oversized-timeout", "issue.request_failed"],
+  ["refused", "auth.required"],
 ] as const)(
-  "an unreadable label answer preserves the earlier issue edit (staged writes: %s; %s)",
-  async (effectWrites, answer, errorCode) => {
+  "a failed label replacement preserves the earlier issue edit (%s)",
+  async (answer, errorCode) => {
     const requests: string[] = [];
     const server = Bun.serve({
       hostname: "127.0.0.1",
@@ -169,11 +165,10 @@ test.each([
       const client = await connectForgejo({
         host: `http://127.0.0.1:${server.port}`,
         token: "loopback-token",
-        effectWrites,
       });
       const input = { repo: "alice/demo", index: 7, title: "updated", label: [] };
       const grant = approval(await client.invoke("issue edit", input));
-      const uncertain = effectWrites && answer !== "refused";
+      const uncertain = answer !== "refused";
       expect(await client.invoke("issue edit", input, { approval: grant })).toMatchObject({
         result: { title: "updated" },
         error: { code: errorCode },
@@ -214,7 +209,6 @@ test("a lost pull request creation answer leaves label and reviewer effects unat
     const client = await connectForgejo({
       host: `http://127.0.0.1:${server.port}`,
       token: "loopback-token",
-      effectWrites: true,
     });
     const input = {
       repo: "alice/demo",
@@ -271,7 +265,6 @@ test.each([307, 504])(
       const client = await connectForgejo({
         host: `http://127.0.0.1:${server.port}`,
         token: "loopback-token",
-        effectWrites: true,
       });
       const input = { repo: "alice/demo", index: 7, squash: true, delete_branch: true };
       const grant = approval(await client.invoke("pr merge", input));

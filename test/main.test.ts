@@ -69,35 +69,18 @@ test("the real executable accepts repo view in Human, Agent, and strict Request 
       join(configDirectory, "config.json"),
       JSON.stringify({ schema_version: 1, hosts: [] }),
     );
-    const run = async (
-      args: string[],
-      request = "",
-      effectOptIn: boolean | "reads" = false,
-      preload?: string,
-      forgejoHost = "http://127.0.0.1:1",
-    ) => {
-      const child = Bun.spawn(
-        [
-          "bun",
-          ...(preload ? ["--preload", preload] : []),
-          "run",
-          "packages/forgejo-cli/src/main.ts",
-          ...args,
-        ],
-        {
-          cwd: projectRoot,
-          stdin: request ? new Blob([request]) : "ignore",
-          stdout: "pipe",
-          stderr: "pipe",
-          env: {
-            ...process.env,
-            FORGEJO_CONFIG_DIR: configDirectory,
-            FORGEJO_HOST: forgejoHost,
-            FORGEJO_EFFECT_REPO_VIEW: effectOptIn === true ? "1" : "0",
-            FORGEJO_EFFECT_READS: effectOptIn === "reads" ? "1" : "0",
-          },
+    const run = async (args: string[], request = "") => {
+      const child = Bun.spawn(["bun", "run", "packages/forgejo-cli/src/main.ts", ...args], {
+        cwd: projectRoot,
+        stdin: request ? new Blob([request]) : "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+        env: {
+          ...process.env,
+          FORGEJO_CONFIG_DIR: configDirectory,
+          FORGEJO_HOST: "http://127.0.0.1:1",
         },
-      );
+      });
       const exitCode = await Promise.race([
         child.exited,
         Bun.sleep(stdinWaitBudgetMs).then(() => undefined),
@@ -121,7 +104,7 @@ test("the real executable accepts repo view in Human, Agent, and strict Request 
       }),
     );
     const strictArgv = await run(["repo", "view", "octo/hello", "--input-output", "json"]);
-    const effectHelp = await run(["issue", "list", "-h"], "", "reads");
+    const effectHelp = await run(["issue", "list", "-h"]);
     expect(effectHelp.exitCode).toBe(0);
     expect(effectHelp.stderr).toBe("");
     expect(effectHelp.stdout).toContain("GLOBAL FLAGS");
@@ -135,17 +118,17 @@ test("the real executable accepts repo view in Human, Agent, and strict Request 
       ["repo", "help", "list", "--version"],
       ["repo", "list", "--version", "-V"],
     ])
-      expect(await run(argv, "", "reads")).toEqual(version);
-    const repeatedHelp = await run(["repo", "list", "--help", "-h"], "", "reads");
+      expect(await run(argv)).toEqual(version);
+    const repeatedHelp = await run(["repo", "list", "--help", "-h"]);
     expect(repeatedHelp.exitCode).toBe(0);
     expect(repeatedHelp.stderr).toBe("");
     expect(repeatedHelp.stdout).toContain("List repositories for an owner");
-    const unexpectedOperand = await run(["issue", "list", "--all", "false"], "", "reads");
+    const unexpectedOperand = await run(["issue", "list", "--all", "false"]);
     expect(unexpectedOperand.exitCode).toBe(2);
     expect(unexpectedOperand.stdout).toBe("");
     expect(unexpectedOperand.stderr).toContain("false");
     for (const flag of ["--no-help", "--dry-run=false", "-hV", "-xV"]) {
-      const rejected = await run(["repo", "view", flag], "", "reads");
+      const rejected = await run(["repo", "view", flag]);
       expect(rejected.exitCode).toBe(2);
       expect(rejected.stdout).toBe("");
       expect(rejected.stderr).toContain(flag);
@@ -153,17 +136,22 @@ test("the real executable accepts repo view in Human, Agent, and strict Request 
     for (const argv of [
       // Bun consumes the first leading `--`; the second reaches Forgejo.
       ["--", "--", "repo", "view", "octo/hello"],
-      ["--", "--", "repo", "list", "--version"],
       ["repo", "--", "view", "octo/hello"],
+    ])
+      expect(await run(argv)).toEqual(human);
+    for (const argv of [
+      ["--", "--", "repo", "list", "--version"],
       ["repo", "view", "--host", "--help"],
       ["repo", "view", "--host", "--"],
       ["issue", "list", "--label", "-h"],
       ["repo", "view", "--dry-run", "--dry-run"],
-      ["pr", "review", "7", "--approve", "--approve", "grant", "--dry-run"],
     ]) {
-      expect(await run(argv, "", "reads")).toEqual(await run(argv));
+      const parsed = await run(argv);
+      expect(parsed.exitCode).toBe(1);
+      expect(parsed.stdout).toBe("");
+      expect(parsed.stderr).toContain("host.not_found");
     }
-    const rootOperands = await run(["--", "--", "issue", "list", "--label", "x"], "", "reads");
+    const rootOperands = await run(["--", "--", "issue", "list", "--label", "x"]);
     expect(rootOperands.exitCode).toBe(2);
     expect(rootOperands.stdout).toBe("");
     expect(rootOperands.stderr).toContain("--label");
@@ -185,8 +173,7 @@ test("the real executable accepts repo view in Human, Agent, and strict Request 
         "refused",
       ],
     ] as const) {
-      const refused = await run([...argv], stdin, "reads");
-      expect(refused).toEqual(await run([...argv], stdin));
+      const refused = await run([...argv], stdin);
       expect(refused.exitCode).toBe(2);
       expect(refused.stderr).toBe("");
       expect(refused.stdout.trimEnd().split("\n")).toHaveLength(1);
@@ -198,16 +185,6 @@ test("the real executable accepts repo view in Human, Agent, and strict Request 
         result: null,
       });
     }
-    const effectAgent = await run(["repo", "view", "octo/hello", "--agent"], "", true);
-    const effectRequest = await run(
-      ["repo", "view", "--input-output", "json"],
-      JSON.stringify({
-        schema_version: 1,
-        request_id: "cli-boundary",
-        input: { repo: "octo/hello" },
-      }),
-      true,
-    );
 
     expect(human.exitCode).toBe(1);
     expect(human.stdout + human.stderr).toContain("host.not_found");
@@ -228,10 +205,6 @@ test("the real executable accepts repo view in Human, Agent, and strict Request 
       status: "error",
       error: { code: "host.required" },
     });
-    expect(effectAgent.exitCode).toBe(agent.exitCode);
-    expect(JSON.parse(effectAgent.stdout)).toEqual(JSON.parse(agent.stdout));
-    expect(effectRequest.exitCode).toBe(request.exitCode);
-    expect(JSON.parse(effectRequest.stdout)).toEqual(JSON.parse(request.stdout));
     expect(strictArgv.exitCode).toBe(2);
     expect(JSON.parse(strictArgv.stdout)).toMatchObject({
       command: "repo view",
@@ -294,7 +267,7 @@ test("the executable read routes materialize options against one loopback Forgej
       preload,
       'Object.defineProperty(Bun, "secrets", { value: { get: async () => "loopback-token" } });',
     );
-    const run = async (args: string[], mode: "legacy" | "tracer" | "reads", stdin = "") => {
+    const run = async (args: string[], stdin = "") => {
       const child = Bun.spawn(
         ["bun", "--preload", preload, "packages/forgejo-cli/src/main.ts", ...args],
         {
@@ -307,8 +280,6 @@ test("the executable read routes materialize options against one loopback Forgej
             ...process.env,
             FORGEJO_CONFIG_DIR: root,
             FORGEJO_HOST: host,
-            FORGEJO_EFFECT_REPO_VIEW: mode === "tracer" ? "1" : "0",
-            FORGEJO_EFFECT_READS: mode === "reads" ? "1" : "0",
           },
         },
       );
@@ -320,16 +291,17 @@ test("the executable read routes materialize options against one loopback Forgej
     };
 
     const view = ["repo", "view", "octo/hello"];
-    const normal = await run(view, "legacy");
+    const normal = await run(view);
     expect(normal.stderr).toBe("");
     expect(normal.exitCode).toBe(0);
-    expect(await run(view, "tracer")).toEqual(normal);
-    expect(await run(view, "reads")).toEqual(normal);
     expect(normal.stdout).toContain("Loopback repository");
-    const booleanLikeOwner = ["repo", "list", "--dry-run", "false"];
-    const legacyList = await run(booleanLikeOwner, "legacy");
-    expect(legacyList.exitCode).toBe(0);
-    expect(await run(booleanLikeOwner, "reads")).toEqual(legacyList);
+    const invalidSelector = await run(["repo", "view", "hello"]);
+    expect(invalidSelector.exitCode).toBe(2);
+    expect(invalidSelector.stdout).toBe("");
+    expect(invalidSelector.stderr).toContain("request.invalid");
+    const booleanLikeOwner = await run(["repo", "list", "--dry-run", "false"]);
+    expect(booleanLikeOwner.exitCode).toBe(0);
+    expect(booleanLikeOwner.stderr).toBe("");
 
     const flags = [
       "--host",
@@ -349,14 +321,12 @@ test("the executable read routes materialize options against one loopback Forgej
       "-h",
     ];
     const list = ["issue", "list", ...flags];
-    const human = await run(list, "legacy");
+    const human = await run(list);
     expect(human.exitCode).toBe(0);
     expect(human.stderr).toBe("");
-    expect(await run(list, "reads")).toEqual(human);
-    const agent = await run([...list.slice(0, -2), "--search=-h", "--agent"], "reads");
+    const agent = await run([...list.slice(0, -2), "--search=-h", "--agent"]);
     const request = await run(
       ["issue", "list", "--input-output", "json"],
-      "reads",
       JSON.stringify({
         schema_version: 1,
         request_id: "list-loopback",
@@ -389,7 +359,7 @@ test("the executable read routes materialize options against one loopback Forgej
       effects: [],
     });
     expect(issueQueries.map((query) => Object.fromEntries(query))).toEqual(
-      Array.from({ length: 4 }, () => ({
+      Array.from({ length: 3 }, () => ({
         state: "open",
         page: "2",
         limit: "10",

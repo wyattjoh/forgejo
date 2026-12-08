@@ -1,7 +1,6 @@
 import { abandonBody } from "./adapters";
 import {
   decodeJsonBody,
-  guardWrites,
   markTransmitted,
   readAnswer,
   request,
@@ -154,16 +153,9 @@ export type ActionsGateway = {
  * Creates a normalized Actions gateway without depending on Forgejo web routes.
  *
  * @param fetchAdapter Authenticated HTTP transport seam.
- * @param effectDispatch Opt in to the replacement dispatch, scoped to the caller's signal.
  * @returns Selected Actions REST operations.
  */
-export function createActionsGateway(
-  fetchAdapter: FetchAdapter,
-  effectDispatch?: { signal: AbortSignal | undefined },
-): ActionsGateway {
-  const dispatchFetch = effectDispatch
-    ? guardWrites(fetchAdapter, effectDispatch.signal)
-    : fetchAdapter;
+export function createActionsGateway(fetchAdapter: FetchAdapter): ActionsGateway {
   return {
     list: async (host, token, owner, repo, filter) => {
       const query = new URLSearchParams({ page: String(filter.page), limit: String(filter.limit) });
@@ -234,7 +226,7 @@ export function createActionsGateway(
     dispatch: async (host, token, owner, repo, workflow, ref, inputs) => {
       const init = jsonRequest("POST", { ref, inputs, return_run_info: true });
       const path = `${repoPath(owner, repo)}/actions/workflows/${encodeURIComponent(workflow)}/dispatches`;
-      const dispatched = await json(dispatchFetch, host, token, path, init);
+      const dispatched = await json(fetchAdapter, host, token, path, init);
       return dispatched === undefined
         ? undefined
         : readAnswer(init, () => run(host, owner, repo, dispatched));

@@ -68,11 +68,7 @@ test("workflow dispatch preserves approval, planning, success and exit mapping i
         field: ["key=001"],
       },
     });
-    const run = async (
-      mode: "human" | "agent" | "request",
-      enabled: boolean,
-      extra: string[] = [],
-    ) => {
+    const run = async (mode: "human" | "agent" | "request", extra: string[] = []) => {
       const args =
         mode === "request"
           ? ["--input-output", "json"]
@@ -97,7 +93,6 @@ test("workflow dispatch preserves approval, planning, success and exit mapping i
             ...process.env,
             FORGEJO_CONFIG_DIR: directory,
             FORGEJO_HOST: host,
-            FORGEJO_EFFECT_WORKFLOW_DISPATCH: enabled ? "1" : "0",
           },
           timeout: 3000,
         },
@@ -111,14 +106,12 @@ test("workflow dispatch preserves approval, planning, success and exit mapping i
     };
     let grant = "";
     for (const mode of ["human", "agent", "request"] as const) {
-      const preview = await run(mode, true, ["--dry-run"]);
-      expect(preview).toEqual(await run(mode, false, ["--dry-run"]));
+      const preview = await run(mode, ["--dry-run"]);
       expect(preview.exit).toBe(0);
       expect(preview.stderr).toBe("");
       expect(preview.stdout).toContain("planned");
-      const denied = await run(mode, true);
-      expect(denied).toEqual(await run(mode, false));
-      expect(await run(mode, true, ["--approve", "invalid"])).toEqual(denied);
+      const denied = await run(mode);
+      expect(await run(mode, ["--approve", "invalid"])).toEqual(denied);
       expect(denied.exit).toBe(1);
       if (mode === "human") {
         expect(denied.stderr).toContain("approval.required");
@@ -138,17 +131,16 @@ test("workflow dispatch preserves approval, planning, success and exit mapping i
     }
     expect(sends).toHaveLength(0);
     for (const mode of ["human", "agent", "request"] as const) {
-      const success = await run(mode, true, ["--approve", grant]);
-      expect(success).toEqual(await run(mode, false, ["--approve", grant]));
+      const success = await run(mode, ["--approve", grant]);
       expect(success.exit).toBe(0);
       expect(success.stderr).toBe("");
       expect(success.stdout).toContain("succeeded");
     }
     expect(sends).toEqual(
-      Array(6).fill({ ref: "main", inputs: { key: "001" }, return_run_info: true }),
+      Array(3).fill({ ref: "main", inputs: { key: "001" }, return_run_info: true }),
     );
     dropConnection = true;
-    const interrupted = await run("request", true, ["--approve", grant]);
+    const interrupted = await run("request", ["--approve", grant]);
     expect(interrupted.exit).toBe(1);
     expect(interrupted.stderr).toBe("");
     expect(JSON.parse(interrupted.stdout)).toMatchObject({
@@ -157,7 +149,7 @@ test("workflow dispatch preserves approval, planning, success and exit mapping i
       effects: [{ state: "unknown", details: { transmitted: true } }],
       next_steps: [],
     });
-    expect(sends).toHaveLength(7);
+    expect(sends).toHaveLength(4);
   } finally {
     server.stop(true);
     await rm(directory, { recursive: true, force: true });

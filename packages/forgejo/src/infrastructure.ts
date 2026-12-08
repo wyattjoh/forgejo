@@ -80,7 +80,7 @@ const sendWrite = Effect.fn("forgejo.sendWrite")(function* (
 });
 
 /**
- * Stages the one-send transport for state-changing HTTP methods only.
+ * Wraps state-changing HTTP methods with the one-send transport.
  * @param fetchAdapter Downstream HTTP adapter, called once per admitted write.
  * @param signal Optional invocation signal, passed on to fetch.
  * @param cancelled Optional cancellation check at the send boundary.
