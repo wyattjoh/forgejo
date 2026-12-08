@@ -248,7 +248,7 @@ export const callStandardTool = Effect.fnUntraced(
     if (!parsed.success) return toolFailure("Invalid tool arguments");
     const client = yield* Effect.tryPromise(connected);
     const outcome = yield* Effect.tryPromise(() => entry.run(user, client, parsed.data));
-    return catalogOutcome(config, user, outcome);
+    return yield* Effect.try(() => catalogOutcome(config, user, outcome));
   },
   Effect.catch(() => Effect.succeed(failedRequest)),
 );

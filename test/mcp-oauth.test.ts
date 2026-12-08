@@ -221,6 +221,7 @@ function fakeUpstream(settingsWithDefaults: McpConfig, issues?: string) {
     exchangeDelay: 0,
     exchangeReply: undefined as (() => Response) | undefined,
     expiresIn: 300 as unknown,
+    identityReply: undefined as (() => Response) | undefined,
     exchangeBodies: [] as URLSearchParams[],
     exchangeAuthorizations: [] as string[],
     issued: new Map<string, { user: { id: number; login: string }; scopes: string[] }>(),
@@ -346,7 +347,7 @@ function fakeUpstream(settingsWithDefaults: McpConfig, issues?: string) {
     if (url.endsWith("/swagger.v1.json")) return new Response(swagger);
     const caller = forgejoUser(init);
     if (!caller?.user) return Response.json({ message: "token is required" }, { status: 401 });
-    if (url.endsWith("/api/v1/user")) return Response.json(caller.user);
+    if (url.endsWith("/api/v1/user")) return state.identityReply?.() ?? Response.json(caller.user);
     if (url.endsWith("/api/v1/repos/alice/demo")) {
       await state.beforeRepoRead?.(caller.user.login, init?.signal ?? undefined);
       return Response.json({
@@ -392,7 +393,7 @@ function fakeUpstream(settingsWithDefaults: McpConfig, issues?: string) {
 function fixture(
   settings: Partial<McpConfig> = {},
   databasePath = ":memory:",
-  upstream?: { workflow?: string; issues?: string },
+  upstream?: { workflow?: string; issues?: string; sdkConnect?: typeof connectForgejo },
 ) {
   const settingsWithDefaults = { ...config, ...settings };
   const store = new TaskDatabase(databasePath, settingsWithDefaults.encryptionKey);
@@ -434,7 +435,7 @@ function fixture(
       () =>
         createMcpServer(settingsWithDefaults, user, request.signal, {
           tasks: store.tasks,
-          connect,
+          connect: upstream?.sdkConnect ?? connect,
         }),
       { legacy: "reject", responseMode: "json" },
     );
@@ -538,6 +539,43 @@ function modernEnvelope(
     }),
   });
 }
+
+test("standalone SDK sanitizes rendering failures without invoking the tool again", async () => {
+  let invocations = 0;
+  const f = fixture({}, ":memory:", {
+    sdkConnect: async (options) => {
+      const connected = await connectForgejo({ ...options, fetch: f.fetchAdapter });
+      return {
+        ...connected,
+        invoke: async (...args) => {
+          invocations++;
+          return { ...(await connected.invoke(...args)), result: { total: 1n } };
+        },
+      };
+    },
+  });
+  const response = await f.sdkRead(
+    f.modernRequest(await mint(), "tools/call", {
+      name: "repo_view",
+      arguments: { repo: "alice/demo" },
+    }),
+  );
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({
+    jsonrpc: "2.0",
+    id: 1,
+    result: {
+      isError: true,
+      content: [
+        {
+          type: "text",
+          text: "Forgejo request failed; reconnect if your authorization has expired.",
+        },
+      ],
+    },
+  });
+  expect(invocations).toBe(1);
+});
 
 test("MCP advertises Clerk as its authorization server and serves no OAuth endpoints", async () => {
   const f = fixture();
@@ -853,6 +891,31 @@ test("Forgejo exchange failures map to re-authorization, step-up, denial or an o
   for (const expiresIn of [301, 0, "300", undefined]) {
     f.state.expiresIn = expiresIn;
     expect((await f.rpcResponse(await mint(), "tools/list")).status).toBe(500);
+  }
+});
+
+test("auth accepts decimal identity IDs but never coerces arrays into them", async () => {
+  const f = fixture();
+  for (const id of [123, "00123"]) {
+    f.state.identityReply = () => Response.json({ id, login: "alice", extra: true });
+    const user = await f.clerk.authenticate(f.modernRequest(await mint(), "tools/list"), {
+      write: false,
+    });
+    expect(user.identity).toEqual({ id: String(id), login: "alice" });
+  }
+  for (const id of [[123], ["123"], null, false, -1, 1.5, "1e2", " 123"]) {
+    f.state.identityReply = () => Response.json({ id, login: "alice" });
+    const response = await f.rpcResponse(await mint(), "tools/list");
+    expect(response.status).toBe(500);
+    expect(response.headers.get("www-authenticate")).toBeNull();
+  }
+  for (const [upstream, expected] of [
+    [401, 403],
+    [403, 403],
+    [502, 500],
+  ] as const) {
+    f.state.identityReply = () => new Response(null, { status: upstream });
+    expect((await f.rpcResponse(await mint(), "tools/list")).status).toBe(expected);
   }
 });
 

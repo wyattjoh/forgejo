@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { Effect } from "effect";
+import { Effect, Result, Schema } from "effect";
 import { createRemoteJWKSet, customFetch, errors, jwtVerify, type JWTPayload } from "jose";
 import type { ActiveIdentity, FetchAdapter } from "@wyattjoh/forgejo";
 import { AuthFailure, type AuthenticatedUser, type McpAuth } from "./auth";
@@ -27,6 +27,32 @@ const tokenExchange = "urn:ietf:params:oauth:grant-type:token-exchange";
 const accessTokenType = "urn:ietf:params:oauth:token-type:access_token";
 // Forgejo exchange policies cap issued tokens at five minutes; anything longer is not the contract.
 const maxExchangedLifetime = 300;
+const nonempty = Schema.String.check(Schema.isNonEmpty());
+const tokenReply = Schema.Struct({
+  access_token: nonempty,
+  token_type: Schema.String.check(Schema.isPattern(/^bearer$/i)),
+  issued_token_type: Schema.Literal(accessTokenType),
+  expires_in: Schema.Finite.check(
+    Schema.isGreaterThan(0),
+    Schema.isLessThanOrEqualTo(maxExchangedLifetime),
+  ),
+});
+const decodeExchangeError = Schema.decodeUnknownResult(
+  Schema.Struct({
+    error: Schema.String,
+    // A reason only matters for invalid_request. Ignore other reason shapes for other codes.
+    error_reason: Schema.optionalKey(Schema.Unknown),
+  }),
+);
+const retryAfterSeconds = Schema.is(Schema.String.check(Schema.isPattern(/^\d{1,6}$/)));
+const identityReply = Schema.Struct({
+  id: Schema.Union([
+    // Preserve the API's integer IDs and the legacy decimal string representation.
+    Schema.Int.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThan(1e21)),
+    Schema.String.check(Schema.isPattern(/^\d+$/)),
+  ]),
+  login: nonempty,
+});
 const cacheMargin = 30_000;
 const clockTolerance = 30;
 const exchangesPerMinute = 60;
@@ -360,14 +386,15 @@ export class ClerkAuth implements McpAuth {
         scope: requested.flatMap((scope) => forgejoScopes[scope]).join(" "),
       }),
     });
-    const body = (yield* readOAuthJson(response)) as Record<string, unknown> | undefined;
+    const json = yield* readOAuthJson(response);
     if (!response.ok) {
+      const body = Result.getOrUndefined(decodeExchangeError(json));
       // Forgejo, or its issuer or authentication source, is down; nothing the client holds is wrong.
       if (response.status >= 500 || body?.error === "temporarily_unavailable") {
         const retryAfter = response.headers.get("retry-after");
         return yield* Effect.fail(
           new AuthFailure("retryable_outage", {
-            retryAfter: retryAfter && /^\d{1,6}$/.test(retryAfter) ? retryAfter : undefined,
+            retryAfter: retryAfterSeconds(retryAfter) ? retryAfter : undefined,
           }),
         );
       }
@@ -391,26 +418,15 @@ export class ClerkAuth implements McpAuth {
         );
       return yield* Effect.fail(new AuthFailure("server_error"));
     }
-    const expiresIn = body?.expires_in;
-    if (
-      !body ||
-      typeof body.access_token !== "string" ||
-      !body.access_token ||
-      typeof body.token_type !== "string" ||
-      body.token_type.toLowerCase() !== "bearer" ||
-      body.issued_token_type !== accessTokenType ||
-      typeof expiresIn !== "number" ||
-      !Number.isFinite(expiresIn) ||
-      expiresIn <= 0 ||
-      expiresIn > maxExchangedLifetime
-    )
-      return yield* Effect.fail(new AuthFailure("server_error"));
+    const body = yield* Schema.decodeUnknownEffect(tokenReply)(json).pipe(
+      Effect.mapError(oauthFailure),
+    );
     const identity = yield* this.identity(body.access_token);
     const subjectExpiry = (verified.payload.exp ?? 0) * 1000;
     return {
       token: body.access_token,
       identity,
-      expires: Math.min(this.now() + expiresIn * 1000, subjectExpiry) - cacheMargin,
+      expires: Math.min(this.now() + body.expires_in * 1000, subjectExpiry) - cacheMargin,
     };
   });
 
@@ -430,9 +446,10 @@ export class ClerkAuth implements McpAuth {
         ),
       );
     }
-    const user = (yield* readOAuthJson(response)) as { id: unknown; login: unknown } | undefined;
-    if (!user || !/^\d+$/.test(String(user.id)) || typeof user.login !== "string" || !user.login)
-      return yield* Effect.fail(new AuthFailure("server_error"));
+    const json = yield* readOAuthJson(response);
+    const user = yield* Schema.decodeUnknownEffect(identityReply)(json).pipe(
+      Effect.mapError(oauthFailure),
+    );
     return { id: String(user.id), login: user.login };
   });
 
