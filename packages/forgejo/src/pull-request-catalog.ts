@@ -1,5 +1,6 @@
 import { Effect as Fx } from "effect";
-import { z } from "zod";
+import type { z } from "zod";
+import { authored as a, repositoryFields } from "./authored-input";
 import { commandIO, defineCommand, defineRead, readIO } from "./effect-read";
 import { firstWriteFailure, uncertainWrite } from "./infrastructure";
 import {
@@ -23,12 +24,12 @@ import type {
   PullRequestsGateway,
 } from "./pull-request-gateway";
 
-const selector = z.string().regex(/^[^/\s]+\/[^/\s]+$/);
-const index = z.number().int().positive();
-const page = z.number().int().positive().max(1000).default(1);
-const limit = z.number().int().positive().max(100).default(30);
-const duration = z.number().positive().max(3600);
-const remoteName = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/);
+const index = a.number({ integer: true, positive: true });
+const page = a.number({ integer: true, positive: true, max: 1000 }).default(1);
+const limit = a.number({ integer: true, positive: true, max: 100 }).default(30);
+const duration = a.number({ positive: true, max: 3600 });
+const interval = a.number({ positive: true, max: 3600, min: 1 }).default(5);
+const remoteName = a.text({ pattern: /^[A-Za-z0-9][A-Za-z0-9._-]*$/ });
 type Input = Record<string, unknown>;
 type Resolved = {
   context: RepositoryContext;
@@ -47,23 +48,23 @@ export function createPullRequestCatalog(): CommandDefinition[] {
       "pr list",
       "List pull requests in a repository",
       scoped({
-        state: z.enum(["open", "closed", "all"]).default("open"),
-        base: z.string().min(1).optional(),
-        head: z.string().min(1).optional(),
-        author: z.string().min(1).optional(),
-        label: z.array(z.string().min(1)).default([]),
-        milestone: z.string().min(1).optional(),
-        sort: z.string().min(1).optional(),
+        state: a.oneOf(["open", "closed", "all"]).default("open"),
+        base: a.text({ min: 1 }).optional(),
+        head: a.text({ min: 1 }).optional(),
+        author: a.text({ min: 1 }).optional(),
+        label: a.array(a.text({ min: 1 })).default([]),
+        milestone: a.text({ min: 1 }).optional(),
+        sort: a.text({ min: 1 }).optional(),
         page,
         limit,
-        all: z.boolean().optional(),
+        all: a.boolean().optional(),
       }),
       list,
     ),
     read(
       "pr view",
       "Show one pull request, optionally with its comments",
-      scoped({ index, comments: z.boolean().optional() }),
+      scoped({ index, comments: a.boolean().optional() }),
       Fx.fnUntraced(function* (input, resolved) {
         const item = yield* readIO(() => pull(input, resolved));
         return input.comments
@@ -87,7 +88,7 @@ export function createPullRequestCatalog(): CommandDefinition[] {
     mutation(
       "pr comment",
       "Add a comment to a pull request",
-      scoped({ index, body: z.string().min(1) }),
+      scoped({ index, body: a.text({ min: 1 }) }),
       "pull_request.comment.create",
       Fx.fnUntraced(function* (input, resolved) {
         const comment = yield* commandIO(() =>
@@ -108,9 +109,9 @@ export function createPullRequestCatalog(): CommandDefinition[] {
       "Fetch a pull request's diff or patch",
       scoped({
         index,
-        patch: z.boolean().optional(),
-        binary: z.boolean().optional(),
-        output: z.string().min(1).optional(),
+        patch: a.boolean().optional(),
+        binary: a.boolean().optional(),
+        output: a.text({ min: 1 }).optional(),
       }),
       diff,
     ),
@@ -120,9 +121,9 @@ export function createPullRequestCatalog(): CommandDefinition[] {
       "Report check runs for a pull request",
       scoped({
         index,
-        watch: z.boolean().optional(),
+        watch: a.boolean().optional(),
         // A one-second floor bounds the loop without hammering the Host.
-        interval: duration.min(1).default(5),
+        interval: interval,
         timeout: duration.default(300),
       }),
       checks,
@@ -133,14 +134,14 @@ export function createPullRequestCatalog(): CommandDefinition[] {
 }
 function create(): CommandDefinition {
   const input = scoped({
-    title: z.string().min(1),
-    body: z.string().optional(),
-    base: z.string().min(1),
-    head: z.string().min(1).optional(),
-    assignee: z.array(z.string().min(1)).default([]),
-    label: z.array(z.string().min(1)).default([]),
-    milestone: z.string().min(1).optional(),
-    reviewer: z.array(z.string().min(1)).default([]),
+    title: a.text({ min: 1 }),
+    body: a.text().optional(),
+    base: a.text({ min: 1 }),
+    head: a.text({ min: 1 }).optional(),
+    assignee: a.array(a.text({ min: 1 })).default([]),
+    label: a.array(a.text({ min: 1 })).default([]),
+    milestone: a.text({ min: 1 }).optional(),
+    reviewer: a.array(a.text({ min: 1 })).default([]),
   });
   return multi(
     "pr create",
@@ -223,12 +224,12 @@ function create(): CommandDefinition {
 function edit(): CommandDefinition {
   const input = scoped({
     index,
-    title: z.string().min(1).optional(),
-    body: z.string().optional(),
-    base: z.string().min(1).optional(),
-    assignee: z.array(z.string().min(1)).optional(),
-    label: z.array(z.string().min(1)).optional(),
-    milestone: z.string().min(1).optional(),
+    title: a.text({ min: 1 }).optional(),
+    body: a.text().optional(),
+    base: a.text({ min: 1 }).optional(),
+    assignee: a.array(a.text({ min: 1 })).optional(),
+    label: a.array(a.text({ min: 1 })).optional(),
+    milestone: a.text({ min: 1 }).optional(),
   });
   return multi(
     "pr edit",
@@ -274,8 +275,8 @@ function edit(): CommandDefinition {
 function checkout(): CommandDefinition {
   const input = scoped({
     index,
-    branch: z.string().min(1).optional(),
-    force: z.boolean().optional(),
+    branch: a.text({ min: 1 }).optional(),
+    force: a.boolean().optional(),
     remote: remoteName.optional(),
   });
   return multi(
@@ -353,19 +354,19 @@ function checkout(): CommandDefinition {
   );
 }
 function review(): CommandDefinition {
-  const input = scoped({
-    index,
-    approve: z.boolean().optional(),
-    request_changes: z.boolean().optional(),
-    comment: z.boolean().optional(),
-    body: z.string().optional(),
-  }).superRefine((value, context) => {
-    if ([value.approve, value.request_changes, value.comment].filter(Boolean).length !== 1)
-      context.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "Choose exactly one review action",
-      });
-  });
+  const input = scoped(
+    {
+      index,
+      approve: a.boolean().optional(),
+      request_changes: a.boolean().optional(),
+      comment: a.boolean().optional(),
+      body: a.text().optional(),
+    },
+    (value) =>
+      [value.approve, value.request_changes, value.comment].filter(Boolean).length !== 1
+        ? { message: "Choose exactly one review action" }
+        : undefined,
+  );
   return mutation(
     "pr review",
     "Submit a review approving, commenting, or requesting changes",
@@ -393,24 +394,25 @@ function review(): CommandDefinition {
   );
 }
 function merge(): CommandDefinition {
-  const input = scoped({
-    index,
-    merge: z.boolean().optional(),
-    rebase: z.boolean().optional(),
-    rebase_merge: z.boolean().optional(),
-    squash: z.boolean().optional(),
-    fast_forward_only: z.boolean().optional(),
-    delete_branch: z.boolean().optional(),
-    match_head: z.string().min(1).optional(),
-    when_checks_succeed: z.boolean().optional(),
-  }).superRefine((value, context) => {
-    if (
+  const input = scoped(
+    {
+      index,
+      merge: a.boolean().optional(),
+      rebase: a.boolean().optional(),
+      rebase_merge: a.boolean().optional(),
+      squash: a.boolean().optional(),
+      fast_forward_only: a.boolean().optional(),
+      delete_branch: a.boolean().optional(),
+      match_head: a.text({ min: 1 }).optional(),
+      when_checks_succeed: a.boolean().optional(),
+    },
+    (value) =>
       [value.merge, value.rebase, value.rebase_merge, value.squash, value.fast_forward_only].filter(
         Boolean,
       ).length !== 1
-    )
-      context.addIssue({ code: z.ZodIssueCode.custom, message: "Choose exactly one merge method" });
-  });
+        ? { message: "Choose exactly one merge method" }
+        : undefined,
+  );
   const planned = (value: Input) => mergeEffects(value, String(value.index));
   return multi(
     "pr merge",
@@ -813,10 +815,11 @@ const resolveEffect = Fx.fn("pull-request.resolve")(function* (
     cwd: capabilities.cwd,
   } satisfies Resolved;
 });
-function scoped(shape: z.ZodRawShape): z.ZodType<Input> {
-  return z
-    .object({ host: z.string().min(1).optional(), repo: selector.optional(), ...shape })
-    .strict();
+function scoped<F extends Parameters<typeof a.object>[0]>(
+  shape: F,
+  ...rules: NonNullable<Parameters<typeof a.object>[1]>
+) {
+  return a.object({ ...repositoryFields, ...shape }, rules);
 }
 function toList(input: Input): PullRequestListInput {
   return {

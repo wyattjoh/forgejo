@@ -1,6 +1,7 @@
-import { Effect as Fx, Schema } from "effect";
-import { z } from "zod";
-import { commandIO, defineCommand, defineRead, readIO, withEffectInput } from "./effect-read";
+import { Effect as Fx } from "effect";
+import type { z } from "zod";
+import { authored as a, repositoryFields } from "./authored-input";
+import { commandIO, defineCommand, defineRead, readIO } from "./effect-read";
 import { firstWriteFailure } from "./infrastructure";
 import {
   type CapabilitySet,
@@ -13,26 +14,10 @@ import {
 import { authenticatedContext, type RepositoryContext } from "./repository-context";
 import type { EditRepositoryInput, Repository, RepositoryGateway } from "./repository-gateway";
 
-const repoPattern = /^[^/\s]+\/[^/\s]+$/;
-const repositorySelector = Schema.String.check(
-  Schema.isPattern(repoPattern, { toJsonSchema: () => ({ pattern: repoPattern.source }) }),
-);
-const selector = z.string().regex(repoPattern);
-const repoViewInput = withEffectInput(
-  z
-    .object({
-      host: z.fromJSONSchema(Schema.toJsonSchemaDocument(Schema.NonEmptyString).schema).optional(),
-      repo: z.fromJSONSchema(Schema.toJsonSchemaDocument(repositorySelector).schema).optional(),
-    })
-    .strict(),
-  Schema.Struct({
-    host: Schema.optional(Schema.NonEmptyString),
-    repo: Schema.optional(repositorySelector),
-  }),
-);
-const remoteName = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/);
-const page = z.number().int().positive().max(1000).default(1);
-const limit = z.number().int().positive().max(100).default(30);
+const repoViewInput = a.object(repositoryFields);
+const remoteName = a.text({ pattern: /^[A-Za-z0-9][A-Za-z0-9._-]*$/ });
+const page = a.number({ integer: true, positive: true, max: 1000 }).default(1);
+const limit = a.number({ integer: true, positive: true, max: 100 }).default(30);
 type Input = Record<string, unknown>;
 type Resolved = {
   context: RepositoryContext;
@@ -48,16 +33,14 @@ export function createRepositoryCatalog(): CommandDefinition[] {
     read(
       "repo list",
       "List repositories for an owner or the authenticated account",
-      z
-        .object({
-          host: z.string().min(1).optional(),
-          owner: z.string().min(1).optional(),
-          page,
-          limit,
-          visibility: z.enum(["public", "private", "limited"]).optional(),
-          archived: z.boolean().optional(),
-        })
-        .strict(),
+      a.object({
+        host: repositoryFields.host,
+        owner: a.text({ min: 1 }).optional(),
+        page,
+        limit,
+        visibility: a.oneOf(["public", "private", "limited"]).optional(),
+        archived: a.boolean().optional(),
+      }),
       false,
       Fx.fnUntraced(function* (input, resolved) {
         const items = yield* readIO(() =>
@@ -86,29 +69,25 @@ export function createRepositoryCatalog(): CommandDefinition[] {
     mutation(
       "repo edit",
       "Change a repository's description, website, default branch, or visibility",
-      z
-        .object({
-          host: z.string().min(1).optional(),
-          repo: selector.optional(),
-          description: z.string().optional(),
-          website: z.string().url().optional(),
-          default_branch: z.string().min(1).optional(),
-          visibility: z.enum(["public", "private"]).optional(),
-        })
-        .strict(),
+      a.object({
+        host: repositoryFields.host,
+        repo: repositoryFields.repo,
+        description: a.text().optional(),
+        website: a.text({ url: true }).optional(),
+        default_branch: a.text({ min: 1 }).optional(),
+        visibility: a.oneOf(["public", "private"]).optional(),
+      }),
       "repository.edit",
       async (input, resolved) => edit(input, resolved, {}),
     ),
     mutation(
       "repo rename",
       "Rename a repository",
-      z
-        .object({
-          host: z.string().min(1).optional(),
-          repo: selector.optional(),
-          name: z.string().min(1),
-        })
-        .strict(),
+      a.object({
+        host: repositoryFields.host,
+        repo: repositoryFields.repo,
+        name: a.text({ min: 1 }),
+      }),
       "repository.rename",
       async (input, resolved) => edit(input, resolved, { name: String(input.name) }),
     ),
@@ -145,7 +124,7 @@ export function createRepositoryCatalog(): CommandDefinition[] {
   ];
 }
 function scoped(): z.ZodObject<z.ZodRawShape> {
-  return z.object({ host: z.string().min(1).optional(), repo: selector.optional() }).strict();
+  return a.object(repositoryFields);
 }
 function read(
   name: string,
@@ -199,14 +178,12 @@ function mutation(
   );
 }
 function clone(): CommandDefinition {
-  const input = z
-    .object({
-      host: z.string().min(1).optional(),
-      repo: selector.optional(),
-      directory: z.string().min(1).optional(),
-      remote: remoteName.optional(),
-    })
-    .strict();
+  const input = a.object({
+    host: repositoryFields.host,
+    repo: repositoryFields.repo,
+    directory: a.text({ min: 1 }).optional(),
+    remote: remoteName.optional(),
+  });
   return defineCommand(
     {
       name: "repo clone",
@@ -279,24 +256,24 @@ function clone(): CommandDefinition {
   );
 }
 function create(): CommandDefinition {
-  const input = z
-    .object({
-      host: z.string().min(1).optional(),
-      name: z.string().min(1),
-      owner: z.string().min(1).optional(),
-      description: z.string().optional(),
-      private: z.boolean().optional(),
-      init: z.boolean().optional(),
-      default_branch: z.string().min(1).optional(),
-      source: z.string().min(1).optional(),
+  const input = a.object(
+    {
+      host: repositoryFields.host,
+      name: a.text({ min: 1 }),
+      owner: a.text({ min: 1 }).optional(),
+      description: a.text().optional(),
+      private: a.boolean().optional(),
+      init: a.boolean().optional(),
+      default_branch: a.text({ min: 1 }).optional(),
+      source: a.text({ min: 1 }).optional(),
       remote: remoteName.optional(),
-      push: z.boolean().optional(),
-    })
-    .strict()
-    .superRefine((value, context) => {
-      if (value.push && !value.source)
-        context.addIssue({ code: z.ZodIssueCode.custom, message: "--push requires --source" });
-    });
+      push: a.boolean().optional(),
+    },
+    [
+      (value) =>
+        value.push && !value.source ? { message: "--push requires --source" } : undefined,
+    ],
+  );
   const planned = (value: Input) => {
     const effects = [effect("repository.create", "repository.create", String(value.name))];
     if (value.source)
@@ -439,20 +416,20 @@ function create(): CommandDefinition {
   );
 }
 function fork(): CommandDefinition {
-  const input = z
-    .object({
-      host: z.string().min(1).optional(),
-      repo: selector.optional(),
-      owner: z.string().min(1).optional(),
-      name: z.string().min(1).optional(),
-      clone: z.boolean().optional(),
+  const input = a.object(
+    {
+      host: repositoryFields.host,
+      repo: repositoryFields.repo,
+      owner: a.text({ min: 1 }).optional(),
+      name: a.text({ min: 1 }).optional(),
+      clone: a.boolean().optional(),
       remote: remoteName.optional(),
-    })
-    .strict()
-    .superRefine((value, context) => {
-      if (value.remote && !value.clone)
-        context.addIssue({ code: z.ZodIssueCode.custom, message: "--remote requires --clone" });
-    });
+    },
+    [
+      (value) =>
+        value.remote && !value.clone ? { message: "--remote requires --clone" } : undefined,
+    ],
+  );
   const planned = (value: Input) => {
     const effects = [effect("repository.fork", "repository.fork", String(value.repo))];
     if (value.clone)

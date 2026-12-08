@@ -15,6 +15,7 @@ import type { McpConfig } from "./config";
 import { createEffectTransport } from "./effect-transport";
 import { AuthFailure, type AuthenticatedUser, type McpAuth } from "./auth";
 import { declaresTasksInMeta, taskParams, type TaskStore } from "./tasks";
+import { decodeCommandInput } from "@wyattjoh/forgejo/internal/effect-read";
 import { serveTaskRequest } from "./task-transport";
 import { watchPrName } from "./watch";
 import { createMcpServer, mutationToolNames, type LegacyToolHandlers } from "./tools";
@@ -268,7 +269,7 @@ function standardModernRequest(request: Request, body: unknown, hasTasks: boolea
   const { id, method, params } = route.message;
   const declaresTasks = declaresTasksInMeta(params?._meta);
   if (hasTasks && (method === "tasks/get" || method === "tasks/cancel")) {
-    const parsed = taskParams.safeParse(params);
+    const parsed = decodeCommandInput(taskParams, params);
     if (!parsed.success || parsed.data.taskId !== decodeRoutingName(mcpNameHeader)) return;
     return { kind: "task", id, method, declaresTasks, taskId: parsed.data.taskId } as const;
   }

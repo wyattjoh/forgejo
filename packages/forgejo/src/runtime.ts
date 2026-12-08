@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
-import { Cause, Effect as Fx } from "effect";
-import { z } from "zod";
+import { Cause, Effect as Fx, Schema } from "effect";
+import type { z } from "zod";
+import { authored as a } from "./authored-input";
 import {
   commandIO,
   commandProgram,
@@ -177,13 +178,13 @@ export type CommandDefinition = {
   }>;
 };
 
-const requestSchema = z
-  .object({
-    schema_version: z.literal(1),
-    request_id: z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/),
-    input: z.record(z.string(), z.unknown()),
-  })
-  .strict();
+const requestIdField = a.text({ pattern: /^[A-Za-z0-9._:-]{1,128}$/ });
+const isRequestId = Schema.is(requestIdField.schema);
+const requestSchema = a.object({
+  schema_version: a.literal(schemaVersion),
+  request_id: requestIdField,
+  input: a.record(),
+});
 const redact = (value: unknown): unknown => {
   if (typeof value === "string")
     return value.replace(/(?:token|authorization|bearer)[=: ]+[^\s,]+/gi, "[REDACTED]");
@@ -347,7 +348,7 @@ export function createAuthCatalog(): CommandDefinition[] {
       {
         name: "auth login",
         description: "Store credentials for a Forgejo host",
-        input: z.object({ url: z.string().min(1), token: z.string().min(1) }).strict(),
+        input: a.object({ url: a.text({ min: 1 }), token: a.text({ min: 1 }) }),
         mutation: true,
         plan: (input) => ({
           command: "auth login",
@@ -440,7 +441,7 @@ export function createAuthCatalog(): CommandDefinition[] {
       {
         name: "auth status",
         description: "Show stored credential and profile status for a host",
-        input: z.object({ host: z.string().min(1) }).strict(),
+        input: a.object({ host: a.text({ min: 1 }) }),
         mutation: false,
         plan: (input) => ({
           command: "auth status",
@@ -461,7 +462,7 @@ export function createAuthCatalog(): CommandDefinition[] {
       {
         name: "auth logout",
         description: "Remove stored credentials for a host",
-        input: z.object({ host: z.string().min(1) }).strict(),
+        input: a.object({ host: a.text({ min: 1 }) }),
         mutation: true,
         plan: (input) => ({
           command: "auth logout",
@@ -528,7 +529,7 @@ export function createSmokeCatalog(): CommandDefinition[] {
       {
         name: "smoke echo",
         description: "Echo a value back to verify the request and approval path",
-        input: z.object({ value: z.string().min(1) }).strict(),
+        input: a.object({ value: a.text({ min: 1 }) }),
         mutation: true,
         plan: (input) => ({
           command: "smoke echo",
@@ -708,10 +709,7 @@ export function recoverRequestId(body: string): string | null {
 
 /** Reads a recoverable identity from a parsed body, whatever else is wrong with it. */
 function recoveredRequestId(raw: unknown): string | null {
-  return raw &&
-    typeof raw === "object" &&
-    typeof (raw as { request_id?: unknown }).request_id === "string" &&
-    /^[A-Za-z0-9._:-]{1,128}$/.test((raw as { request_id: string }).request_id)
+  return raw && typeof raw === "object" && isRequestId((raw as { request_id?: unknown }).request_id)
     ? (raw as { request_id: string }).request_id
     : null;
 }
@@ -745,10 +743,10 @@ export function decodeRequest(
       "Unsupported Request schema version",
       { supported_schema_version: schemaVersion },
     );
-  const parsed = requestSchema.safeParse(raw);
+  const parsed = decodeCommandInput(requestSchema, raw);
   if (!parsed.success)
     return failure(command, recovered, "request.invalid", "Invalid Request envelope", {
-      issues: parsed.error.issues,
+      issues: parsed.issues,
     });
   return {
     command,

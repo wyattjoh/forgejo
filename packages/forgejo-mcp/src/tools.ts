@@ -9,6 +9,8 @@ import {
 import { Server, type CallToolResult, type Tool } from "@modelcontextprotocol/server";
 import { Effect, type Scope } from "effect";
 import { z } from "zod";
+import { authored as a, projectInput } from "@wyattjoh/forgejo/internal/authored-input";
+import { decodeCommandInput } from "@wyattjoh/forgejo/internal/effect-read";
 import type { AuthenticatedUser } from "./auth";
 import { cacheSwagger } from "./swagger-cache";
 import { exploreTools, toolResult } from "./explore";
@@ -192,16 +194,14 @@ export function catalogTool(config: McpConfig, definition: CommandDefinition) {
   const shape = Object.fromEntries(
     Object.entries(objectSchema(definition.input).shape).filter(([name]) => !localFields.has(name)),
   ) as z.ZodRawShape;
-  const schema = z
-    .object({
-      ...shape,
-      _approval: z
-        .string()
-        .optional()
-        .describe("Approval grant returned for these exact command inputs"),
-      _dry_run: z.boolean().optional().describe("Preview a mutation without executing it"),
-    })
-    .strict();
+  const schema = projectInput({
+    ...shape,
+    _approval: a
+      .text()
+      .optional()
+      .describe("Approval grant returned for these exact command inputs").zod,
+    _dry_run: a.boolean().optional().describe("Preview a mutation without executing it").zod,
+  });
   return {
     schema,
     tool: {
@@ -244,7 +244,7 @@ export const callStandardTool = Effect.fnUntraced(
     args: Record<string, unknown>,
   ) {
     if (!entry) return toolFailure("Unknown or unauthorized tool");
-    const parsed = entry.schema.safeParse(args);
+    const parsed = decodeCommandInput(entry.schema, args);
     if (!parsed.success) return toolFailure("Invalid tool arguments");
     const client = yield* Effect.tryPromise(connected);
     const outcome = yield* Effect.tryPromise(() => entry.run(user, client, parsed.data));
@@ -360,7 +360,7 @@ export function createWatchTasks(
     negotiated: boolean,
   ) {
     if (!negotiated) return yield* Effect.fail(tasksRequired());
-    const parsed = watchPrSchema.safeParse(args);
+    const parsed = decodeCommandInput(watchPrSchema, args);
     if (!parsed.success) return toolFailure("Invalid tool arguments");
     const now = Date.now(),
       deadline = now + parsed.data.timeoutMinutes * minute;

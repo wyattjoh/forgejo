@@ -30,7 +30,7 @@ const maxExchangedLifetime = 300;
 const nonempty = Schema.String.check(Schema.isNonEmpty());
 const tokenReply = Schema.Struct({
   access_token: nonempty,
-  token_type: Schema.String.check(Schema.isPattern(/^bearer$/i)),
+  token_type: Schema.String.check(Schema.makeFilter((value) => value.toLowerCase() === "bearer")),
   issued_token_type: Schema.Literal(accessTokenType),
   expires_in: Schema.Finite.check(
     Schema.isGreaterThan(0),
@@ -48,7 +48,11 @@ const retryAfterSeconds = Schema.is(Schema.String.check(Schema.isPattern(/^\d{1,
 const identityReply = Schema.Struct({
   id: Schema.Union([
     // Preserve the API's integer IDs and the legacy decimal string representation.
-    Schema.Int.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThan(1e21)),
+    Schema.Finite.check(
+      Schema.makeFilter(Number.isInteger),
+      Schema.isGreaterThanOrEqualTo(0),
+      Schema.isLessThan(1e21),
+    ),
     Schema.String.check(Schema.isPattern(/^\d+$/)),
   ]),
   login: nonempty,

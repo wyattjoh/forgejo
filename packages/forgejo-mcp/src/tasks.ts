@@ -8,7 +8,7 @@ import {
   type ServerContext,
 } from "@modelcontextprotocol/server";
 import { Effect, type Scope } from "effect";
-import { z } from "zod";
+import { authored as a } from "@wyattjoh/forgejo/internal/authored-input";
 
 /**
  * Hand-written server side of the 2026-07-28 tasks extension (SEP-2663). It sits behind
@@ -86,7 +86,7 @@ export function createTaskResult(task: TaskRecord) {
 }
 
 /** Shared request validation for Tasks methods that take an existing task ID. */
-export const taskParams = z.object({ taskId: z.string().min(1).max(1024) });
+export const taskParams = a.strippingObject({ taskId: a.text({ min: 1, max: 1024 }) });
 
 /** Registers the existing Tasks protocol on the SDK path. */
 export function registerTaskHandlers(

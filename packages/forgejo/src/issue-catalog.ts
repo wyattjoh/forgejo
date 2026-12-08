@@ -1,5 +1,6 @@
 import { Effect as Fx } from "effect";
-import { z } from "zod";
+import type { z } from "zod";
+import { authored as a, repositoryFields } from "./authored-input";
 import { commandIO, defineCommand, defineRead, readIO } from "./effect-read";
 import { firstWriteFailure, uncertainWrite } from "./infrastructure";
 import {
@@ -13,10 +14,9 @@ import {
 import { authenticatedContext, type RepositoryContext } from "./repository-context";
 import type { Issue, IssueInput, IssueListInput, IssuesGateway } from "./issue-gateway";
 
-const selector = z.string().regex(/^[^/\s]+\/[^/\s]+$/);
-const index = z.number().int().positive();
-const page = z.number().int().positive().max(1000).default(1);
-const limit = z.number().int().positive().max(100).default(30);
+const index = a.number({ integer: true, positive: true });
+const page = a.number({ integer: true, positive: true, max: 1000 }).default(1);
+const limit = a.number({ integer: true, positive: true, max: 100 }).default(30);
 type Input = Record<string, unknown>;
 type Resolved = { context: RepositoryContext; host: string; token: string; gateway: IssuesGateway };
 
@@ -27,7 +27,7 @@ export function createIssueCatalog(): CommandDefinition[] {
     read(
       "issue view",
       "Show one issue, optionally with its comments",
-      scoped({ index, comments: z.boolean().optional() }),
+      scoped({ index, comments: a.boolean().optional() }),
       Fx.fnUntraced(function* (input, resolved) {
         const item = yield* readIO(() => issue(input, resolved));
         return input.comments
@@ -90,28 +90,28 @@ export function createIssueCatalog(): CommandDefinition[] {
 }
 function listInput(): z.ZodType<Input> {
   return scoped({
-    state: z.enum(["open", "closed", "all"]).default("open"),
-    label: z.array(z.string().min(1)).default([]),
-    assignee: z.array(z.string().min(1)).default([]),
-    author: z.string().min(1).optional(),
-    mention: z.string().min(1).optional(),
-    milestone: z.string().min(1).optional(),
-    search: z.string().min(1).optional(),
-    type: z.enum(["issues", "pulls"]).optional(),
-    sort: z.string().min(1).optional(),
+    state: a.oneOf(["open", "closed", "all"]).default("open"),
+    label: a.array(a.text({ min: 1 })).default([]),
+    assignee: a.array(a.text({ min: 1 })).default([]),
+    author: a.text({ min: 1 }).optional(),
+    mention: a.text({ min: 1 }).optional(),
+    milestone: a.text({ min: 1 }).optional(),
+    search: a.text({ min: 1 }).optional(),
+    type: a.oneOf(["issues", "pulls"]).optional(),
+    sort: a.text({ min: 1 }).optional(),
     page,
     limit,
-    all: z.boolean().optional(),
+    all: a.boolean().optional(),
   });
 }
 function create(): CommandDefinition {
   const input = scoped({
-    title: z.string().min(1),
-    body: z.string().optional(),
-    assignee: z.array(z.string().min(1)).default([]),
-    label: z.array(z.string().min(1)).default([]),
-    milestone: z.string().min(1).optional(),
-    due_date: z.string().min(1).optional(),
+    title: a.text({ min: 1 }),
+    body: a.text().optional(),
+    assignee: a.array(a.text({ min: 1 })).default([]),
+    label: a.array(a.text({ min: 1 })).default([]),
+    milestone: a.text({ min: 1 }).optional(),
+    due_date: a.text({ min: 1 }).optional(),
   });
   return multi(
     "issue create",
@@ -144,18 +144,21 @@ function create(): CommandDefinition {
   );
 }
 function edit(): CommandDefinition {
-  const input = scoped({
-    index,
-    title: z.string().min(1).optional(),
-    body: z.string().optional(),
-    assignee: z.array(z.string().min(1)).optional(),
-    label: z.array(z.string().min(1)).optional(),
-    milestone: z.string().min(1).optional(),
-    due_date: z.string().min(1).optional(),
-  }).superRefine((value, context) => {
-    if (Object.keys(value).every((key) => ["host", "repo", "index"].includes(key)))
-      context.addIssue({ code: z.ZodIssueCode.custom, message: "Expected an issue change" });
-  });
+  const input = scoped(
+    {
+      index,
+      title: a.text({ min: 1 }).optional(),
+      body: a.text().optional(),
+      assignee: a.array(a.text({ min: 1 })).optional(),
+      label: a.array(a.text({ min: 1 })).optional(),
+      milestone: a.text({ min: 1 }).optional(),
+      due_date: a.text({ min: 1 }).optional(),
+    },
+    (value) =>
+      Object.keys(value).every((key) => ["host", "repo", "index"].includes(key))
+        ? { message: "Expected an issue change" }
+        : undefined,
+  );
   return multi(
     "issue edit",
     "Change an issue's title, body, labels, assignees, or due date",
@@ -220,7 +223,7 @@ function comment(): CommandDefinition {
   return mutation(
     "issue comment",
     "Add a comment to an issue",
-    scoped({ index, body: z.string().min(1) }),
+    scoped({ index, body: a.text({ min: 1 }) }),
     "issue.comment.create",
     Fx.fnUntraced(function* (input, resolved) {
       const comment = yield* commandIO(() =>
@@ -421,10 +424,11 @@ const resolveEffect = Fx.fn("issue.resolve")(function* (input: Input, capabiliti
     gateway: capabilities.issues,
   } satisfies Resolved;
 });
-function scoped(shape: z.ZodRawShape): z.ZodType<Input> {
-  return z
-    .object({ host: z.string().min(1).optional(), repo: selector.optional(), ...shape })
-    .strict();
+function scoped<F extends Parameters<typeof a.object>[0]>(
+  shape: F,
+  ...rules: NonNullable<Parameters<typeof a.object>[1]>
+) {
+  return a.object({ ...repositoryFields, ...shape }, rules);
 }
 function toList(input: Input): IssueListInput {
   return {

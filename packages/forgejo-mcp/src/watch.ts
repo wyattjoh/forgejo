@@ -1,32 +1,28 @@
 import type { CommandOutcome, ForgejoClient } from "@wyattjoh/forgejo";
 import { Effect } from "effect";
-import { z } from "zod";
+import type { z } from "zod";
+import { authored as a } from "@wyattjoh/forgejo/internal/authored-input";
 import { evaluateCi, type CiCheck, type CiEvaluation, type CiResult, type CiSnapshot } from "./ci";
 import { array, failure, field, getEffect, repoPath, selector } from "./explore";
 
 export const watchPrName = "watch_pr";
 const command = "watch pr";
-export const watchPrSchema = z
-  .object({
-    repo: selector,
-    pr: z.number().int().positive().describe("Pull request number"),
-    failFast: z
-      .boolean()
-      .default(false)
-      .describe("End the watch on the first failing check instead of waiting for all"),
-    timeoutMinutes: z
-      .number()
-      .int()
-      .min(1)
-      .max(120)
-      .default(30)
-      .describe("Minutes to wait before the watch ends with a timeout outcome"),
-    requiredOnly: z
-      .boolean()
-      .default(false)
-      .describe("Consider only the base branch's required status checks"),
-  })
-  .strict();
+export const watchPrSchema = a.object({
+  repo: selector,
+  pr: a.number({ integer: true, positive: true }).describe("Pull request number"),
+  failFast: a
+    .boolean()
+    .default(false)
+    .describe("End the watch on the first failing check instead of waiting for all"),
+  timeoutMinutes: a
+    .number({ integer: true, min: 1, max: 120 })
+    .default(30)
+    .describe("Minutes to wait before the watch ends with a timeout outcome"),
+  requiredOnly: a
+    .boolean()
+    .default(false)
+    .describe("Consider only the base branch's required status checks"),
+});
 export type WatchInput = z.output<typeof watchPrSchema>;
 /** What a watch task stores: its inputs plus the head commit pinned at call time. */
 export type WatchPayload = WatchInput & { sha: string; last?: CiSnapshot };

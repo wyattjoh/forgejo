@@ -1,5 +1,6 @@
 import { Cause, Effect as Fx } from "effect";
-import { z } from "zod";
+import type { z } from "zod";
+import { authored as a, repositoryFields } from "./authored-input";
 import { commandIO, defineCommand, defineRead, readIO } from "./effect-read";
 import type { ActionArtifact, ActionJob, ActionRun, ActionsGateway } from "./actions-gateway";
 import { isRawRejection, isRawRejectionStatus, type RawApiGateway } from "./raw-api-gateway";
@@ -24,18 +25,17 @@ import { markTransmitted, uncertainWriteResponse } from "./infrastructure";
 // re-anchors every request there, so endpoints are compared with the prefix removed.
 const apiBasePath = "/api/v1";
 const pathParameter = /^\{[^{}]+\}$/;
-const page = z.number().int().positive().max(1000).default(1);
-const limit = z.number().int().positive().max(100).default(30);
-const runId = z.number().int().positive();
-const selector = z.string().regex(/^[^/\s]+\/[^/\s]+$/);
-const runSelector = z.union([
-  z.object({ kind: z.literal("id"), value: runId }).strict(),
-  z.object({ kind: z.literal("number"), value: runId }).strict(),
-]);
-const jobSelector = z.union([
-  z.object({ kind: z.literal("id"), value: runId }).strict(),
-  z.object({ kind: z.literal("name"), value: z.string().min(1) }).strict(),
-]);
+const pageNumber = a.number({ integer: true, positive: true, max: 1000 });
+const limitNumber = a.number({ integer: true, positive: true, max: 100 });
+const page = pageNumber.default(1);
+const limit = limitNumber.default(30);
+const runId = a.number({ integer: true, positive: true });
+const idSelector = a.struct({ kind: a.literal("id"), value: runId });
+const runSelector = a.union(idSelector, a.struct({ kind: a.literal("number"), value: runId }));
+const jobSelector = a.union(
+  idSelector,
+  a.struct({ kind: a.literal("name"), value: a.text({ min: 1 }) }),
+);
 type Input = Record<string, unknown>;
 type Resolved = {
   context: RepositoryContext;
@@ -63,51 +63,47 @@ export function createApiActionsCatalog(): CommandDefinition[] {
   ];
 }
 function api(): CommandDefinition {
-  const input = z
-    .object({
-      host: z.string().min(1).optional(),
-      endpoint: z.string().min(1),
-      method: z.string().toUpperCase().default("GET"),
-      header: z.array(z.string().min(3)).default([]),
-      raw_field: z.array(z.string().min(3)).default([]),
-      field: z.array(z.string().min(3)).default([]),
-      input: z.union([z.string(), z.instanceof(Uint8Array)]).optional(),
+  const input = a.object(
+    {
+      host: repositoryFields.host,
+      endpoint: a.text({ min: 1 }),
+      method: a.uppercase().default("GET"),
+      header: a.array(a.text({ min: 3 })).default([]),
+      raw_field: a.array(a.text({ min: 3 })).default([]),
+      field: a.array(a.text({ min: 3 })).default([]),
+      input: a.union(a.text(), a.bytes()).optional(),
       // Raw API calls must not acquire pagination parameters when callers omit them.
-      page: page.unwrap().optional(),
-      limit: limit.unwrap().optional(),
-      all: z.boolean().optional(),
-      include: z.boolean().optional(),
-      output: z.string().min(1).optional(),
-    })
-    .strict()
-    .superRefine((value, context) => {
-      if (!validPath(value.endpoint))
-        context.addIssue({
-          code: z.ZodIssueCode.custom,
-          message: "Endpoint must be a path such as /version or /api/v1/version",
-        });
-      if (unservedMethod(value.method))
-        context.addIssue({
-          code: z.ZodIssueCode.custom,
-          message: `${value.method} reaches no advertised operation, since the contract declares none under it`,
-          params: { code: "api.method_unsupported" },
-        });
-      else if (!acceptedMethod(value.method))
-        context.addIssue({
-          code: z.ZodIssueCode.custom,
-          message: "Method is not a supported REST method",
-        });
-      if (value.all && writeMethod(value.method))
-        context.addIssue({
-          code: z.ZodIssueCode.custom,
-          message: "--all is only supported for GET requests",
-        });
-      if (value.input !== undefined && (value.field.length || value.raw_field.length))
-        context.addIssue({
-          code: z.ZodIssueCode.custom,
-          message: "--input and field flags are mutually exclusive",
-        });
-    });
+      page: pageNumber.optional(),
+      limit: limitNumber.optional(),
+      all: a.boolean().optional(),
+      include: a.boolean().optional(),
+      output: a.text({ min: 1 }).optional(),
+    },
+    [
+      (value) =>
+        !validPath(String(value.endpoint))
+          ? { message: "Endpoint must be a path such as /version or /api/v1/version" }
+          : undefined,
+      (value) => {
+        const method = String(value.method);
+        if (unservedMethod(method))
+          return {
+            message: `${method} reaches no advertised operation, since the contract declares none under it`,
+            params: { code: "api.method_unsupported" },
+          };
+        if (!acceptedMethod(method)) return { message: "Method is not a supported REST method" };
+      },
+      (value) =>
+        value.all && writeMethod(String(value.method))
+          ? { message: "--all is only supported for GET requests" }
+          : undefined,
+      (value) =>
+        value.input !== undefined &&
+        (strings(value.field).length || strings(value.raw_field).length)
+          ? { message: "--input and field flags are mutually exclusive" }
+          : undefined,
+    ],
+  );
   return defineCommand(
     {
       name: "api",
@@ -241,7 +237,7 @@ function workflowList(): CommandDefinition {
   return local(
     "workflow list",
     "List workflow files in the local working directory",
-    z.object({}).strict(),
+    a.object({}),
     (_value, capabilities) =>
       readIO(() => workflows(capabilities).list(capabilities.cwd)).pipe(
         Fx.map((files) => ({
@@ -255,7 +251,7 @@ function workflowView(): CommandDefinition {
   return local(
     "workflow view",
     "Show a workflow file from the local working directory",
-    z.object({ workflow: z.string().min(1) }).strict(),
+    a.object({ workflow: a.text({ min: 1 }) }),
     (value, capabilities) =>
       readIO(() => workflows(capabilities).get(capabilities.cwd, String(value.workflow))).pipe(
         Fx.map((workflow) => ({ source: "local", workflow })),
@@ -264,14 +260,14 @@ function workflowView(): CommandDefinition {
 }
 function workflowRun(): CommandDefinition {
   const input = scoped({
-    workflow: z.string().min(1),
-    ref: z.string().min(1),
+    workflow: a.text({ min: 1 }),
+    ref: a.text({ min: 1 }),
     // The contract declares dispatch inputs as a map of strings, so `field` is the only form and
     // it never interprets its value. `raw_field` exists on `api`, whose body is arbitrary JSON.
-    field: z.array(z.string().min(3)).default([]),
-    watch: z.boolean().optional(),
+    field: a.array(a.text({ min: 3 })).default([]),
+    watch: a.boolean().optional(),
     // A one-second floor bounds the loop without hammering the Host.
-    interval: duration.min(1).default(5),
+    interval: interval,
     timeout: duration.default(300),
   });
   return mutation(
@@ -315,15 +311,15 @@ function workflowRun(): CommandDefinition {
 }
 function runList(): CommandDefinition {
   const input = scoped({
-    workflow: z.string().min(1).optional(),
-    event: z.string().min(1).optional(),
-    status: z.string().min(1).optional(),
-    ref: z.string().min(1).optional(),
-    commit: z.string().min(1).optional(),
+    workflow: a.text({ min: 1 }).optional(),
+    event: a.text({ min: 1 }).optional(),
+    status: a.text({ min: 1 }).optional(),
+    ref: a.text({ min: 1 }).optional(),
+    commit: a.text({ min: 1 }).optional(),
     run_number: runId.optional(),
     page,
     limit,
-    all: z.boolean().optional(),
+    all: a.boolean().optional(),
   });
   return read(
     "run list",
@@ -359,25 +355,24 @@ function runList(): CommandDefinition {
   );
 }
 function runView(): CommandDefinition {
-  const input = scoped({
-    run: runSelector,
-    job: jobSelector.optional(),
-    log: z.boolean().optional(),
-    log_failed: z.boolean().optional(),
-    output: z.string().min(1).optional(),
-  }).superRefine((value, context) => {
-    if (value.log && value.log_failed)
-      context.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "--log and --log-failed are mutually exclusive",
-      });
+  const input = scoped(
+    {
+      run: runSelector,
+      job: jobSelector.optional(),
+      log: a.boolean().optional(),
+      log_failed: a.boolean().optional(),
+      output: a.text({ min: 1 }).optional(),
+    },
+    (value) =>
+      value.log && value.log_failed
+        ? { message: "--log and --log-failed are mutually exclusive" }
+        : undefined,
     // --log-failed selects the failed jobs itself, so a job selector would be silently discarded.
-    if (value.job && value.log_failed)
-      context.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "--job and --log-failed are mutually exclusive",
-      });
-  });
+    (value) =>
+      value.job && value.log_failed
+        ? { message: "--job and --log-failed are mutually exclusive" }
+        : undefined,
+  );
   return read(
     "run view",
     "Show one Actions run, optionally with job logs",
@@ -481,8 +476,8 @@ function runDelete(): CommandDefinition {
 function runDownload(): CommandDefinition {
   const input = scoped({
     run: runSelector,
-    artifact: z.array(z.string().min(1)).min(1),
-    dir: z.string().min(1),
+    artifact: a.array(a.text({ min: 1 }), 1),
+    dir: a.text({ min: 1 }),
   });
   return mutation(
     "run download",
@@ -539,9 +534,9 @@ function runWatch(): CommandDefinition {
     scoped({
       run: runSelector,
       // A one-second floor bounds the loop without hammering the Host.
-      interval: duration.min(1).default(5),
+      interval: interval,
       timeout: duration.default(300),
-      exit_status: z.boolean().optional(),
+      exit_status: a.boolean().optional(),
     }),
     Fx.fnUntraced(function* (value, resolved, capabilities) {
       const initial = yield* resolveRunEffect(value, resolved);
@@ -731,10 +726,11 @@ function local(
     (value, capabilities) => Fx.map(handler(value, capabilities), (result) => ({ result })),
   );
 }
-function scoped(shape: z.ZodRawShape): z.ZodType<Input> {
-  return z
-    .object({ host: z.string().min(1).optional(), repo: selector.optional(), ...shape })
-    .strict();
+function scoped<F extends Parameters<typeof a.object>[0]>(
+  shape: F,
+  ...rules: NonNullable<Parameters<typeof a.object>[1]>
+) {
+  return a.object({ ...repositoryFields, ...shape }, rules);
 }
 async function resolve(value: Input, capabilities: CapabilitySet): Promise<Resolved> {
   return Fx.runPromise(resolveEffect(value, capabilities));
@@ -1299,4 +1295,5 @@ function partial(error: unknown, message: string): CommandError {
       : "actions.request_failed";
   return { code, message, details: {} };
 }
-const duration = z.number().positive().max(3600);
+const duration = a.number({ positive: true, max: 3600 });
+const interval = a.number({ positive: true, max: 3600, min: 1 }).default(5);

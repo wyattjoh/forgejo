@@ -1,19 +1,17 @@
 import type { CommandOutcome, ForgejoClient } from "@wyattjoh/forgejo";
 import type { CallToolResult } from "@modelcontextprotocol/server";
 import { Effect } from "effect";
-import { z } from "zod";
+import type { z } from "zod";
+import { authored as a, repositorySelector } from "@wyattjoh/forgejo/internal/authored-input";
 
-export const selector = z
-  .string()
-  .regex(/^[^/\s]+\/[^/\s]+$/)
-  .describe("Repository as owner/name");
-const ref = z
-  .string()
-  .min(1)
+/** The repository selector shared by MCP exploration and watches. */
+export const selector = repositorySelector.describe("Repository as owner/name");
+const ref = a
+  .text({ min: 1 })
   .optional()
   .describe("Branch, tag, or commit SHA; defaults to the repository's default branch");
-const page = z.number().int().positive().max(1000).default(1);
-const limit = z.number().int().positive().max(100).default(30);
+const page = a.number({ integer: true, positive: true, max: 1000 }).default(1);
+const limit = a.number({ integer: true, positive: true, max: 100 }).default(30);
 /** Lines and bytes one repo_file call returns, so a large file is read in ranges. */
 const fileLineLimit = 2000;
 const fileByteLimit = 256 * 1024;
@@ -39,7 +37,7 @@ export function exploreTools(): ExploreTool[] {
       name: "repo_branches",
       command: "repo branches",
       description: "List a repository's branches and their head commits",
-      schema: z.object({ repo: selector, page, limit }).strict(),
+      schema: a.object({ repo: selector, page, limit }),
       run: async (client, input) => {
         const repo = String(input.repo);
         const answer = await get(
@@ -68,7 +66,7 @@ export function exploreTools(): ExploreTool[] {
       name: "repo_tags",
       command: "repo tags",
       description: "List a repository's tags and the commits they point at",
-      schema: z.object({ repo: selector, page, limit }).strict(),
+      schema: a.object({ repo: selector, page, limit }),
       run: async (client, input) => {
         const repo = String(input.repo);
         const answer = await get(client, "repo tags", `${repoPath(repo)}/tags?${paging(input)}`);
@@ -93,13 +91,11 @@ export function exploreTools(): ExploreTool[] {
       name: "repo_ls",
       command: "repo ls",
       description: "List the entries of one directory in a repository at a ref",
-      schema: z
-        .object({
-          repo: selector,
-          path: z.string().default("").describe("Directory path; empty for the repository root"),
-          ref,
-        })
-        .strict(),
+      schema: a.object({
+        repo: selector,
+        path: a.text().default("").describe("Directory path; empty for the repository root"),
+        ref,
+      }),
       run: async (client, input) => {
         const repo = String(input.repo);
         const path = normalizePath(String(input.path));
@@ -124,15 +120,13 @@ export function exploreTools(): ExploreTool[] {
       name: "repo_tree",
       command: "repo tree",
       description: "List every file beneath a directory of a repository at a ref, recursively",
-      schema: z
-        .object({
-          repo: selector,
-          path: z.string().default("").describe("Directory to list beneath; empty for the root"),
-          ref,
-          page,
-          limit: z.number().int().positive().max(1000).default(1000),
-        })
-        .strict(),
+      schema: a.object({
+        repo: selector,
+        path: a.text().default("").describe("Directory to list beneath; empty for the root"),
+        ref,
+        page,
+        limit: a.number({ integer: true, positive: true, max: 1000 }).default(1000),
+      }),
       run: async (client, input) => {
         const repo = String(input.repo);
         const path = normalizePath(String(input.path));
@@ -171,25 +165,19 @@ export function exploreTools(): ExploreTool[] {
       name: "repo_file",
       command: "repo file",
       description: `Read one file in a repository at a ref as UTF-8 text, at most ${fileLineLimit} lines per call`,
-      schema: z
-        .object({
-          repo: selector,
-          path: z.string().min(1).describe("File path within the repository"),
-          ref,
-          start_line: z
-            .number()
-            .int()
-            .positive()
-            .optional()
-            .describe("First line to return, from 1"),
-          end_line: z
-            .number()
-            .int()
-            .positive()
-            .optional()
-            .describe("Last line to return, inclusive"),
-        })
-        .strict(),
+      schema: a.object({
+        repo: selector,
+        path: a.text({ min: 1 }).describe("File path within the repository"),
+        ref,
+        start_line: a
+          .number({ integer: true, positive: true })
+          .optional()
+          .describe("First line to return, from 1"),
+        end_line: a
+          .number({ integer: true, positive: true })
+          .optional()
+          .describe("Last line to return, inclusive"),
+      }),
       run: async (client, input) => {
         const repo = String(input.repo);
         const path = normalizePath(String(input.path));

@@ -52,6 +52,61 @@ test("public Zod inputs still decode defaults for the shared read executor and r
   }
 });
 
+test("catalog decoding preserves issue changes, verdicts, normalization and approval digests", async () => {
+  const catalog = createCommandCatalog();
+  const invoke = (command: string, input: Record<string, unknown>) =>
+    execute(
+      { command, input, requestId: null, mode: "request", approval: undefined, dryRun: true },
+      catalog,
+      { cancelled: () => false } as CapabilitySet,
+    );
+  const invalid = await invoke("issue edit", { repo: "octo/demo", index: 7 });
+  expect(invalid.error).toMatchObject({
+    code: "request.invalid",
+    details: { issues: [{ code: "custom", path: [], message: "Expected an issue change" }] },
+  });
+  const review = await invoke("pr review", { index: 7, approve: true, comment: true });
+  expect(review.error).toMatchObject({
+    code: "request.invalid",
+    details: {
+      issues: [{ code: "custom", path: [], message: "Choose exactly one review action" }],
+    },
+  });
+
+  for (const [command, input] of [
+    ["issue edit", { repo: "octo/demo", index: 7, body: undefined }],
+    ["issue edit", { repo: "octo/demo", index: 7, label: [] }],
+    ["pr review", { index: 7, approve: false, request_changes: true }],
+    ["repo edit", { website: "  https://exa\\nmple.com  ", repo: "octo/demo" }],
+    ["api", { endpoint: "/version", method: "pOsT", input: new Uint8Array([0, 10]) }],
+    ["run cancel", { run: { value: 7, kind: "number" }, repo: "octo/demo" }],
+  ] as const) {
+    const leaf = catalog.find((definition) => definition.name === command)!;
+    const parsed = leaf.input.parse(input);
+    const { preflight: _, ...preflightFree } = leaf;
+    const request = {
+      command,
+      input,
+      requestId: null,
+      mode: "request",
+      approval: undefined,
+      dryRun: true,
+    } as const;
+    const capabilities = { cancelled: () => false } as CapabilitySet;
+    const [native, facade] = await Promise.all([
+      execute(request, [preflightFree], capabilities),
+      execute(
+        { ...request, input: parsed },
+        [{ ...preflightFree, input: leaf.input.clone() }],
+        capabilities,
+      ),
+    ]);
+    expect(native.status).toBe("success");
+    expect(typeof native.context.plan_digest).toBe("string");
+    expect(native).toEqual(facade);
+  }
+});
+
 test("execute uses a caller's replacement for the public Promise handler of a built-in read", async () => {
   const catalog = createCommandCatalog();
   const definition = catalog.find((leaf) => leaf.name === "issue list")!;

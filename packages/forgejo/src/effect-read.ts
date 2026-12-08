@@ -18,13 +18,18 @@ const inputDecoders = new WeakMap<
  * Associates a public Zod compatibility object with its authored Effect Schema.
  * @param input Public Zod validator and metadata used at compatibility boundaries.
  * @param schema Authoritative decoder for normalized command inputs.
+ * @param strict Whether to reject unknown object fields instead of stripping them.
  * @returns The same Zod validator for use in the public catalog.
  */
 export function withEffectInput<T extends CommandDefinition["input"]>(
   input: T,
   schema: Schema.Codec<Record<string, unknown>>,
+  strict = true,
 ): T {
-  inputDecoders.set(input, Schema.decodeUnknownResult(schema, { onExcessProperty: "error" }));
+  inputDecoders.set(
+    input,
+    Schema.decodeUnknownResult(schema, { onExcessProperty: strict ? "error" : "ignore" }),
+  );
   return input;
 }
 
@@ -34,13 +39,13 @@ export function withEffectInput<T extends CommandDefinition["input"]>(
  * @param value The caller's untrusted input.
  * @returns Decoded command fields or Zod-shaped issues for the public error envelope.
  */
-export function decodeCommandInput(
-  input: CommandDefinition["input"],
+export function decodeCommandInput<T extends CommandDefinition["input"]>(
+  input: T,
   value: unknown,
-): { success: true; data: Record<string, unknown> } | { success: false; issues: z.ZodIssue[] } {
+): { success: true; data: z.output<T> } | { success: false; issues: z.ZodIssue[] } {
   const decoder = inputDecoders.get(input);
   const decoded = decoder && wireObject(value) ? decoder(value) : undefined;
-  if (decoded?._tag === "Success") return { success: true, data: decoded.success };
+  if (decoded?._tag === "Success") return { success: true, data: decoded.success as z.output<T> };
   const legacy = input.safeParse(value);
   if (!legacy.success) return { success: false, issues: legacy.error.issues };
   if (decoded?._tag === "Failure")
@@ -48,18 +53,30 @@ export function decodeCommandInput(
       success: false,
       issues: [{ code: "custom", path: [], message: decoded.failure.message }],
     };
-  return { success: true, data: legacy.data };
+  return { success: true, data: legacy.data as z.output<T> };
 }
 
 // Promise callers can pass JS-only objects. Zod's strict objects check enumerable
 // string keys (including inherited ones); Effect's excess-key check uses own keys.
 function wireObject(value: unknown): boolean {
-  if (typeof value !== "object" || value === null) return true;
-  const prototype = Object.getPrototypeOf(value);
-  return (
-    (prototype === Object.prototype || prototype === null) &&
-    Reflect.ownKeys(value).length === Object.keys(value).length
-  );
+  const seen = new WeakSet<object>();
+  const pending: unknown[] = [value];
+  while (pending.length) {
+    const next = pending.pop();
+    if (typeof next !== "object" || next === null || next instanceof Uint8Array) continue;
+    if (seen.has(next)) return false;
+    seen.add(next);
+    const prototype = Object.getPrototypeOf(next);
+    if (prototype !== Object.prototype && prototype !== null && prototype !== Array.prototype)
+      return false;
+    for (const key of Reflect.ownKeys(next)) {
+      if (Array.isArray(next) && key === "length") continue;
+      const field = Object.getOwnPropertyDescriptor(next, key);
+      if (typeof key !== "string" || !field?.enumerable || !("value" in field)) return false;
+      pending.push(field.value);
+    }
+  }
+  return true;
 }
 
 /**

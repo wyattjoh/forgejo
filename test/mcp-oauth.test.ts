@@ -904,7 +904,7 @@ test("Forgejo exchange failures map to re-authorization, step-up, denial or an o
 
 test("auth accepts decimal identity IDs but never coerces arrays into them", async () => {
   const f = fixture();
-  for (const id of [123, "00123"]) {
+  for (const id of [123, 1e20, "00123"]) {
     f.state.identityReply = () => Response.json({ id, login: "alice", extra: true });
     const user = await f.clerk.authenticate(f.modernRequest(await mint(), "tools/list"), {
       write: false,
@@ -2208,6 +2208,37 @@ test("watch_pr requires the Tasks extension", async () => {
   expect(f.sdkServers()).toBe(0);
   const legacy = await f.rpc(token, "tools/list");
   expect(legacy.tools.map((tool: { name: string }) => tool.name)).not.toContain("watch_pr");
+});
+
+test("watch timeout accepts only integer minutes in the advertised range before connecting", async () => {
+  const f = fixture({ readOnly: true });
+  const token = await mint({ scope: "forgejo:read" });
+  const watch = (timeoutMinutes: unknown) =>
+    f.modern(
+      token,
+      "tools/call",
+      {
+        name: "watch_pr",
+        arguments: { repo: "alice/demo", pr: 7, timeoutMinutes },
+      },
+      tasksCapability,
+    );
+  for (const timeout of [0, 121, 1.5, "30", null]) {
+    const response = await watch(timeout);
+    expect(response.body.result).toMatchObject({
+      isError: true,
+      content: [{ text: "Invalid tool arguments" }],
+    });
+  }
+  expect(f.effectConnections()).toBe(0);
+  for (const timeout of [undefined, 1, 120]) {
+    const response = await watch(timeout);
+    expect(response.body.result).toMatchObject({
+      resultType: "task",
+      ttlMs: ((timeout ?? 30) + 60) * 60_000,
+    });
+  }
+  expect(f.effectConnections()).toBe(3);
 });
 
 test("watch_pr returns a pollable durable task", async () => {
