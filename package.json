@@ -36,6 +36,7 @@
     "build:mcp": "bun build --target=bun packages/forgejo-mcp/src/main.ts --outdir dist/mcp"
   },
   "devDependencies": {
+    "@effect/platform-bun": "4.2.0",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@types/bun": "^1.4.4",
     "lefthook": "^2.2.2",

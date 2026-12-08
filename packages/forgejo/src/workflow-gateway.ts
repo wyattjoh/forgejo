@@ -1,4 +1,6 @@
+import { Effect } from "effect";
 import type { FileSystem } from "./adapters";
+import { readIO } from "./effect-read";
 
 /**
  * A local committed workflow file.
@@ -20,39 +22,47 @@ export type WorkflowGateway = {
  */
 export function createWorkflowGateway(filesystem: FileSystem): WorkflowGateway {
   return {
-    list: async (cwd) => {
-      if (!filesystem.list) throw new Error("workflow.list_unavailable");
-      const directories = [".forgejo/workflows", ".github/workflows"];
-      const names = (
-        await Promise.all(
-          directories.map(async (directory) => {
-            try {
-              return (await filesystem.list!(join(cwd, directory)))
-                .filter(workflowName)
-                .map((name) => join(directory, name));
-            } catch {
-              return [];
-            }
-          }),
-        )
-      ).flat();
-      return Promise.all(
-        names.map(async (path) => ({
-          name: path.split("/").at(-1)!,
-          path,
-          content: decode(await filesystem.read(join(cwd, path))),
-        })),
-      );
-    },
-    get: async (cwd, name) => {
-      if (!workflowName(name) || name.includes("/")) throw new Error("workflow.invalid");
-      const files = await createWorkflowGateway(filesystem).list(cwd);
-      const found = files.find((item) => item.name === name);
-      if (!found) throw new Error("workflow.not_found");
-      return found;
-    },
+    list: (cwd) => Effect.runPromise(listWorkflows(filesystem, cwd)),
+    get: (cwd, name) => Effect.runPromise(getWorkflow(filesystem, cwd, name)),
   };
 }
+
+const listWorkflows = Effect.fn("workflow.listFiles")(function* (
+  filesystem: FileSystem,
+  cwd: string,
+) {
+  if (!filesystem.list) return yield* Effect.fail(new Error("workflow.list_unavailable"));
+  const names = yield* Effect.forEach(
+    [".forgejo/workflows", ".github/workflows"],
+    (directory) =>
+      readIO(() => filesystem.list!(join(cwd, directory))).pipe(
+        Effect.map((files) => files.filter(workflowName).map((name) => join(directory, name))),
+        Effect.catchDefect(Effect.fail),
+        Effect.catch(() => Effect.succeed([])),
+      ),
+    { concurrency: "unbounded" },
+  );
+  return yield* Effect.forEach(
+    names.flat(),
+    (path) =>
+      readIO(() => filesystem.read(join(cwd, path))).pipe(
+        Effect.map((bytes) => ({ name: path.split("/").at(-1)!, path, content: decode(bytes) })),
+      ),
+    { concurrency: "unbounded" },
+  );
+});
+
+const getWorkflow = Effect.fn("workflow.getFile")(function* (
+  filesystem: FileSystem,
+  cwd: string,
+  name: string,
+) {
+  if (!workflowName(name)) return yield* Effect.fail(new Error("workflow.invalid"));
+  const files = yield* listWorkflows(filesystem, cwd);
+  const found = files.find((item) => item.name === name);
+  if (!found) return yield* Effect.fail(new Error("workflow.not_found"));
+  return found;
+});
 function workflowName(value: string): boolean {
   return /\.(?:ya?ml)$/i.test(value) && !value.includes("/") && !value.includes("\\");
 }

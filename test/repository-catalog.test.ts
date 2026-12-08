@@ -2,6 +2,8 @@ import { expect, test } from "bun:test";
 import { mkdtemp, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createCommandCatalog, execute } from "@wyattjoh/forgejo";
+import { z } from "zod";
 import { run } from "../packages/forgejo-cli/src/cli";
 import type { HumanInterface } from "../packages/forgejo-cli/src/human-interface";
 import { createRepositoryCatalog } from "../packages/forgejo/src/repository-catalog";
@@ -11,8 +13,11 @@ import {
   type HostConfig,
   type HostCredentialStore,
 } from "../packages/forgejo/src/host-session";
-import { execute } from "../packages/forgejo/src/runtime";
-import type { RepositoryGateway } from "../packages/forgejo/src/repository-gateway";
+import {
+  createRepositoryGateway,
+  type RepositoryGateway,
+} from "../packages/forgejo/src/repository-gateway";
+import { guardWrites } from "../packages/forgejo/src/infrastructure";
 import { createGitOperations, type GitOperations } from "../packages/forgejo/src/git-operations";
 import {
   resolveRepositoryContext,
@@ -111,6 +116,325 @@ test("repository commands return normalized reads and approval-gated mutation pl
     expect.objectContaining({ action: "repository.delete", state: "planned" }),
   ]);
 });
+
+test("repo view's public Zod object and Promise executor retain selector validation", async () => {
+  const catalog = createCommandCatalog();
+  const schema = catalog.find(({ name }) => name === "repo view")?.input;
+  if (!(schema instanceof z.ZodObject)) throw new Error("Expected the public Zod object");
+  const legacyInput = z
+    .object({
+      host: z.string().min(1).optional(),
+      repo: z
+        .string()
+        .regex(/^[^/\s]+\/[^/\s]+$/)
+        .optional(),
+    })
+    .strict();
+  const get = async (selectedHost: string, token: string, owner: string, name: string) => {
+    expect([selectedHost, token, owner, name]).toEqual([host, "synthetic-token", "octo", "demo"]);
+    return repository;
+  };
+  const capabilities = {
+    gateway: { smoke: async ({ value }: { value: string }) => ({ echoed: value }) },
+    host: session(),
+    git: undefined,
+    repositories: {
+      list: async () => [],
+      get,
+      create: async () => repository,
+      edit: async () => repository,
+      remove: async () => {},
+      fork: async () => repository,
+    } satisfies RepositoryGateway,
+    environment: { FORGEJO_HOST: host },
+    cwd: "/tmp",
+    keychainNoUi: true,
+    clock: { now: () => new Date("2025-01-01T00:00:00Z") },
+    cancelled: () => false,
+  };
+  for (const input of [
+    { host, repo: "octo/demo" },
+    { host: undefined, repo: "octo/demo" },
+    { host: "", repo: "octo/demo" },
+    { host: null, repo: "octo/demo" },
+    { host, repo: "octo/ demo" },
+    { host, repo: "octo/demo/extra" },
+    { host, repo: 42 },
+    { host, repo: "octo/demo", extra: true },
+    Object.assign(Object.create({ extra: true }), { host, repo: "octo/demo" }),
+    { host, repo: "octo/demo", [Symbol("metadata")]: true },
+    Object.defineProperty({ host, repo: "octo/demo" }, "metadata", { value: true }),
+  ]) {
+    const original = legacyInput.safeParse(input);
+    const projected = schema.safeParse(input);
+    expect(projected.success).toBe(original.success);
+    const outcome = await execute(
+      {
+        command: "repo view",
+        input,
+        requestId: null,
+        approval: undefined,
+        dryRun: false,
+        mode: "human",
+      },
+      catalog,
+      capabilities,
+    );
+    if (original.success && projected.success) {
+      expect(projected.data).toEqual(original.data);
+      expect(outcome.result).toEqual(repository);
+    } else if (!original.success && !projected.success) {
+      expect(projected.error.issues).toEqual(original.error.issues);
+      expect(outcome.error).toMatchObject({
+        code: "request.invalid",
+        details: { issues: original.error.issues },
+      });
+    }
+  }
+});
+
+test.each([
+  ["timeout", 137, "", "unknown", "git.push_unknown"],
+  ["disconnect", 1, "", "unknown", "git.push_unknown"],
+  [
+    "rejection",
+    1,
+    "!\tHEAD:refs/heads/main\t[remote rejected] (hook declined)\nDone\n",
+    "failed",
+    "git.push_failed",
+  ],
+] as const)(
+  "repo create --push records a %s without replaying completed steps",
+  async (_, exit_code, stdout, state, code) => {
+    const pushed: string[][] = [];
+    let creates = 0;
+    const operations = createGitOperations(
+      {
+        run: async (argv) => {
+          if (argv[1] !== "push") return { exit_code: 0, stdout: "", stderr: "" };
+          pushed.push(argv);
+          return { exit_code, stdout, stderr: "fixture failure" };
+        },
+      },
+      {
+        read: async () => new Uint8Array(),
+        write: async () => {},
+        directoryStatus: async () => "nonempty",
+        list: undefined,
+      },
+      () => false,
+    );
+    const capabilities = {
+      gateway: { smoke: async ({ value }: { value: string }) => ({ echoed: value }) },
+      host: session(),
+      git: operations,
+      repositories: {
+        list: async () => [],
+        get: async () => repository,
+        create: async () => {
+          creates++;
+          return { ...repository, clone_urls: { https: `${host}/octo/demo.git`, ssh: null } };
+        },
+        edit: async () => repository,
+        remove: async () => {},
+        fork: async () => repository,
+      } satisfies RepositoryGateway,
+      environment: {},
+      cwd: "/tmp",
+      keychainNoUi: true,
+      clock: { now: () => new Date("2025-01-01T00:00:00Z") },
+      cancelled: () => false,
+    };
+    const catalog = createRepositoryCatalog();
+    const invocation = {
+      command: "repo create",
+      input: { host, name: "demo", source: "/tmp", push: true },
+      requestId: "push-test",
+      approval: undefined,
+      dryRun: false,
+      mode: "request" as const,
+    };
+    const denied = await execute(invocation, catalog, capabilities);
+    expect(denied.error?.code).toBe("approval.required");
+    const preview = await execute({ ...invocation, dryRun: true }, catalog, capabilities);
+    expect(preview.effects.map(({ state }) => state)).toEqual(["planned", "planned", "planned"]);
+    expect(creates).toBe(0);
+    expect(pushed).toEqual([]);
+    const outcome = await execute(
+      { ...invocation, approval: approval(denied) },
+      catalog,
+      capabilities,
+    );
+    expect(creates).toBe(1);
+    expect(pushed).toHaveLength(1);
+    expect(outcome.status).toBe("error");
+    expect(outcome.error?.code).toBe(code);
+    expect(outcome.result).toMatchObject({ full_name: "octo/demo" });
+    expect(outcome.effects.map(({ effect_id, state }) => [effect_id, state])).toEqual([
+      ["repository.create", "succeeded"],
+      ["git.remote.add", "succeeded"],
+      ["git.push", state],
+    ]);
+    if (state === "unknown") {
+      expect(outcome.effects[2]?.details).toMatchObject({ transmitted: true });
+      expect(outcome.next_steps).toEqual([]);
+    } else {
+      expect(outcome.next_steps).toEqual([
+        { action: "invoke", argv: ["git", "-C", "/tmp", "push", "-u", "origin", "HEAD"] },
+      ]);
+    }
+  },
+);
+
+test.each([
+  [422, false, "failed"],
+  [422, true, "failed"],
+  [201, true, "unknown"],
+  [500, false, "unknown"],
+  [500, true, "unknown"],
+  [null, false, "unknown"],
+] as const)(
+  "repo create --push does not start Git setup after HTTP %s (broken body: %s)",
+  async (status, broken, state) => {
+    const sends: string[] = [];
+    const steps: string[][] = [];
+    const catalog = createCommandCatalog();
+    const invocation = {
+      command: "repo create",
+      input: { host, name: "demo", source: "/tmp", push: true },
+      requestId: "create-first",
+      approval: undefined,
+      dryRun: false,
+      mode: "request" as const,
+    };
+    const capabilities = {
+      gateway: { smoke: async ({ value }: { value: string }) => ({ echoed: value }) },
+      host: session(),
+      git: createGitOperations(
+        {
+          run: async (argv) => {
+            steps.push(argv);
+            return { exit_code: 0, stdout: "", stderr: "" };
+          },
+        },
+        {
+          read: async () => new Uint8Array(),
+          write: async () => {},
+          directoryStatus: async () => "nonempty",
+          list: undefined,
+        },
+        () => false,
+      ),
+      repositories: createRepositoryGateway(
+        guardWrites(async (_input, init) => {
+          sends.push(init?.method ?? "");
+          if (status === null) throw new Error("lost answer");
+          if (broken)
+            return new Response(
+              new ReadableStream({
+                start: (stream) => stream.error(new Error("incomplete body")),
+              }),
+              { status },
+            );
+          return Response.json({}, { status });
+        }),
+      ),
+      environment: {},
+      cwd: "/tmp",
+      keychainNoUi: true,
+      clock: { now: () => new Date("2025-01-01T00:00:00Z") },
+      cancelled: () => false,
+    };
+    const denied = await execute(invocation, catalog, capabilities);
+    expect(denied.error?.code).toBe("approval.required");
+    expect(sends).toEqual([]);
+    const outcome = await execute(
+      { ...invocation, approval: approval(denied) },
+      catalog,
+      capabilities,
+    );
+    expect(outcome.error?.code).toBe(
+      status === null || broken ? "repository.network" : "repository.request_failed",
+    );
+    expect(sends).toEqual(["POST"]);
+    expect(outcome.effects.map(({ state }) => state)).toEqual([state, "planned", "planned"]);
+    expect(outcome.next_steps).toEqual([]);
+    expect(
+      steps.filter(
+        ([, verb, subcommand]) => verb === "push" || (verb === "remote" && subcommand === "add"),
+      ),
+    ).toEqual([]);
+  },
+);
+
+test.each(["fetch failure", "cancelled fetch", "switch failure"] as const)(
+  "Git checkout preserves the process order and diagnostics on %s",
+  async (scenario) => {
+    const calls: string[][] = [];
+    let cancelled = false;
+    const operations = createGitOperations(
+      {
+        run: async (argv, options) => {
+          calls.push(argv);
+          expect(options).toEqual({
+            cwd: "/work",
+            timeout_ms: 30_000,
+            stdin: undefined,
+            environment: { GIT_TERMINAL_PROMPT: "0" },
+          });
+          if (argv[1] === "fetch") {
+            cancelled = scenario === "cancelled fetch";
+            return {
+              exit_code: scenario === "fetch failure" ? 1 : 0,
+              stdout: "fetched",
+              stderr: "",
+            };
+          }
+          return { exit_code: 1, stdout: "", stderr: "switch failed" };
+        },
+      },
+      {
+        read: async () => new Uint8Array(),
+        write: async () => {},
+        directoryStatus: async () => "empty",
+        list: undefined,
+      },
+      () => cancelled,
+    );
+    const checkout = operations.checkoutPull("/work", "origin", 7, "pr-7", true);
+    if (scenario === "cancelled fetch") {
+      await expect(checkout).rejects.toThrow("command.cancelled");
+    } else {
+      expect(await checkout).toEqual({
+        ok: false,
+        diagnostics: [
+          {
+            source: "git fetch --force origin pull/7/head:pr-7",
+            stream: "stdout",
+            content: "fetched",
+            original_bytes: 7,
+            truncated: false,
+          },
+          ...(scenario === "switch failure"
+            ? [
+                {
+                  source: "git switch --force pr-7",
+                  stream: "stderr" as const,
+                  content: "switch failed",
+                  original_bytes: 13,
+                  truncated: false,
+                },
+              ]
+            : []),
+        ],
+      });
+    }
+    expect(calls).toEqual([
+      ["git", "fetch", "--force", "origin", "pull/7/head:pr-7"],
+      ...(scenario === "switch failure" ? [["git", "switch", "--force", "pr-7"]] : []),
+    ]);
+  },
+);
 
 function git(): GitOperations {
   return createGitOperations(

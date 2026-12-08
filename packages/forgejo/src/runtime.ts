@@ -1,6 +1,18 @@
 import { createHash } from "node:crypto";
-import { z } from "zod";
+import { Cause, Effect as Fx, Schema } from "effect";
+import type { z } from "zod";
+import { authored as a } from "./authored-input";
+import {
+  commandIO,
+  commandProgram,
+  decodeCommandInput,
+  defineCommand,
+  defineRead,
+  preflightProgram,
+  readIO,
+} from "./effect-read";
 import { abandonBody, type OutputStore } from "./adapters";
+import { guardedWriteState, settleEffect } from "./infrastructure";
 import type { HostAccess } from "./host-session";
 import type { RepositoryGateway } from "./repository-gateway";
 import type { GitOperations } from "./git-operations";
@@ -70,7 +82,7 @@ export function isErrorCode(value: unknown): value is string {
   return typeof value === "string" && errorCodeShape.test(value);
 }
 /**
- * A failure recording that the Host had already received the request it followed.
+ * A failure recording that the Host may have received the request it followed.
  *
  * The transport marks it, because only the transport knows whether anything was sent; see
  * `markTransmitted` in `infrastructure`.
@@ -167,13 +179,13 @@ export type CommandDefinition = {
   }>;
 };
 
-const requestSchema = z
-  .object({
-    schema_version: z.literal(1),
-    request_id: z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/),
-    input: z.record(z.string(), z.unknown()),
-  })
-  .strict();
+const requestIdField = a.text({ pattern: /^[A-Za-z0-9._:-]{1,128}$/ });
+const isRequestId = Schema.is(requestIdField.schema);
+const requestSchema = a.object({
+  schema_version: a.literal(schemaVersion),
+  request_id: requestIdField,
+  input: a.record(),
+});
 const redact = (value: unknown): unknown => {
   if (typeof value === "string")
     return value.replace(/(?:token|authorization|bearer)[=: ]+[^\s,]+/gi, "[REDACTED]");
@@ -233,21 +245,13 @@ export function wasTransmitted(error: unknown): boolean {
   );
 }
 /**
- * Reports the effects of a failed command, separating work that may have landed from work that
- * never started.
- *
- * `planned` is the pre-execution state, so a caller reconciling the ledger reads it as never
- * attempted and retries. That reading holds only while nothing has been sent. Once the request has
- * reached the Host, `unknown` is the honest state, the same one a scheduled merge already uses:
- * the Host may have done the work. `details.transmitted` says which of the two an `unknown` is.
+ * Reports whether a planned write was rejected, may have landed, or never started.
+ * Injected compatibility gateways may only supply the legacy transmission marker.
  */
-function ledger(effects: Effect[], transmitted: boolean): Effect[] {
-  if (!transmitted) return effects;
-  return effects.map((item) =>
-    item.state === "planned"
-      ? { ...item, state: "unknown" as const, details: { ...item.details, transmitted: true } }
-      : item,
-  );
+function ledger(effects: Effect[], error: unknown): Effect[] {
+  const state = guardedWriteState(error) ?? (wasTransmitted(error) ? "unknown" : undefined);
+  if (state === undefined) return effects;
+  return effects.map((item) => (item.state === "planned" ? settleEffect(item, state) : item));
 }
 /**
  * Reports the code and message a schema asked one of its own refusals to carry.
@@ -305,9 +309,7 @@ function failureFromError(
       : {},
     // A handler that reports its own effects has already said what happened, so only the plan's
     // own effects are reinterpreted here.
-    Array.isArray(typed.effects)
-      ? (typed.effects as Effect[])
-      : ledger(effects, wasTransmitted(error)),
+    Array.isArray(typed.effects) ? (typed.effects as Effect[]) : ledger(effects, error),
   );
   return {
     ...outcome,
@@ -338,44 +340,48 @@ const failure = (
 /** Creates the Host-authentication entries for the shared command catalog. */
 export function createAuthCatalog(): CommandDefinition[] {
   return [
-    {
-      name: "auth login",
-      description: "Store credentials for a Forgejo host",
-      input: z.object({ url: z.string().min(1), token: z.string().min(1) }).strict(),
-      mutation: true,
-      plan: (input) => ({
-        command: "auth login",
-        input,
-        targets: [String(input.url)],
-        effects: [
-          {
-            effect_id: "credential.persist",
-            action: "persist_credential",
-            target: String(input.url),
-            state: "planned",
-            details: {},
-          },
-          {
-            effect_id: "profile.persist",
-            action: "persist_host_profile",
-            target: String(input.url),
-            state: "planned",
-            details: {},
-          },
-          {
-            effect_id: "git.credential.configure",
-            action: "configure_git_credential_helper",
-            target: String(input.url),
-            state: "planned",
-            details: {},
-          },
-        ],
-      }),
-      handler: async (input, capabilities) => {
-        const login = await requireHostSession(capabilities).login(
-          String(input.url),
-          String(input.token),
-          capabilities.keychainNoUi ?? true,
+    defineCommand(
+      {
+        name: "auth login",
+        description: "Store credentials for a Forgejo host",
+        input: a.object({ url: a.text({ min: 1 }), token: a.text({ min: 1 }) }),
+        mutation: true,
+        plan: (input) => ({
+          command: "auth login",
+          input,
+          targets: [String(input.url)],
+          effects: [
+            {
+              effect_id: "credential.persist",
+              action: "persist_credential",
+              target: String(input.url),
+              state: "planned",
+              details: {},
+            },
+            {
+              effect_id: "profile.persist",
+              action: "persist_host_profile",
+              target: String(input.url),
+              state: "planned",
+              details: {},
+            },
+            {
+              effect_id: "git.credential.configure",
+              action: "configure_git_credential_helper",
+              target: String(input.url),
+              state: "planned",
+              details: {},
+            },
+          ],
+        }),
+      },
+      Fx.fn("auth login")(function* (input, capabilities) {
+        const login = yield* commandIO(() =>
+          requireHostSession(capabilities).login(
+            String(input.url),
+            String(input.token),
+            capabilities.keychainNoUi ?? true,
+          ),
         );
         return {
           result: { profile: login.profile },
@@ -425,58 +431,63 @@ export function createAuthCatalog(): CommandDefinition[] {
               }
             : {}),
         };
-      },
-    },
-    {
-      name: "auth status",
-      description: "Show stored credential and profile status for a host",
-      input: z.object({ host: z.string().min(1) }).strict(),
-      mutation: false,
-      plan: (input) => ({
-        command: "auth status",
-        input,
-        targets: [String(input.host)],
-        effects: [],
       }),
-      handler: async (input, capabilities) => ({
-        result: {
-          status: await requireHostSession(capabilities).status(
+    ),
+    defineRead(
+      {
+        name: "auth status",
+        description: "Show stored credential and profile status for a host",
+        input: a.object({ host: a.text({ min: 1 }) }),
+        mutation: false,
+        plan: (input) => ({
+          command: "auth status",
+          input,
+          targets: [String(input.host)],
+          effects: [],
+        }),
+      },
+      (input, capabilities) =>
+        readIO(() =>
+          requireHostSession(capabilities).status(
             String(input.host),
             capabilities.keychainNoUi ?? true,
           ),
-        },
-      }),
-    },
-    {
-      name: "auth logout",
-      description: "Remove stored credentials for a host",
-      input: z.object({ host: z.string().min(1) }).strict(),
-      mutation: true,
-      plan: (input) => ({
-        command: "auth logout",
-        input,
-        targets: [String(input.host)],
-        effects: [
-          {
-            effect_id: "credential.remove",
-            action: "remove_credential",
-            target: String(input.host),
-            state: "planned",
-            details: {},
-          },
-          {
-            effect_id: "profile.clear_identity",
-            action: "clear_active_identity",
-            target: String(input.host),
-            state: "planned",
-            details: {},
-          },
-        ],
-      }),
-      handler: async (input, capabilities) => {
-        const profile = await requireHostSession(capabilities).logout(
-          String(input.host),
-          capabilities.keychainNoUi ?? true,
+        ).pipe(Fx.map((status) => ({ result: { status } }))),
+    ),
+    defineCommand(
+      {
+        name: "auth logout",
+        description: "Remove stored credentials for a host",
+        input: a.object({ host: a.text({ min: 1 }) }),
+        mutation: true,
+        plan: (input) => ({
+          command: "auth logout",
+          input,
+          targets: [String(input.host)],
+          effects: [
+            {
+              effect_id: "credential.remove",
+              action: "remove_credential",
+              target: String(input.host),
+              state: "planned",
+              details: {},
+            },
+            {
+              effect_id: "profile.clear_identity",
+              action: "clear_active_identity",
+              target: String(input.host),
+              state: "planned",
+              details: {},
+            },
+          ],
+        }),
+      },
+      Fx.fn("auth logout")(function* (input, capabilities) {
+        const profile = yield* commandIO(() =>
+          requireHostSession(capabilities).logout(
+            String(input.host),
+            capabilities.keychainNoUi ?? true,
+          ),
         );
         return {
           result: { profile },
@@ -497,8 +508,8 @@ export function createAuthCatalog(): CommandDefinition[] {
             },
           ],
         };
-      },
-    },
+      }),
+    ),
   ];
 }
 
@@ -510,38 +521,44 @@ export function requireHostSession(capabilities: CapabilitySet): HostAccess {
 /** Creates the minimal smoke-only catalog used to exercise the shared runtime. */
 export function createSmokeCatalog(): CommandDefinition[] {
   return [
-    {
-      name: "smoke echo",
-      description: "Echo a value back to verify the request and approval path",
-      input: z.object({ value: z.string().min(1) }).strict(),
-      mutation: true,
-      plan: (input) => ({
-        command: "smoke echo",
-        input,
-        targets: [String(input.value)],
-        effects: [
-          {
-            effect_id: "echo",
-            action: "echo",
-            target: String(input.value),
-            state: "planned",
-            details: {},
-          },
-        ],
+    defineCommand(
+      {
+        name: "smoke echo",
+        description: "Echo a value back to verify the request and approval path",
+        input: a.object({ value: a.text({ min: 1 }) }),
+        mutation: true,
+        plan: (input) => ({
+          command: "smoke echo",
+          input,
+          targets: [String(input.value)],
+          effects: [
+            {
+              effect_id: "echo",
+              action: "echo",
+              target: String(input.value),
+              state: "planned",
+              details: {},
+            },
+          ],
+        }),
+      },
+      Fx.fn("smoke echo")(function* (input, capabilities) {
+        return {
+          result: yield* commandIO(() =>
+            capabilities.gateway.smoke({ value: String(input.value) }),
+          ),
+          effects: [
+            {
+              effect_id: "echo",
+              action: "echo",
+              target: String(input.value),
+              state: "succeeded",
+              details: {},
+            },
+          ],
+        };
       }),
-      handler: async (input, capabilities) => ({
-        result: await capabilities.gateway.smoke({ value: String(input.value) }),
-        effects: [
-          {
-            effect_id: "echo",
-            action: "echo",
-            target: String(input.value),
-            state: "succeeded",
-            details: {},
-          },
-        ],
-      }),
-    },
+    ),
   ];
 }
 
@@ -551,6 +568,21 @@ export async function execute(
   catalog: CommandDefinition[],
   capabilities: CapabilitySet,
 ): Promise<CommandOutcome> {
+  return Fx.runPromise(executeCommand(invocation, catalog, capabilities));
+}
+
+/**
+ * Executes a normalized invocation in the command runtime without an intermediate Promise.
+ * @param invocation Parsed command input and approval controls.
+ * @param catalog Supported command definitions.
+ * @param capabilities Injected command services.
+ * @returns The shared command outcome and ledger.
+ */
+export const executeCommand = Fx.fn("forgejo.execute")(function* (
+  invocation: Invocation,
+  catalog: CommandDefinition[],
+  capabilities: CapabilitySet,
+): Fx.fn.Return<CommandOutcome> {
   const definition = catalog.find((entry) => entry.name === invocation.command);
   if (!definition)
     return failure(
@@ -559,15 +591,15 @@ export async function execute(
       "command.not_found",
       "Unknown command",
     );
-  const parsed = definition.input.safeParse(invocation.input);
+  const parsed = decodeCommandInput(definition.input, invocation.input);
   if (!parsed.success) {
-    const named = namedRefusal(parsed.error.issues);
+    const named = namedRefusal(parsed.issues);
     return failure(
       invocation.command,
       invocation.requestId,
       named?.code ?? "request.invalid",
       named?.message ?? "Invalid command input",
-      { issues: parsed.error.issues },
+      { issues: parsed.issues },
     );
   }
   if (capabilities.cancelled())
@@ -581,41 +613,34 @@ export async function execute(
   const executionInput = { ...parsed.data, __mode: invocation.mode };
   const planned = plan.effects;
   const mutation = definition.mutation || definition.requiresApproval?.(parsed.data) === true;
-  if (mutation && invocation.dryRun) {
-    try {
-      const preflight = definition.preflight
-        ? await definition.preflight(executionInput, capabilities)
+  if (mutation) {
+    const preview = invocation.dryRun;
+    const preflight = definition.preflight;
+    const checked =
+      preflight && (preview || definition.preflightBeforeApproval)
+        ? yield* Fx.suspend(() =>
+            preflightProgram(definition, preflight)(executionInput, capabilities),
+          ).pipe(Fx.catchDefect(Fx.fail), Fx.result)
         : undefined;
+    if (checked?._tag === "Failure")
+      return failureFromError(invocation.command, invocation.requestId, checked.failure, planned);
+    const target = checked?.success;
+    if (preview)
       return {
         schema_version: 1,
         request_id: invocation.requestId,
         command: invocation.command,
         status: "success",
-        result: redact(preflight?.result ?? {}) as Record<string, unknown>,
+        result: redact(target?.result ?? {}) as Record<string, unknown>,
         error: null,
-        context: redact({ plan_digest: digest(plan), ...preflight?.context }) as Record<
+        context: redact({ plan_digest: digest(plan), ...target?.context }) as Record<
           string,
           unknown
         >,
         effects: redact(planned) as Effect[],
-        diagnostics: preflight?.diagnostics ? bound(preflight.diagnostics) : [],
+        diagnostics: target?.diagnostics ? bound(target.diagnostics) : [],
         next_steps: [],
       };
-    } catch (error) {
-      return failureFromError(invocation.command, invocation.requestId, error, planned);
-    }
-  }
-  if (mutation) {
-    let approvalPreflight:
-      | Awaited<ReturnType<NonNullable<CommandDefinition["preflight"]>>>
-      | undefined;
-    if (definition.preflightBeforeApproval && definition.preflight) {
-      try {
-        approvalPreflight = await definition.preflight(executionInput, capabilities);
-      } catch (error) {
-        return failureFromError(invocation.command, invocation.requestId, error, planned);
-      }
-    }
     const expected = `${digest(plan)}:${Math.floor(capabilities.clock.now().getTime() / 600000)}`;
     if (invocation.approval !== expected)
       return {
@@ -627,8 +652,8 @@ export async function execute(
           {
             plan_digest: digest(plan),
             approve: `--approve ${expected}`,
-            ...(approvalPreflight?.result ? { target: approvalPreflight.result } : {}),
-            ...(approvalPreflight?.context ? { context: approvalPreflight.context } : {}),
+            ...(target?.result ? { target: target.result } : {}),
+            ...(target?.context ? { context: target.context } : {}),
           },
           planned,
         ),
@@ -637,24 +662,35 @@ export async function execute(
         next_steps: boundSteps([{ action: "approve", grant: expected }]),
       };
   }
-  try {
-    const handled = await definition.handler(executionInput, capabilities);
-    return {
+  // A caller-supplied Promise handler and a native program both feed this ledger once.
+  // Squash at the boundary so legacy thrown selector failures keep their public error details.
+  const handled = yield* Fx.suspend(() =>
+    commandProgram(definition)(executionInput, capabilities),
+  ).pipe(
+    Fx.map((value): CommandOutcome => ({
       schema_version: 1,
       request_id: invocation.requestId,
       command: invocation.command,
-      status: handled.partial_error ? "error" : "success",
-      result: redact(handled.result) as Record<string, unknown>,
-      error: handled.partial_error ? (redact(handled.partial_error) as CommandError) : null,
-      context: redact(handled.context ?? {}) as Record<string, unknown>,
-      effects: redact(handled.effects ?? []) as Effect[],
-      diagnostics: handled.diagnostics ? bound(handled.diagnostics) : [],
-      next_steps: boundSteps(handled.next_steps ?? []),
-    };
-  } catch (error) {
-    return failureFromError(invocation.command, invocation.requestId, error, planned);
-  }
-}
+      status: value.partial_error ? "error" : "success",
+      result: redact(value.result) as Record<string, unknown>,
+      error: value.partial_error ? (redact(value.partial_error) as CommandError) : null,
+      context: redact(value.context ?? {}) as Record<string, unknown>,
+      effects: redact(value.effects ?? []) as Effect[],
+      diagnostics: value.diagnostics ? bound(value.diagnostics) : [],
+      next_steps: boundSteps(value.next_steps ?? []),
+    })),
+    Fx.sandbox,
+    Fx.result,
+  );
+  return handled._tag === "Success"
+    ? handled.success
+    : failureFromError(
+        invocation.command,
+        invocation.requestId,
+        Cause.squash(handled.failure),
+        planned,
+      );
+});
 
 const requestReadLimit = 1024 * 1024;
 
@@ -676,10 +712,7 @@ export function recoverRequestId(body: string): string | null {
 
 /** Reads a recoverable identity from a parsed body, whatever else is wrong with it. */
 function recoveredRequestId(raw: unknown): string | null {
-  return raw &&
-    typeof raw === "object" &&
-    typeof (raw as { request_id?: unknown }).request_id === "string" &&
-    /^[A-Za-z0-9._:-]{1,128}$/.test((raw as { request_id: string }).request_id)
+  return raw && typeof raw === "object" && isRequestId((raw as { request_id?: unknown }).request_id)
     ? (raw as { request_id: string }).request_id
     : null;
 }
@@ -713,10 +746,10 @@ export function decodeRequest(
       "Unsupported Request schema version",
       { supported_schema_version: schemaVersion },
     );
-  const parsed = requestSchema.safeParse(raw);
+  const parsed = decodeCommandInput(requestSchema, raw);
   if (!parsed.success)
     return failure(command, recovered, "request.invalid", "Invalid Request envelope", {
-      issues: parsed.error.issues,
+      issues: parsed.issues,
     });
   return {
     command,
@@ -811,6 +844,23 @@ export async function deliverStream(
   mediaType: string,
   destination: string | undefined = undefined,
 ): Promise<Record<string, unknown>> {
+  return Fx.runPromise(deliverStreamEffect(output, body, mediaType, destination));
+}
+
+/**
+ * Places streamed content without buffering and cancels an unread body on placement failure.
+ * @param output Placement capability.
+ * @param body Source stream.
+ * @param mediaType Reported media type.
+ * @param destination Optional requested path.
+ * @returns The complete file's path, byte count and checksum.
+ */
+export const deliverStreamEffect = Fx.fn("output.deliverStream")(function* (
+  output: OutputStore,
+  body: ReadableStream<Uint8Array>,
+  mediaType: string,
+  destination: string | undefined = undefined,
+) {
   const checksum = createHash("sha256");
   let bytes = 0;
   const measured = body.pipeThrough(
@@ -824,12 +874,11 @@ export async function deliverStream(
   );
   // A store that fails before it reads anything, such as one that cannot create the directory it
   // was pointed at, would otherwise leave the Host's connection open with nobody reading it.
-  const path = await output.stream(measured, destination).catch(async (error: unknown) => {
-    await abandonBody(measured);
-    throw error;
-  });
+  const path = yield* commandIO(() => output.stream(measured, destination)).pipe(
+    Fx.tapError(() => Fx.promise(() => abandonBody(measured))),
+  );
   return { path, bytes, media_type: mediaType, sha256: checksum.digest("hex") };
-}
+});
 
 /**
  * Polls a subject until it settles or the supplied budget elapses, whichever comes first.
@@ -863,32 +912,50 @@ export async function watchUntilSettled<T>(
   poll: (attempt: number) => Promise<T>,
   settled: (value: T) => boolean,
 ): Promise<{ value: T; attempts: number }> {
-  const sleep =
-    capabilities.sleep ??
-    ((milliseconds: number) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds)));
+  return Fx.runPromise(
+    watchUntilSettledEffect(
+      capabilities,
+      options,
+      (attempt) => readIO(() => poll(attempt)),
+      settled,
+    ),
+  );
+}
+
+/**
+ * Runs the shared polling policy with an Effect poll and the invocation's injected clock/sleep.
+ * @param capabilities Environment providing time and the cancellable sleep boundary.
+ * @param options Polling and timeout bounds in seconds.
+ * @param poll A fresh read with the given attempt number.
+ * @param settled Determines whether the most recent value is terminal.
+ * @returns The final observation and number of attempts.
+ */
+export const watchUntilSettledEffect = Fx.fn("watchUntilSettled")(function* <T>(
+  capabilities: CapabilitySet,
+  options: { watch: boolean; interval: number; timeout: number },
+  poll: (attempt: number) => Fx.Effect<T, unknown>,
+  settled: (value: T) => boolean,
+) {
+  const sleep = capabilities.sleep;
   const started = capabilities.clock.now().getTime();
   const timeout = options.timeout * 1000;
   const interval = Math.max(options.interval, 1) * 1000;
   let attempts = 0;
   while (true) {
     attempts += 1;
-    let outcome: { value: T } | { error: unknown };
-    try {
-      outcome = { value: await poll(attempts) };
-    } catch (error) {
-      outcome = { error };
-    }
-    if ("error" in outcome && attempts === 1) throw outcome.error;
-    const done = "value" in outcome && settled(outcome.value);
+    const outcome = yield* Fx.result(poll(attempts));
+    if (outcome._tag === "Failure" && attempts === 1) return yield* Fx.fail(outcome.failure);
+    const done = outcome._tag === "Success" && settled(outcome.success);
     const elapsed = capabilities.clock.now().getTime() - started;
     if (options.watch && !done && elapsed < timeout) {
-      await sleep(Math.min(interval, timeout - elapsed));
+      const wait = Math.min(interval, timeout - elapsed);
+      yield* sleep ? readIO(() => sleep(wait)) : Fx.sleep(wait);
       continue;
     }
-    if ("error" in outcome) throw outcome.error;
-    return { value: outcome.value, attempts };
+    if (outcome._tag === "Failure") return yield* Fx.fail(outcome.failure);
+    return { value: outcome.success, attempts };
   }
-}
+});
 
 /** Compares selected signatures and reports whether an advertised contract remains compatible. */
 export function compareManifest(

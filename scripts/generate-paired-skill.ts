@@ -1,4 +1,5 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { BunRuntime, BunServices } from "@effect/platform-bun";
+import { Console, Effect, FileSystem, Path, Stdio } from "effect";
 import { createCommandCatalog } from "../packages/forgejo/src/catalog";
 import {
   createPairedCommandReferences,
@@ -9,27 +10,37 @@ import {
 import { schemaVersion } from "../packages/forgejo/src/runtime";
 import { cliVersion } from "../packages/forgejo-cli/src/version";
 
-const templatePath = new URL("../skills/forgejo/SKILL.template.md", import.meta.url);
-const outputPath = new URL("../skills/forgejo/SKILL.md", import.meta.url);
-const referenceMarker = "<!-- GENERATED_COMMAND_REFERENCE -->";
-const versionMarker = "<!-- GENERATED_VERSION_SUPPORT -->";
-const bunxMarker = "<!-- GENERATED_BUNX_COMMAND -->";
-const catalog = createCommandCatalog();
+const generate = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const stdio = yield* Stdio.Stdio;
+  const args = yield* stdio.args;
+  const templatePath = path.resolve(import.meta.dir, "../skills/forgejo/SKILL.template.md");
+  const outputPath = path.resolve(import.meta.dir, "../skills/forgejo/SKILL.md");
+  const referenceMarker = "<!-- GENERATED_COMMAND_REFERENCE -->";
+  const versionMarker = "<!-- GENERATED_VERSION_SUPPORT -->";
+  const bunxMarker = "<!-- GENERATED_BUNX_COMMAND -->";
+  const catalog = createCommandCatalog();
 
-const template = await readFile(templatePath, "utf8");
-for (const marker of [referenceMarker, versionMarker, bunxMarker])
-  if (!template.includes(marker)) throw new Error(`paired_skill.template_marker_missing:${marker}`);
-const output = template
-  .replace(versionMarker, renderPairedVersionSupport(cliVersion, schemaVersion))
-  .replace(bunxMarker, renderPairedBunxCommand(cliVersion))
-  .replace(referenceMarker, renderPairedCommandReference(catalog));
-const existing = await readFile(outputPath, "utf8").catch(() => undefined);
-if (process.argv.includes("--check")) {
-  if (existing !== output) throw new Error("paired_skill.generated_artifact_out_of_date");
-} else if (existing !== output) {
-  await writeFile(outputPath, output, "utf8");
-}
+  const template = yield* fs.readFileString(templatePath);
+  for (const marker of [referenceMarker, versionMarker, bunxMarker])
+    if (!template.includes(marker))
+      return yield* Effect.fail(new Error(`paired_skill.template_marker_missing:${marker}`));
+  const output = template
+    .replace(versionMarker, renderPairedVersionSupport(cliVersion, schemaVersion))
+    .replace(bunxMarker, renderPairedBunxCommand(cliVersion))
+    .replace(referenceMarker, renderPairedCommandReference(catalog));
+  const existing = yield* fs.readFileString(outputPath).pipe(Effect.orElseSucceed(() => undefined));
+  if (args.includes("--check")) {
+    if (existing !== output)
+      return yield* Effect.fail(new Error("paired_skill.generated_artifact_out_of_date"));
+  } else if (existing !== output) {
+    yield* fs.writeFileString(outputPath, output);
+  }
 
-console.log(
-  `Paired skill pins forgejo v${cliVersion} with ${createPairedCommandReferences(catalog).length} command references.`,
-);
+  yield* Console.log(
+    `Paired skill pins forgejo v${cliVersion} with ${createPairedCommandReferences(catalog).length} command references.`,
+  );
+});
+
+BunRuntime.runMain(generate.pipe(Effect.provide(BunServices.layer)));

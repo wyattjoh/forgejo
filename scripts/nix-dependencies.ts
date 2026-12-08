@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { BunRuntime, BunServices } from "@effect/platform-bun";
+import { Effect, FileSystem, Stdio, Stream } from "effect";
 
 type Dependencies = Record<string, string>;
 type Metadata = {
@@ -113,12 +115,22 @@ export function nixDependencies(source: string) {
 }
 
 if (import.meta.main) {
-  const manifest = `${JSON.stringify(nixDependencies(await Bun.file("bun.lock").text()), null, 2)}\n`;
-  if (process.argv.includes("--check")) {
-    if (manifest !== (await Bun.file("nix/dependencies.json").text())) {
-      throw new Error("Nix dependency manifest is stale; run bun run generate:nix");
+  const generate = Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const stdio = yield* Stdio.Stdio;
+    const args = yield* stdio.args;
+    const source = yield* fs.readFileString("bun.lock");
+    const manifest = `${JSON.stringify(nixDependencies(source), null, 2)}\n`;
+    if (args.includes("--check")) {
+      const existing = yield* fs.readFileString("nix/dependencies.json");
+      if (manifest !== existing)
+        return yield* Effect.fail(
+          new Error("Nix dependency manifest is stale; run bun run generate:nix"),
+        );
+    } else {
+      yield* Stream.run(Stream.make(manifest), stdio.stdout());
     }
-  } else {
-    process.stdout.write(manifest);
-  }
+  });
+
+  BunRuntime.runMain(generate.pipe(Effect.provide(BunServices.layer)));
 }

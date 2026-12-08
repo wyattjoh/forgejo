@@ -1,3 +1,6 @@
+import { Effect } from "effect";
+import { commandIO } from "./effect-read";
+
 /** Filesystem operations available to runtime adapters. */
 export type FileSystem = {
   read(path: string): Promise<Uint8Array>;
@@ -15,7 +18,12 @@ export type ProcessRunner = {
       stdin: Uint8Array | undefined;
       environment: Record<string, string> | undefined;
     },
-  ): Promise<{ exit_code: number; stdout: string; stderr: string }>;
+  ): Promise<{
+    exit_code: number;
+    stdout: string;
+    stderr: string;
+    signal?: string | number | null;
+  }>;
 };
 /** Credential seam that intentionally exposes no listing primitive. */
 export type CredentialStore = {
@@ -63,25 +71,28 @@ export type OutputFileSystem = {
  * @returns An Output store over that filesystem.
  */
 export function createOutputStore(filesystem: OutputFileSystem): OutputStore {
-  const resolve = async (destination: string | undefined): Promise<string> => {
-    const path = destination ?? (await filesystem.temporaryFile());
+  const resolve = Effect.fnUntraced(function* (destination: string | undefined) {
+    const path = destination ?? (yield* commandIO(() => filesystem.temporaryFile()));
     const separator = path.lastIndexOf("/");
-    if (separator > 0) await filesystem.makeDirectory(path.slice(0, separator));
+    if (separator > 0) yield* commandIO(() => filesystem.makeDirectory(path.slice(0, separator)));
     return path;
-  };
+  });
   return {
-    write: async (bytes, destination) => {
-      const path = await resolve(destination);
-      await filesystem.write(path, bytes);
-      return path;
-    },
-    stream: async (body, destination) => {
-      const path = await resolve(destination);
-      await filesystem.writeStream(path, body);
-      return path;
-    },
+    write: (bytes, destination) =>
+      Effect.runPromise(
+        resolve(destination).pipe(
+          Effect.tap((path) => commandIO(() => filesystem.write(path, bytes))),
+        ),
+      ),
+    stream: (body, destination) =>
+      Effect.runPromise(
+        resolve(destination).pipe(
+          Effect.tap((path) => commandIO(() => filesystem.writeStream(path, body))),
+        ),
+      ),
   };
 }
+
 /**
  * Abandons the rest of a body that will not be read, never failing for it.
  *
@@ -120,36 +131,44 @@ export function createFileOutputFileSystem(primitives: {
   temporaryRoot(): string;
   uniqueSuffix(): string;
 }): OutputFileSystem {
+  // Streamed content lands beside its destination and is renamed once it is whole, so an
+  // interrupted download leaves nothing at the path a caller was told to read rather than a
+  // truncated archive that reports as complete. The temporary file is a sibling because a
+  // rename is only atomic, and only succeeds at all, within one filesystem.
+  const writeStream = Effect.fn("output.writeStream")(function* (
+    path: string,
+    body: ReadableStream<Uint8Array>,
+  ) {
+    const temporary = `${path}.${primitives.uniqueSuffix()}.part`;
+    const handle = yield* commandIO(() => primitives.open(temporary, "wx", 0o600));
+    yield* Effect.gen(function* () {
+      const iterator = body[Symbol.asyncIterator]();
+      while (true) {
+        const chunk = yield* commandIO(() => iterator.next());
+        if (chunk.done) break;
+        yield* Effect.gen(function* () {
+          const { bytesWritten } = yield* commandIO(() => handle.write(chunk.value));
+          if (bytesWritten !== chunk.value.byteLength)
+            return yield* Effect.fail(new Error("output.write_incomplete"));
+        }).pipe(Effect.tapError(() => Effect.ignore(commandIO(async () => iterator.return?.()))));
+      }
+      yield* commandIO(() => handle.close());
+      yield* commandIO(() => primitives.rename(temporary, path));
+    }).pipe(
+      Effect.catchDefect(Effect.fail),
+      Effect.tapError(() =>
+        Effect.gen(function* () {
+          // Failure to write, close, or rename must not leave a partial file or mask the original error.
+          yield* Effect.ignore(commandIO(() => handle.close()));
+          yield* Effect.ignore(commandIO(() => primitives.remove(temporary, { force: true })));
+        }),
+      ),
+    );
+  });
   return {
     makeDirectory: async (path) => void (await primitives.makeDirectory(path, { recursive: true })),
     write: (path, bytes) => primitives.writeFile(path, bytes, { mode: 0o600 }),
-    // Streamed content lands beside its destination and is renamed once it is whole, so an
-    // interrupted download leaves nothing at the path a caller was told to read rather than a
-    // truncated archive that reports as complete. The temporary file is a sibling because a
-    // rename is only atomic, and only succeeds at all, within one filesystem.
-    writeStream: async (path, body) => {
-      const temporary = `${path}.${primitives.uniqueSuffix()}.part`;
-      const handle = await primitives.open(temporary, "wx", 0o600);
-      try {
-        for await (const chunk of body) {
-          const { bytesWritten } = await handle.write(chunk);
-          // The contract this store publishes is all the bytes or none, so a short write is a
-          // failure rather than a file whose reported checksum describes bytes it does not hold.
-          if (bytesWritten !== chunk.byteLength) throw new Error("output.write_incomplete");
-        }
-        await handle.close();
-        await primitives.rename(temporary, path);
-      } catch (error) {
-        // Closing and renaming are inside the same attempt as the write, so a failure at either
-        // takes the temporary file with it instead of leaving one in the caller's download
-        // directory. Cleanup must not replace the reason the delivery failed, which is the only
-        // thing a caller can act on, so neither step may throw over it, and closing a handle that
-        // already closed is one of the things being swallowed here.
-        await abandon(handle.close());
-        await abandon(primitives.remove(temporary, { force: true }));
-        throw error;
-      }
-    },
+    writeStream: (path, body) => Effect.runPromise(writeStream(path, body)),
     temporaryFile: async () =>
       `${await primitives.makeTemporaryDirectory(`${primitives.temporaryRoot()}/forgejo-output-`)}/output`,
   };
@@ -159,13 +178,6 @@ export type FileWriteHandle = {
   write(chunk: Uint8Array): Promise<{ bytesWritten: number }>;
   close(): Promise<void>;
 };
-async function abandon(work: Promise<unknown>): Promise<void> {
-  try {
-    await work;
-  } catch {
-    return;
-  }
-}
 /** Deterministic in-memory filesystem adapter for foundation tests. */
 export function memoryFileSystem(initial: Record<string, Uint8Array> = {}): FileSystem {
   const files = new Map(Object.entries(initial));

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { Effect, Result, Schema } from "effect";
 import { createRemoteJWKSet, customFetch, errors, jwtVerify, type JWTPayload } from "jose";
 import type { ActiveIdentity, FetchAdapter } from "@wyattjoh/forgejo";
 import { AuthFailure, type AuthenticatedUser, type McpAuth } from "./auth";
@@ -26,6 +27,36 @@ const tokenExchange = "urn:ietf:params:oauth:grant-type:token-exchange";
 const accessTokenType = "urn:ietf:params:oauth:token-type:access_token";
 // Forgejo exchange policies cap issued tokens at five minutes; anything longer is not the contract.
 const maxExchangedLifetime = 300;
+const nonempty = Schema.String.check(Schema.isNonEmpty());
+const tokenReply = Schema.Struct({
+  access_token: nonempty,
+  token_type: Schema.String.check(Schema.makeFilter((value) => value.toLowerCase() === "bearer")),
+  issued_token_type: Schema.Literal(accessTokenType),
+  expires_in: Schema.Finite.check(
+    Schema.isGreaterThan(0),
+    Schema.isLessThanOrEqualTo(maxExchangedLifetime),
+  ),
+});
+const decodeExchangeError = Schema.decodeUnknownResult(
+  Schema.Struct({
+    error: Schema.String,
+    // A reason only matters for invalid_request. Ignore other reason shapes for other codes.
+    error_reason: Schema.optionalKey(Schema.Unknown),
+  }),
+);
+const retryAfterSeconds = Schema.is(Schema.String.check(Schema.isPattern(/^\d{1,6}$/)));
+const identityReply = Schema.Struct({
+  id: Schema.Union([
+    // Preserve the API's integer IDs and the legacy decimal string representation.
+    Schema.Finite.check(
+      Schema.makeFilter(Number.isInteger),
+      Schema.isGreaterThanOrEqualTo(0),
+      Schema.isLessThan(1e21),
+    ),
+    Schema.String.check(Schema.isPattern(/^\d+$/)),
+  ]),
+  login: nonempty,
+});
 const cacheMargin = 30_000;
 const clockTolerance = 30;
 const exchangesPerMinute = 60;
@@ -187,28 +218,39 @@ export class ClerkAuth implements McpAuth {
     }
   }
 
-  async authenticate(request: Request, options: { write: boolean }): Promise<AuthenticatedUser> {
+  authenticate(request: Request, options: { write: boolean }): Promise<AuthenticatedUser> {
+    return Effect.runPromise(this.authenticateRequest(request, options));
+  }
+
+  private readonly authenticateRequest = Effect.fn("forgejo-mcp.authenticate")(function* (
+    this: ClerkAuth,
+    request: Request,
+    options: { write: boolean },
+  ) {
     const header = request.headers.get("authorization");
-    if (!header) throw new AuthFailure("unauthenticated");
+    if (!header) return yield* Effect.fail(new AuthFailure("unauthenticated"));
     const match = header.match(/^Bearer ([A-Za-z0-9._~+/-]+=*)$/i);
     // A malformed header is treated like a missing token (RFC 6750 §3.1: no error code).
-    if (!match) throw new AuthFailure("unauthenticated");
-    const verified = await this.verify(match[1]!);
-    if (!verified.scopes.includes(readScope))
-      throw new AuthFailure("insufficient_scope", {
-        scopes: this.union(verified.scopes, [readScope]),
-      });
+    if (!match) return yield* Effect.fail(new AuthFailure("unauthenticated"));
+    const verified = yield* this.verify(match[1]!);
     const requested: McpScope[] = options.write ? [readScope, writeScope] : [readScope];
-    if (options.write && !verified.scopes.includes(writeScope))
-      throw new AuthFailure("insufficient_scope", {
-        scopes: this.union(verified.scopes, requested),
-      });
-    const exchanged = await this.exchanged(verified, requested);
+    if (
+      !verified.scopes.includes(readScope) ||
+      (options.write && !verified.scopes.includes(writeScope))
+    ) {
+      const needed = verified.scopes.includes(readScope) ? requested : [readScope];
+      return yield* Effect.fail(
+        new AuthFailure("insufficient_scope", {
+          scopes: this.union(verified.scopes, needed),
+        }),
+      );
+    }
+    const exchanged = yield* this.exchanged(verified, requested);
     if (
       this.config.allowedUsers.length &&
       !this.config.allowedUsers.includes(exchanged.identity.login)
     )
-      throw new AuthFailure("forbidden");
+      return yield* Effect.fail(new AuthFailure("forbidden"));
     return {
       subject: verified.subject,
       clientId: verified.clientId,
@@ -216,7 +258,7 @@ export class ClerkAuth implements McpAuth {
       identity: exchanged.identity,
       forgejoToken: exchanged.token,
     };
-  }
+  });
 
   // Granted scopes first, then the missing ones, so re-authorization keeps existing access
   // (including non-Forgejo scopes such as offline_access).
@@ -224,24 +266,27 @@ export class ClerkAuth implements McpAuth {
     return [...granted, ...required.filter((scope) => !granted.includes(scope))];
   }
 
-  private async verify(token: string): Promise<Verified> {
-    let payload: JWTPayload;
-    try {
-      ({ payload } = await jwtVerify(token, this.jwks, {
-        issuer: this.config.clerkFrontendApi,
-        audience: this.resource,
-        typ: "at+jwt",
-        algorithms: ["RS256"],
-        requiredClaims: ["exp", "iat", "sub"],
-        clockTolerance,
-        currentDate: new Date(this.now()),
-      }));
-    } catch (error) {
-      if (error instanceof errors.JOSEError && tokenErrors.has(error.code))
-        throw new AuthFailure("invalid_token");
+  private readonly verify = Effect.fn("forgejo-mcp.verify")(function* (
+    this: ClerkAuth,
+    token: string,
+  ) {
+    const { payload } = yield* Effect.tryPromise({
+      try: () =>
+        jwtVerify(token, this.jwks, {
+          issuer: this.config.clerkFrontendApi,
+          audience: this.resource,
+          typ: "at+jwt",
+          algorithms: ["RS256"],
+          requiredClaims: ["exp", "iat", "sub"],
+          clockTolerance,
+          currentDate: new Date(this.now()),
+        }),
       // Clerk's JWKS could not be fetched or used; the token may be fine, so retry like Forgejo.
-      throw new AuthFailure("retryable_outage", { retryAfter: outageRetryAfter });
-    }
+      catch: (error) =>
+        error instanceof errors.JOSEError && tokenErrors.has(error.code)
+          ? new AuthFailure("invalid_token")
+          : new AuthFailure("retryable_outage", { retryAfter: outageRetryAfter }),
+    });
     // jose's tolerance covers nbf but also stretches exp and never checks a future iat,
     // so match Forgejo: iat may lie clockTolerance ahead, exp gets no leeway.
     const now = this.now() / 1000;
@@ -255,7 +300,7 @@ export class ClerkAuth implements McpAuth {
       !clientId ||
       typeof payload.scope !== "string"
     )
-      throw new AuthFailure("invalid_token");
+      return yield* Effect.fail(new AuthFailure("invalid_token"));
     return {
       token,
       payload,
@@ -263,27 +308,39 @@ export class ClerkAuth implements McpAuth {
       clientId,
       scopes: payload.scope.split(" ").filter(Boolean),
     };
-  }
+  });
 
-  private async exchanged(verified: Verified, requested: McpScope[]): Promise<Exchanged> {
+  private readonly exchanged = Effect.fn("forgejo-mcp.exchanged")(function* (
+    this: ClerkAuth,
+    verified: Verified,
+    requested: McpScope[],
+  ) {
     const key = `${createHash("sha256").update(verified.token).digest("base64url")}:${requested.join(" ")}`;
     const now = this.now();
     const cached = this.cache.get(key);
     if (cached && cached.expires > now) return cached;
     let pending = this.pending.get(key);
     if (!pending) {
-      pending = this.exchange(verified, requested);
+      // A single exchange is shared by concurrent requests with the same token and scope.
+      // It is bounded by its own I/O deadlines, not the first HTTP caller's lifetime.
+      pending = Effect.runPromise(this.exchange(verified, requested));
       this.pending.set(key, pending);
     }
-    try {
-      const exchanged = await pending;
-      this.prune(now);
-      if (exchanged.expires > this.now()) this.cache.set(key, exchanged);
-      return exchanged;
-    } finally {
-      if (this.pending.get(key) === pending) this.pending.delete(key);
-    }
-  }
+    const shared = pending;
+    return yield* Effect.tryPromise({ try: () => shared, catch: oauthFailure }).pipe(
+      Effect.tap((exchanged) =>
+        Effect.sync(() => {
+          this.prune(now);
+          if (exchanged.expires > this.now()) this.cache.set(key, exchanged);
+        }),
+      ),
+      Effect.ensuring(
+        Effect.sync(() => {
+          if (this.pending.get(key) === shared) this.pending.delete(key);
+        }),
+      ),
+    );
+  });
 
   private prune(now: number): void {
     if (this.cache.size > 1_000)
@@ -307,43 +364,43 @@ export class ClerkAuth implements McpAuth {
     if (state.count > exchangesPerMinute) throw new AuthFailure("rate_limited");
   }
 
-  private async exchange(verified: Verified, requested: McpScope[]): Promise<Exchanged> {
-    this.limitExchanges(verified.subject);
+  private readonly exchange = Effect.fn("forgejo-mcp.exchange")(function* (
+    this: ClerkAuth,
+    verified: Verified,
+    requested: McpScope[],
+  ) {
+    yield* Effect.try({ try: () => this.limitExchanges(verified.subject), catch: oauthFailure });
     const credentials = Buffer.from(
       `${formEncode(this.config.forgejoExchangeClientId)}:${formEncode(this.config.forgejoExchangeClientSecret)}`,
     ).toString("base64");
-    let response: Response;
-    try {
-      response = await this.fetchAdapter(`${this.config.forgejoHost}/login/oauth/access_token`, {
-        method: "POST",
-        headers: {
-          Authorization: `Basic ${credentials}`,
-          "Content-Type": "application/x-www-form-urlencoded",
-          Accept: "application/json",
-        },
-        redirect: "error",
-        signal: AbortSignal.timeout(15_000),
-        body: new URLSearchParams({
-          grant_type: tokenExchange,
-          auth_source: this.config.forgejoExchangeSource,
-          subject_token: verified.token,
-          subject_token_type: accessTokenType,
-          requested_token_type: accessTokenType,
-          resource: `${this.config.forgejoHost}/`,
-          scope: requested.flatMap((scope) => forgejoScopes[scope]).join(" "),
-        }),
-      });
-    } catch {
-      throw new AuthFailure("server_error");
-    }
-    const body = (await boundedJson(response)) as Record<string, unknown> | undefined;
+    const response = yield* this.forgejoRequest("/login/oauth/access_token", {
+      method: "POST",
+      headers: {
+        Authorization: `Basic ${credentials}`,
+        "Content-Type": "application/x-www-form-urlencoded",
+        Accept: "application/json",
+      },
+      body: new URLSearchParams({
+        grant_type: tokenExchange,
+        auth_source: this.config.forgejoExchangeSource,
+        subject_token: verified.token,
+        subject_token_type: accessTokenType,
+        requested_token_type: accessTokenType,
+        resource: `${this.config.forgejoHost}/`,
+        scope: requested.flatMap((scope) => forgejoScopes[scope]).join(" "),
+      }),
+    });
+    const json = yield* readOAuthJson(response);
     if (!response.ok) {
+      const body = Result.getOrUndefined(decodeExchangeError(json));
       // Forgejo, or its issuer or authentication source, is down; nothing the client holds is wrong.
       if (response.status >= 500 || body?.error === "temporarily_unavailable") {
         const retryAfter = response.headers.get("retry-after");
-        throw new AuthFailure("retryable_outage", {
-          retryAfter: retryAfter && /^\d{1,6}$/.test(retryAfter) ? retryAfter : undefined,
-        });
+        return yield* Effect.fail(
+          new AuthFailure("retryable_outage", {
+            retryAfter: retryAfterSeconds(retryAfter) ? retryAfter : undefined,
+          }),
+        );
       }
       // RFC 8693 §2.2.2 subject-token failures; error_reason, never error_description, says why.
       if (body?.error === "invalid_request") {
@@ -352,63 +409,71 @@ export class ClerkAuth implements McpAuth {
           body.error_reason === "subject_token_invalid" ||
           body.error_reason === "subject_token_expiring"
         )
-          throw new AuthFailure("invalid_token");
+          return yield* Effect.fail(new AuthFailure("invalid_token"));
         // No active Forgejo user is linked to the subject; re-authorizing with Clerk cannot fix that.
-        if (body.error_reason === "subject_not_linked") throw new AuthFailure("forbidden");
+        if (body.error_reason === "subject_not_linked")
+          return yield* Effect.fail(new AuthFailure("forbidden"));
       }
       if (body?.error === "invalid_scope")
-        throw new AuthFailure("insufficient_scope", {
-          scopes: this.union(verified.scopes, requested),
-        });
-      throw new AuthFailure("server_error");
+        return yield* Effect.fail(
+          new AuthFailure("insufficient_scope", {
+            scopes: this.union(verified.scopes, requested),
+          }),
+        );
+      return yield* Effect.fail(new AuthFailure("server_error"));
     }
-    const expiresIn = body?.expires_in;
-    if (
-      !body ||
-      typeof body.access_token !== "string" ||
-      !body.access_token ||
-      typeof body.token_type !== "string" ||
-      body.token_type.toLowerCase() !== "bearer" ||
-      body.issued_token_type !== accessTokenType ||
-      typeof expiresIn !== "number" ||
-      !Number.isFinite(expiresIn) ||
-      expiresIn <= 0 ||
-      expiresIn > maxExchangedLifetime
-    )
-      throw new AuthFailure("server_error");
-    const identity = await this.identity(body.access_token);
+    const body = yield* Schema.decodeUnknownEffect(tokenReply)(json).pipe(
+      Effect.mapError(oauthFailure),
+    );
+    const identity = yield* this.identity(body.access_token);
     const subjectExpiry = (verified.payload.exp ?? 0) * 1000;
     return {
       token: body.access_token,
       identity,
-      expires: Math.min(this.now() + expiresIn * 1000, subjectExpiry) - cacheMargin,
+      expires: Math.min(this.now() + body.expires_in * 1000, subjectExpiry) - cacheMargin,
     };
-  }
+  });
 
-  private async identity(token: string): Promise<ActiveIdentity> {
-    let response: Response;
-    try {
-      response = await this.fetchAdapter(`${this.config.forgejoHost}/api/v1/user`, {
-        headers: { Authorization: `Bearer ${token}` },
-        redirect: "error",
-        signal: AbortSignal.timeout(15_000),
-      });
-    } catch {
-      throw new AuthFailure("server_error");
-    }
-    if (response.status === 401 || response.status === 403) {
-      await response.body?.cancel();
+  private readonly identity = Effect.fn("forgejo-mcp.identity")(function* (
+    this: ClerkAuth,
+    token: string,
+  ) {
+    const response = yield* this.forgejoRequest("/api/v1/user", {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!response.ok) {
+      yield* Effect.tryPromise({ try: async () => response.body?.cancel(), catch: oauthFailure });
       // The exchange succeeded but the account cannot use the API (disabled since, for example).
-      throw new AuthFailure("forbidden");
+      return yield* Effect.fail(
+        new AuthFailure(
+          response.status === 401 || response.status === 403 ? "forbidden" : "server_error",
+        ),
+      );
     }
-    const user = response.ok
-      ? ((await boundedJson(response)) as { id: unknown; login: unknown } | undefined)
-      : (await response.body?.cancel(), undefined);
-    if (!user || !/^\d+$/.test(String(user.id)) || typeof user.login !== "string" || !user.login)
-      throw new AuthFailure("server_error");
+    const json = yield* readOAuthJson(response);
+    const user = yield* Schema.decodeUnknownEffect(identityReply)(json).pipe(
+      Effect.mapError(oauthFailure),
+    );
     return { id: String(user.id), login: user.login };
+  });
+
+  private forgejoRequest(path: string, init: RequestInit) {
+    return Effect.tryPromise({
+      try: (signal) =>
+        this.fetchAdapter(`${this.config.forgejoHost}${path}`, {
+          ...init,
+          redirect: "error",
+          signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+        }),
+      catch: oauthFailure,
+    });
   }
 }
+
+const oauthFailure = (error: unknown) =>
+  error instanceof AuthFailure ? error : new AuthFailure("server_error");
+const readOAuthJson = (response: Response) =>
+  Effect.tryPromise({ try: () => boundedJson(response), catch: oauthFailure });
 
 async function boundedJson(response: Response): Promise<unknown> {
   const reader = response.body?.getReader();

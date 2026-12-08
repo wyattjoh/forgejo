@@ -275,21 +275,17 @@ Reconcile against the ledger, and read these two states exactly:
 - `planned` on a failed command means this client has no evidence the request
   left it. A failure before the send, including one from a read the command made
   first, lands here.
-- `unknown` means the Host answered, or began answering, and this client cannot
-  say what came of the request. **Never retry an `unknown` effect.** Read the
-  Host's own state first, with `pr view`, `run list`, or `api` against the same
-  resource.
+- `unknown` means transmission cannot be ruled out and the client cannot
+  say what came of the request. **Never retry an `unknown` effect without
+  checking remote state.** Read it with `pr view`, `run list`, or `api` against
+  the same resource. A raw write answered with an advertised 5xx reports
+  `api.write_unknown` and the HTTP status, with no automatic retry.
 
 An `unknown` carries why it is unknown in its `details`: `transmitted: true`
-when the mutation was sent and the failure came after, `scheduled: true` for a
-merge the Host accepted and will run later.
-
-**One residual gap.** The evidence is the Host's answer, so a connection that
-dies after the request was written but before any answer arrives cannot be told
-apart from one that never connected. Both report `planned` under a `*.network`
-code. For a non-idempotent mutation, `workflow run` above all, confirm against
-the Host with `run list` or the matching read before retrying a `planned` effect
-that failed that way.
+when the mutation may have been sent, `scheduled: true` for a merge the Host
+accepted and will run later. If a push after `repo create` loses confirmation,
+`git.push_unknown` retains the earlier successful effects and offers no replay
+command. Inspect the remote refs before deciding how to proceed.
 
 Exit codes are `0` for success, `2` for `argv.invalid` and `request.invalid`, and
 `1` for everything else including a partial outcome. Read the outcome, not the

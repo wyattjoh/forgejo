@@ -1,18 +1,17 @@
 import type { CommandOutcome, ForgejoClient } from "@wyattjoh/forgejo";
 import type { CallToolResult } from "@modelcontextprotocol/server";
-import { z } from "zod";
+import { Effect } from "effect";
+import type { z } from "zod";
+import { authored as a, repositorySelector } from "@wyattjoh/forgejo/internal/authored-input";
 
-export const selector = z
-  .string()
-  .regex(/^[^/\s]+\/[^/\s]+$/)
-  .describe("Repository as owner/name");
-const ref = z
-  .string()
-  .min(1)
+/** The repository selector shared by MCP exploration and watches. */
+export const selector = repositorySelector.describe("Repository as owner/name");
+const ref = a
+  .text({ min: 1 })
   .optional()
   .describe("Branch, tag, or commit SHA; defaults to the repository's default branch");
-const page = z.number().int().positive().max(1000).default(1);
-const limit = z.number().int().positive().max(100).default(30);
+const page = a.number({ integer: true, positive: true, max: 1000 }).default(1);
+const limit = a.number({ integer: true, positive: true, max: 100 }).default(30);
 /** Lines and bytes one repo_file call returns, so a large file is read in ranges. */
 const fileLineLimit = 2000;
 const fileByteLimit = 256 * 1024;
@@ -25,7 +24,7 @@ export type ExploreTool = {
   command: string;
   description: string;
   schema: z.ZodObject;
-  run(client: ForgejoClient, input: Input): Promise<CommandOutcome>;
+  run(client: ForgejoClient, input: Input): Effect.Effect<CommandOutcome, unknown>;
 };
 
 /**
@@ -38,10 +37,10 @@ export function exploreTools(): ExploreTool[] {
       name: "repo_branches",
       command: "repo branches",
       description: "List a repository's branches and their head commits",
-      schema: z.object({ repo: selector, page, limit }).strict(),
-      run: async (client, input) => {
+      schema: a.object({ repo: selector, page, limit }),
+      run: Effect.fnUntraced(function* (client: ForgejoClient, input: Input) {
         const repo = String(input.repo);
-        const answer = await get(
+        const answer = yield* getEffect(
           client,
           "repo branches",
           `${repoPath(repo)}/branches?${paging(input)}`,
@@ -61,16 +60,20 @@ export function exploreTools(): ExploreTool[] {
             limit: input.limit,
           },
         );
-      },
+      }, Effect.catchDefect(Effect.fail)),
     },
     {
       name: "repo_tags",
       command: "repo tags",
       description: "List a repository's tags and the commits they point at",
-      schema: z.object({ repo: selector, page, limit }).strict(),
-      run: async (client, input) => {
+      schema: a.object({ repo: selector, page, limit }),
+      run: Effect.fnUntraced(function* (client: ForgejoClient, input: Input) {
         const repo = String(input.repo);
-        const answer = await get(client, "repo tags", `${repoPath(repo)}/tags?${paging(input)}`);
+        const answer = yield* getEffect(
+          client,
+          "repo tags",
+          `${repoPath(repo)}/tags?${paging(input)}`,
+        );
         if (answer.outcome.status === "error") return answer.outcome;
         return success(
           "repo tags",
@@ -86,24 +89,22 @@ export function exploreTools(): ExploreTool[] {
             limit: input.limit,
           },
         );
-      },
+      }, Effect.catchDefect(Effect.fail)),
     },
     {
       name: "repo_ls",
       command: "repo ls",
       description: "List the entries of one directory in a repository at a ref",
-      schema: z
-        .object({
-          repo: selector,
-          path: z.string().default("").describe("Directory path; empty for the repository root"),
-          ref,
-        })
-        .strict(),
-      run: async (client, input) => {
+      schema: a.object({
+        repo: selector,
+        path: a.text().default("").describe("Directory path; empty for the repository root"),
+        ref,
+      }),
+      run: Effect.fnUntraced(function* (client: ForgejoClient, input: Input) {
         const repo = String(input.repo);
         const path = normalizePath(String(input.path));
         if (path === undefined) return invalidPath("repo ls", input.path);
-        const answer = await get(client, "repo ls", contentsPath(repo, path, input.ref));
+        const answer = yield* getEffect(client, "repo ls", contentsPath(repo, path, input.ref));
         if (answer.outcome.status === "error") return answer.outcome;
         if (!Array.isArray(answer.body))
           return failure(
@@ -117,33 +118,31 @@ export function exploreTools(): ExploreTool[] {
           path,
           entries: answer.body.map(entry),
         });
-      },
+      }, Effect.catchDefect(Effect.fail)),
     },
     {
       name: "repo_tree",
       command: "repo tree",
       description: "List every file beneath a directory of a repository at a ref, recursively",
-      schema: z
-        .object({
-          repo: selector,
-          path: z.string().default("").describe("Directory to list beneath; empty for the root"),
-          ref,
-          page,
-          limit: z.number().int().positive().max(1000).default(1000),
-        })
-        .strict(),
-      run: async (client, input) => {
+      schema: a.object({
+        repo: selector,
+        path: a.text().default("").describe("Directory to list beneath; empty for the root"),
+        ref,
+        page,
+        limit: a.number({ integer: true, positive: true, max: 1000 }).default(1000),
+      }),
+      run: Effect.fnUntraced(function* (client: ForgejoClient, input: Input) {
         const repo = String(input.repo);
         const path = normalizePath(String(input.path));
         if (path === undefined) return invalidPath("repo tree", input.path);
-        const resolved = await treeSha(client, repo, path, input.ref);
+        const resolved = yield* treeSha(client, repo, path, input.ref);
         if ("status" in resolved) return resolved;
         const query = new URLSearchParams({
           recursive: "true",
           page: String(input.page),
           per_page: String(input.limit),
         });
-        const answer = await get(
+        const answer = yield* getEffect(
           client,
           "repo tree",
           `${repoPath(repo)}/git/trees/${encodeURIComponent(resolved.sha)}?${query}`,
@@ -164,32 +163,26 @@ export function exploreTools(): ExploreTool[] {
           total_count: total,
           has_more: Number(input.page) * Number(input.limit) < total,
         });
-      },
+      }, Effect.catchDefect(Effect.fail)),
     },
     {
       name: "repo_file",
       command: "repo file",
       description: `Read one file in a repository at a ref as UTF-8 text, at most ${fileLineLimit} lines per call`,
-      schema: z
-        .object({
-          repo: selector,
-          path: z.string().min(1).describe("File path within the repository"),
-          ref,
-          start_line: z
-            .number()
-            .int()
-            .positive()
-            .optional()
-            .describe("First line to return, from 1"),
-          end_line: z
-            .number()
-            .int()
-            .positive()
-            .optional()
-            .describe("Last line to return, inclusive"),
-        })
-        .strict(),
-      run: async (client, input) => {
+      schema: a.object({
+        repo: selector,
+        path: a.text({ min: 1 }).describe("File path within the repository"),
+        ref,
+        start_line: a
+          .number({ integer: true, positive: true })
+          .optional()
+          .describe("First line to return, from 1"),
+        end_line: a
+          .number({ integer: true, positive: true })
+          .optional()
+          .describe("Last line to return, inclusive"),
+      }),
+      run: Effect.fnUntraced(function* (client: ForgejoClient, input: Input) {
         const repo = String(input.repo);
         const path = normalizePath(String(input.path));
         if (!path) return invalidPath("repo file", input.path);
@@ -206,7 +199,7 @@ export function exploreTools(): ExploreTool[] {
               end_line: end,
             },
           );
-        const answer = await get(client, "repo file", contentsPath(repo, path, input.ref));
+        const answer = yield* getEffect(client, "repo file", contentsPath(repo, path, input.ref));
         if (answer.outcome.status === "error") return answer.outcome;
         if (Array.isArray(answer.body))
           return failure(
@@ -239,18 +232,39 @@ export function exploreTools(): ExploreTool[] {
           binary: false,
           ...lineRange(text, start, end),
         });
-      },
+      }, Effect.catchDefect(Effect.fail)),
     },
   ];
 }
 
 /** Issues one GET through the core `api` command and turns an unhappy status into an error. */
-export async function get(
+export function get(client: ForgejoClient, command: string, endpoint: string): Promise<Answer> {
+  return Effect.runPromise(getEffect(client, command, endpoint));
+}
+
+/**
+ * Issues one Forgejo GET using the core client's compatibility API.
+ * @param client Authenticated client tied to the operation's abort signal.
+ * @param command Tool name used in failures.
+ * @param endpoint Forgejo API path to read.
+ * @returns The normalized command outcome and response body.
+ */
+export const getEffect = Effect.fnUntraced(function* (
   client: ForgejoClient,
   command: string,
   endpoint: string,
-): Promise<Answer> {
-  const outcome = await client.invoke("api", { endpoint });
+) {
+  const outcome = yield* Effect.tryPromise({
+    try: () => client.invoke("api", { endpoint }),
+    catch: (error) => error,
+  });
+  return yield* Effect.try({
+    try: () => normalizeAnswer(command, outcome),
+    catch: (error) => error,
+  });
+});
+
+function normalizeAnswer(command: string, outcome: CommandOutcome): Answer {
   if (outcome.status === "error") return { outcome: { ...outcome, command }, body: undefined };
   const status = Number(outcome.result?.status);
   const body = outcome.result?.body;
@@ -268,15 +282,15 @@ export async function get(
   };
 }
 /** Resolves the tree object to list: the ref itself at the root, otherwise the directory's sha. */
-async function treeSha(
+const treeSha = Effect.fnUntraced(function* (
   client: ForgejoClient,
   repo: string,
   path: string,
   requested: unknown,
-): Promise<{ sha: string; ref: string } | CommandOutcome> {
+): Effect.fn.Return<{ sha: string; ref: string } | CommandOutcome, unknown> {
   let ref = typeof requested === "string" ? requested : undefined;
   if (!ref) {
-    const answer = await get(client, "repo tree", repoPath(repo));
+    const answer = yield* getEffect(client, "repo tree", repoPath(repo));
     if (answer.outcome.status === "error") return answer.outcome;
     ref = String(field(answer.body, "default_branch") ?? "");
     if (!ref)
@@ -291,7 +305,7 @@ async function treeSha(
   if (!path) return { sha: ref, ref };
   const slash = path.lastIndexOf("/");
   const parent = slash === -1 ? "" : path.slice(0, slash);
-  const answer = await get(client, "repo tree", contentsPath(repo, parent, ref));
+  const answer = yield* getEffect(client, "repo tree", contentsPath(repo, parent, ref));
   if (answer.outcome.status === "error") return answer.outcome;
   const match = array(answer.body).find((item) => field(item, "path") === path);
   if (!match)
@@ -311,7 +325,7 @@ async function treeSha(
       { path },
     );
   return { sha: String(field(match, "sha")), ref };
-}
+});
 /** Selects a window of lines, stopping early at the per-call line and byte bounds. */
 function lineRange(text: string, start: number, end: number | undefined) {
   const lines = text.split("\n");
@@ -405,12 +419,12 @@ function success(
   return { ...base, command, result, context: { ...base.context, ...extra } };
 }
 /** The CallToolResult envelope every tool answers with: JSON text plus structuredContent. */
-export function toolResult(value: object, isError: boolean): CallToolResult {
+export function toolResult(value: object, isError: boolean) {
   return {
-    content: [{ type: "text", text: JSON.stringify(value) }],
+    content: [{ type: "text" as const, text: JSON.stringify(value) }],
     structuredContent: value as Record<string, unknown>,
     isError,
-  };
+  } satisfies CallToolResult;
 }
 export function failure(
   command: string,

@@ -1,4 +1,4 @@
-export { createApp, type ServerFactory } from "./app";
+export { createApp, type McpAppOptions, type ServerFactory } from "./app";
 export {
   evaluateCi,
   type CiCheck,

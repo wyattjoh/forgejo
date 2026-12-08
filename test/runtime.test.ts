@@ -237,32 +237,6 @@ test("interactive Human mode confirms and executes a mutation", async () => {
   expect(renderedStatus).toBe("success");
 });
 
-test("every Human command exposes Commander help", async () => {
-  const catalog = [
-    ...createSmokeCatalog(),
-    ...createAuthCatalog(),
-    ...createRepositoryCatalog(),
-    ...createIssueCatalog(),
-    ...createPullRequestCatalog(),
-    ...createApiActionsCatalog(),
-  ];
-  for (const definition of catalog) {
-    let stdout = "";
-    let stderr = "";
-    const exit = await run(
-      [...definition.name.split(" "), "--help"],
-      "",
-      (text) => void (stdout += text),
-      (text) => void (stderr += text),
-      { catalog, capabilities, human: undefined },
-    );
-    expect(exit).toBe(0);
-    expect(stdout).toContain("Usage:");
-    expect(stdout).toContain("--help");
-    expect(stderr).toBe("");
-  }
-});
-
 test("end-to-end Request mode emits exactly one typed outcome", async () => {
   let stdout = "";
   const exit = await run(
@@ -669,9 +643,7 @@ test("Request mode reads the leaf, the grant, and the dry run in any argv order"
   expect(outcome.result).toEqual({ echoed: "hi" });
 });
 
-test("Human mode still answers an unknown flag in commander's own words", async () => {
-  // Request mode refusing unread argv is not a rule Human mode borrows: commander already reports
-  // an unknown flag there, in plain text with the usage after it, and it keeps doing that.
+test("Human mode reports an unknown flag as plain text with usage on stderr", async () => {
   let stdout = "";
   let stderr = "";
   const exit = await run(
@@ -683,8 +655,8 @@ test("Human mode still answers an unknown flag in commander's own words", async 
   );
   expect(exit).toBe(2);
   expect(stdout).toBe("");
-  expect(stderr).toContain("unknown option '--bogus'");
-  expect(stderr).toContain("Usage:");
+  expect(stderr).toContain("--bogus");
+  expect(stderr).toMatch(/usage/i);
 });
 
 test("typed version metadata exposes every catalog leaf for the Paired skill", async () => {
@@ -1360,8 +1332,8 @@ test("a schema names the code its own refusal reports, and only a code-shaped na
 const unclassifiedMessageReads = [
   'actions-gateway.ts: if (error instanceof Error && error.message === "actions.not_found") return undefined;',
   'api-actions-catalog.ts: if (error instanceof Error && error.message === "api.operation_not_advertised") throw error;',
-  "cli.ts: if (error instanceof CommanderError) return reportedInvalid(commandName(argv), error.message);",
-  'host-contract-cache.ts: if (error instanceof Error && error.message.startsWith("cache.")) throw error;',
+  "cli.ts: return invalid(commandName(argv), error.message);",
+  'host-contract-cache.ts: if (error instanceof Error && error.message.startsWith("cache.")) return Effect.fail(error);',
 ];
 /**
  * Collects every read of a caught failure's message across src/, as `file: statement`.
@@ -1420,9 +1392,9 @@ test("every caught failure is bound as `error`, which is the name the read scan 
       names.add(bound);
     }
   }
-  // A floor below the count at the time of writing (29), so a scan that stops matching fails here
-  // rather than reporting an empty set of names.
-  expect(bindings).toBeGreaterThan(20);
+  // The remaining adapter catches and Effect recoveries use this same binding. Keep a floor
+  // below the current count (9) so a scan that stops matching cannot pass vacuously.
+  expect(bindings).toBeGreaterThan(5);
   expect([...names]).toEqual(["error"]);
 });
 

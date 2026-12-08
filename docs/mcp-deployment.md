@@ -106,6 +106,41 @@ that checks the exchange wire contract. Before wider
 use, connect your target MCP client, confirm the step-up to `forgejo:write` works, and verify the
 intended read/write policy.
 
+## MCP protocol compatibility
+
+The Bun service uses Effect 4.2.0 for modern discovery, tool listings, and standard tool calls,
+including guarded writes when the deployment allows them. Both protocol eras share HTTP
+admission, OAuth, tool validation, approvals, and the task database. A lost mutation response
+reports the affected write as `unknown` without retrying; state-changing requests do not follow
+redirects. The service runs OAuth verification and Forgejo exchange I/O through Effect. On
+shutdown it stops pruning, drains HTTP, disposes both transports, then closes SQLite.
+
+- Legacy clients keep the SDK's stateless HTTP framing for initialization, notifications, batches,
+  and JSON replies. Effect 4.2's 2025 HTTP adapters are sessionful. The SDK delegates admitted
+  standard listings and calls, including writes, to the same Effect handlers used by modern clients.
+- Modern requests outside the native route use the SDK for exact routing, envelope, and continuation
+  handling. This includes `tools/list` with a cursor: the SDK ignores cursors, whereas Effect
+  rejects them. The SDK delegates admitted standard tools to Effect; no call falls back once
+  dispatched. The native route retains the established JSON response shape, including its
+  capability and annotation defaults.
+- Effect advertises the Tasks extension and lists `watch_pr` only when the request declares it.
+  Effect 4.2.0 has no `tasks/get` or `tasks/cancel` handler, and its tool result schema requires
+  `content` rather than supporting `resultType: "task"`. The Tasks adapter serves these three
+  operations after the same HTTP admission and OAuth checks, using the existing watch logic,
+  identity and OAuth-client ownership, and SQLite store. Out-of-shape requests still go through
+  SDK validation to preserve exact wire errors, including `-32020` for a mismatched Task
+  `Mcp-Name` and `-32602` for malformed Task parameters or watch continuation state. An admitted
+  request without the Tasks capability gets `-32021` directly from the adapter.
+
+`bun test test/mcp-oauth.test.ts` checks both protocol eras at the authenticated `/mcp` endpoint,
+including legacy negotiation and stateless batches, modern validation errors, and watch creation,
+polling, results, cancellation, ownership, restart, token rotation, expiry, and pruning. The
+entrypoint test starts the deployed Bun server against loopback Clerk and Forgejo fakes. It verifies
+OAuth scope step-up and approval, a lost mutation response without replay, and watch creation,
+polling, and cancellation against a real SQLite database in the same process. To run the entrypoint
+test against a packaged Bun launcher, set `FORGEJO_MCP_TEST_BIN` to its absolute executable path and
+run `bun test test/mcp-oauth.test.ts -t 'deployed MCP entrypoint'`.
+
 ## Native Nix packaging
 
 `default.nix` builds the CLI and MCP adapters from the same core library. Pass the deployment's

@@ -1,11 +1,16 @@
+import { Effect } from "effect";
 import { abandonBody } from "./adapters";
+import { readIO } from "./effect-read";
 import {
   decodeJsonBody,
-  markTransmitted,
+  gatewayResponseFailure,
+  markWriteFailure,
   readAnswer,
   request,
   requestStream,
   responseTooLarge,
+  transferFailure,
+  uncertainWriteResponse,
   type FetchAdapter,
 } from "./infrastructure";
 
@@ -155,6 +160,44 @@ export type ActionsGateway = {
  * @returns Selected Actions REST operations.
  */
 export function createActionsGateway(fetchAdapter: FetchAdapter): ActionsGateway {
+  const artifacts = Effect.fn("actions.listArtifacts")(function* (
+    host: string,
+    token: string,
+    owner: string,
+    repo: string,
+    id: number,
+    name: string | undefined,
+  ) {
+    const collected: ActionArtifact[] = [];
+    // A run's artifacts are paged, so every page is needed before a lookup can honestly say an
+    // artifact is absent. Only an empty page ends the walk: the Host serves at most
+    // `[api] MAX_RESPONSE_ITEMS` entries whatever is asked for, and that is instance-configured,
+    // so a page shorter than the request is not evidence of the last page.
+    //
+    // `ActionArtifactList` is a bare array, so this reads the raw decoded body rather than going
+    // through `jsonObject`. `record` passes an array through unchanged, so an object decode here
+    // would leave `.artifacts` undefined and report every run as artifact-free. An empty body
+    // decodes to undefined, which `artifactList` reads as no entries, ending the walk.
+    for (let current = 1; current <= artifactPageLimit; current++) {
+      const query = new URLSearchParams({
+        page: String(current),
+        limit: String(artifactPageRequest),
+      });
+      set(query, "name", name);
+      const page = artifactList(
+        yield* readIO(() =>
+          json(fetchAdapter, host, token, `${runs(owner, repo)}/${id}/artifacts?${query}`, {
+            method: "GET",
+          }),
+        ),
+      ).map(artifact);
+      if (page.length === 0) return collected;
+      collected.push(...page);
+    }
+    // Reaching the bound means the walk never saw the end, so `collected` is a partial answer.
+    // Returning it would report a present artifact as missing, so this fails instead.
+    return yield* Effect.fail(tooManyArtifacts());
+  });
   return {
     list: async (host, token, owner, repo, filter) => {
       const query = new URLSearchParams({ page: String(filter.page), limit: String(filter.limit) });
@@ -188,54 +231,24 @@ export function createActionsGateway(fetchAdapter: FetchAdapter): ActionsGateway
     remove: (host, token, owner, repo, id) =>
       empty(fetchAdapter, host, token, `${runs(owner, repo)}/${id}`, { method: "DELETE" }),
     logs: (host, token, owner, repo, id) =>
-      stream(fetchAdapter, host, token, `${runs(owner, repo)}/${id}/logs`),
+      Effect.runPromise(stream(fetchAdapter, host, token, `${runs(owner, repo)}/${id}/logs`)),
     jobLogs: (host, token, owner, repo, id) =>
-      stream(fetchAdapter, host, token, `${repoPath(owner, repo)}/actions/jobs/${id}/logs`),
-    artifacts: async (host, token, owner, repo, id, name) => {
-      const collected: ActionArtifact[] = [];
-      // A run's artifacts are paged, so every page is needed before a lookup can honestly say an
-      // artifact is absent. Only an empty page ends the walk: the Host serves at most
-      // `[api] MAX_RESPONSE_ITEMS` entries whatever is asked for, and that is instance-configured,
-      // so a page shorter than the request is not evidence of the last page.
-      //
-      // `ActionArtifactList` is a bare array, so this reads the raw decoded body rather than going
-      // through `jsonObject`. `record` passes an array through unchanged, so an object decode here
-      // would leave `.artifacts` undefined and report every run as artifact-free. An empty body
-      // decodes to undefined, which `artifactList` reads as no entries, ending the walk.
-      for (let current = 1; current <= artifactPageLimit; current++) {
-        const query = new URLSearchParams({
-          page: String(current),
-          limit: String(artifactPageRequest),
-        });
-        set(query, "name", name);
-        const page = artifactList(
-          await json(fetchAdapter, host, token, `${runs(owner, repo)}/${id}/artifacts?${query}`, {
-            method: "GET",
-          }),
-        ).map(artifact);
-        if (page.length === 0) return collected;
-        collected.push(...page);
-      }
-      // Reaching the bound means the walk never saw the end, so `collected` is a partial answer.
-      // Returning it would report a present artifact as missing, so this fails instead.
-      throw tooManyArtifacts();
-    },
+      Effect.runPromise(
+        stream(fetchAdapter, host, token, `${repoPath(owner, repo)}/actions/jobs/${id}/logs`),
+      ),
+    artifacts: (host, token, owner, repo, id, name) =>
+      Effect.runPromise(artifacts(host, token, owner, repo, id, name)),
     downloadArtifact: (host, token, owner, repo, id) =>
-      stream(fetchAdapter, host, token, `${repoPath(owner, repo)}/actions/artifacts/${id}/zip`),
+      Effect.runPromise(
+        stream(fetchAdapter, host, token, `${repoPath(owner, repo)}/actions/artifacts/${id}/zip`),
+      ),
     dispatch: async (host, token, owner, repo, workflow, ref, inputs) => {
       const init = jsonRequest("POST", { ref, inputs, return_run_info: true });
-      const dispatched = await json(
-        fetchAdapter,
-        host,
-        token,
-        `${repoPath(owner, repo)}/actions/workflows/${encodeURIComponent(workflow)}/dispatches`,
-        init,
-      );
-      // The run is queued by the time this reads the answer, so a normalization failure here is
-      // still a dispatch that happened.
+      const path = `${repoPath(owner, repo)}/actions/workflows/${encodeURIComponent(workflow)}/dispatches`;
+      const dispatched = await json(fetchAdapter, host, token, path, init);
       return dispatched === undefined
         ? undefined
-        : readAnswer(init, () => run(host, owner, repo, dispatched));
+        : readAnswer(init, () => run(host, owner, repo, dispatched), fetchAdapter);
     },
     rerunCapability: async (host, token) => {
       try {
@@ -263,10 +276,14 @@ export function createActionsGateway(fetchAdapter: FetchAdapter): ActionsGateway
           : `${runs(owner, repo)}/${id}/jobs/${jobId}/rerun`;
       const init = { method: "POST" };
       const value = await jsonObject(fetchAdapter, host, token, path, init);
-      return readAnswer(init, () => ({
-        run: run(host, owner, repo, value.run),
-        jobs: jobList(value.jobs),
-      }));
+      return readAnswer(
+        init,
+        () => ({
+          run: run(host, owner, repo, value.run),
+          jobs: jobList(value.jobs),
+        }),
+        fetchAdapter,
+      );
     },
   };
 }
@@ -306,13 +323,11 @@ async function json(
   init: RequestInit,
 ): Promise<unknown> {
   const response = await call(fetchAdapter, host, token, path, init);
-  try {
-    return decodeJsonBody(response.body, "actions.invalid_response");
-  } catch (error) {
-    // The Host answered, so a body this client cannot read says nothing about whether the request
-    // took effect.
-    throw markTransmitted(error, init);
-  }
+  return readAnswer(
+    init,
+    () => decodeJsonBody(response.body, "actions.invalid_response"),
+    fetchAdapter,
+  );
 }
 /**
  * Decodes one response whose contract requires an object body.
@@ -328,7 +343,8 @@ async function jsonObject(
   init: RequestInit,
 ): Promise<Record<string, unknown>> {
   const value = await json(fetchAdapter, host, token, path, init);
-  if (value === undefined) throw markTransmitted(new Error("actions.invalid_response"), init);
+  if (value === undefined)
+    throw markWriteFailure(new Error("actions.invalid_response"), fetchAdapter, init, true);
   return record(value);
 }
 /**
@@ -345,7 +361,8 @@ async function jsonArray(
   init: RequestInit,
 ): Promise<unknown[]> {
   const value = await json(fetchAdapter, host, token, path, init);
-  if (!Array.isArray(value)) throw markTransmitted(new Error("actions.invalid_response"), init);
+  if (!Array.isArray(value))
+    throw markWriteFailure(new Error("actions.invalid_response"), fetchAdapter, init, true);
   return value;
 }
 async function empty(
@@ -364,12 +381,12 @@ async function empty(
  * filesystem instead of by the client's read bound. An unhappy status is classified before the
  * body is handed back, and its body is discarded rather than left open.
  */
-async function stream(
+const stream = Effect.fnUntraced(function* (
   fetchAdapter: FetchAdapter,
   host: string,
   token: string,
   path: string,
-): Promise<ReadableStream<Uint8Array>> {
+) {
   // Bulk content is only ever read, so the marking below finds nothing to mark. It is threaded
   // through anyway, because a stream that later carried a state-changing method must report a
   // landed request the same way every other call does.
@@ -380,19 +397,16 @@ async function stream(
       Accept: "application/zip, text/plain",
     },
   };
-  const result = await requestStream(fetchAdapter, `${host}/api/v1${path}`, init);
+  const result = yield* readIO(() => requestStream(fetchAdapter, `${host}/api/v1${path}`, init));
   if (result.kind !== "stream")
-    throw markTransmitted(new Error(`actions.${result.kind}`), init, result.transmitted);
-  try {
-    assertAnswered(result.status, init);
-  } catch (error) {
-    // The classified status is what the caller needs, so dropping the error page's body must not
-    // be able to replace it with whatever cancelling failed with.
-    await abandonBody(result.body);
-    throw error;
-  }
+    return yield* Effect.fail(transferFailure("actions", result, fetchAdapter, init));
+  // Dropping an error response's body must not replace the classified status.
+  yield* Effect.try({
+    try: () => assertAnswered(result.status, init, fetchAdapter),
+    catch: (error) => error,
+  }).pipe(Effect.tapError(() => Effect.promise(() => abandonBody(result.body))));
   return result.body;
-}
+});
 async function call(
   fetchAdapter: FetchAdapter,
   host: string,
@@ -404,27 +418,26 @@ async function call(
     ...init,
     headers: { Authorization: `token ${token}`, Accept: "application/json", ...init.headers },
   });
-  // A dispatch whose answer was lost has still queued its run, so every failure past this point
-  // reports whether the Host received the request rather than leaving the caller to re-dispatch.
-  // An answer too large to read is still an answer, so it reports the same way.
   if (result.kind === "too_large")
-    throw markTransmitted(responseTooLarge("actions", result), init, result.transmitted);
-  if (result.kind !== "response")
-    throw markTransmitted(new Error(`actions.${result.kind}`), init, result.transmitted);
-  assertAnswered(result.response.status, init);
+    throw markWriteFailure(
+      responseTooLarge("actions", result),
+      fetchAdapter,
+      init,
+      uncertainWriteResponse(result.status, true),
+      result.transmitted,
+    );
+  if (result.kind !== "response") throw transferFailure("actions", result, fetchAdapter, init);
+  assertAnswered(result.response.status, init, fetchAdapter);
   return result.response;
 }
-/**
- * Throws the failure a response status reports, and returns when the Host answered normally.
- *
- * The Host answered, so every failure it raises is transmitted by definition and marks itself
- * accordingly: a mutation behind an unhappy status may still have landed.
- */
-function assertAnswered(status: number, init: RequestInit): void {
-  if (status === 401 || status === 403) throw markTransmitted(new Error("auth.required"), init);
-  if (status === 404) throw markTransmitted(new Error("actions.not_found"), init);
+function assertAnswered(status: number, init: RequestInit, fetchAdapter: FetchAdapter): void {
   if (status < 200 || status >= 300)
-    throw markTransmitted(new Error("actions.request_failed"), init);
+    throw gatewayResponseFailure(
+      status,
+      fetchAdapter,
+      init,
+      (notFound) => new Error(notFound ? "actions.not_found" : "actions.request_failed"),
+    );
 }
 function jsonRequest(method: string, body: unknown): RequestInit {
   return { method, body: JSON.stringify(body), headers: { "Content-Type": "application/json" } };

@@ -1,3 +1,5 @@
+import { Effect } from "effect";
+import { commandIO } from "./effect-read";
 import {
   issuePath,
   jsonRequest,
@@ -8,7 +10,7 @@ import {
   pullCallNormalized,
   pullCallStatus,
   repoPath,
-  resolveMilestone,
+  resolveMilestoneEffect,
   type Issue,
   type IssueComment,
 } from "./issue-gateway";
@@ -179,6 +181,39 @@ export type PullRequestsGateway = {
  * @returns The selected pull-request REST operations.
  */
 export function createPullRequestsGateway(fetchAdapter: FetchAdapter): PullRequestsGateway {
+  const writePull = Effect.fn("pullRequest.write")(function* (
+    host: string,
+    token: string,
+    owner: string,
+    repo: string,
+    path: string,
+    method: string,
+    input: PullRequestInput,
+  ) {
+    // Capture the fields before lookup without copying the assignees array.
+    const body = {
+      title: input.title,
+      body: input.body,
+      base: input.base,
+      head: input.head,
+      assignees: input.assignees,
+      milestone: yield* resolveMilestoneEffect(
+        fetchAdapter,
+        host,
+        token,
+        owner,
+        repo,
+        input.milestone,
+      ),
+    };
+    // The Promise API awaited the assembled PR body before serializing it.
+    yield* Effect.promise(() => Promise.resolve());
+    return yield* commandIO(() =>
+      pullCallNormalized(fetchAdapter, host, token, path, jsonRequest(method, body), (value) =>
+        normalizePullRequest(host, owner, repo, value),
+      ),
+    );
+  });
   return {
     list: async (host, token, owner, repo, input) => {
       const query = new URLSearchParams({
@@ -210,22 +245,10 @@ export function createPullRequestsGateway(fetchAdapter: FetchAdapter): PullReque
         await pullCall(fetchAdapter, host, token, pullPath(owner, repo, index), { method: "GET" }),
       ),
     create: async (host, token, owner, repo, input) =>
-      pullCallNormalized(
-        fetchAdapter,
-        host,
-        token,
-        pullsPath(owner, repo),
-        jsonRequest("POST", await pullBody(fetchAdapter, host, token, owner, repo, input)),
-        (value) => normalizePullRequest(host, owner, repo, value),
-      ),
+      Effect.runPromise(writePull(host, token, owner, repo, pullsPath(owner, repo), "POST", input)),
     edit: async (host, token, owner, repo, index, input) =>
-      pullCallNormalized(
-        fetchAdapter,
-        host,
-        token,
-        pullPath(owner, repo, index),
-        jsonRequest("PATCH", await pullBody(fetchAdapter, host, token, owner, repo, input)),
-        (value) => normalizePullRequest(host, owner, repo, value),
+      Effect.runPromise(
+        writePull(host, token, owner, repo, pullPath(owner, repo, index), "PATCH", input),
       ),
     reviewers: async (host, token, owner, repo, index, reviewers) => {
       await pullCall<void>(
@@ -349,23 +372,6 @@ function pullPath(owner: string, repo: string, index: number): string {
  */
 function commentsPath(owner: string, repo: string, index: number): string {
   return `${issuePath(owner, repo, index)}/comments`;
-}
-async function pullBody(
-  fetchAdapter: FetchAdapter,
-  host: string,
-  token: string,
-  owner: string,
-  repo: string,
-  input: PullRequestInput,
-): Promise<Record<string, unknown>> {
-  return {
-    title: input.title,
-    body: input.body,
-    base: input.base,
-    head: input.head,
-    assignees: input.assignees,
-    milestone: await resolveMilestone(fetchAdapter, host, token, owner, repo, input.milestone),
-  };
 }
 function set(query: URLSearchParams, key: string, value: string | undefined): void {
   if (value) query.set(key, value);

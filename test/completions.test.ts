@@ -42,6 +42,115 @@ test("generated completion snapshots match the Command catalog", async () => {
   }
 });
 
+test("Bash completes leaf-specific flags and preserves the existing safety suggestions", async () => {
+  const run = Bun.spawn(
+    [
+      "bash",
+      "-c",
+      `source /dev/stdin
+       suggest() {
+         COMP_WORDS=(forgejo "$@")
+         COMP_CWORD=$(($#))
+         COMP_LINE="${"${COMP_WORDS[*]}"}"
+         COMP_POINT=${"${#COMP_LINE}"}
+         _forgejo forgejo "${"${!#}"}"
+         printf '%s\\n' "${"${COMPREPLY[*]}"}"
+       }
+       suggest ''
+       suggest issue ''
+       suggest api ''
+       suggest --input-output json ''
+       suggest --ver
+       suggest issue cr
+       suggest issue create --
+       suggest issue create --input-output j
+       suggest repo clone owner/repo scr
+       suggest issue create --title example ''
+       suggest issue create --title example --ag
+       suggest issue list --input-output json ''`,
+    ],
+    { stdin: new Blob([generated.bash]), stdout: "pipe", stderr: "pipe" },
+  );
+  const [exit, stdout, stderr] = await Promise.all([
+    run.exited,
+    new Response(run.stdout).text(),
+    new Response(run.stderr).text(),
+  ]);
+  expect(stderr).toBe("");
+  expect(exit).toBe(0);
+  const [root, family, standalone, request] = stdout.split("\n").map((line) => line.split(" "));
+  expect(root).toEqual(expect.arrayContaining(["issue", "--version"]));
+  expect(family).toEqual(expect.arrayContaining(["create", "--agent"]));
+  expect(standalone).toEqual(
+    expect.arrayContaining(["--agent", "--dry-run", "--approve", "--input-output"]),
+  );
+  expect(request).toEqual(expect.arrayContaining(["issue", "--dry-run", "--approve"]));
+  expect(stdout.split(/\s+/)).toEqual(
+    expect.arrayContaining([
+      "--version",
+      "create",
+      "--title",
+      "--label",
+      "--body-file",
+      "--agent",
+      "--dry-run",
+      "--approve",
+      "--input-output",
+      "json",
+      "scripts",
+    ]),
+  );
+  expect(stdout).not.toContain("--clear-labels");
+  const lines = stdout.trimEnd().split("\n");
+  expect(lines.at(-3)?.split(" ")).toEqual(expect.arrayContaining(["--agent", "create"]));
+  expect(lines.at(-2)).toBe("--agent");
+  expect(lines.at(-1)?.split(" ")).toEqual(expect.arrayContaining(["--dry-run", "--approve"]));
+});
+
+test.skipIf(!Bun.which("fish"))(
+  "Fish completes catalog flags, repeatable options, and argument values",
+  async () => {
+    const run = Bun.spawn(
+      [
+        "fish",
+        "--no-config",
+        "-c",
+        `source $argv[1]
+       for probe in 'forgejo --ver' 'forgejo issue cr' 'forgejo issue create --' 'forgejo issue create --input-output j' 'forgejo issue create --label bug --lab' 'forgejo repo clone owner/repo scr' 'forgejo --input-output json --dry' 'forgejo --input-output json --app' 'forgejo issue create --title edit --clear'
+         complete -C "$probe"
+       end`,
+        snapshots.fish.pathname,
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    const [exit, stdout, stderr] = await Promise.all([
+      run.exited,
+      new Response(run.stdout).text(),
+      new Response(run.stderr).text(),
+    ]);
+    expect(stderr).toBe("");
+    expect(exit).toBe(0);
+    const values = stdout.split("\n").map((line) => line.split("\t")[0]);
+    expect(values).toEqual(
+      expect.arrayContaining([
+        "--version",
+        "create",
+        "--title",
+        "--body-file",
+        "--agent",
+        "--dry-run",
+        "--approve",
+        "--input-output",
+        "json",
+        "scripts/",
+      ]),
+    );
+    for (const option of ["--label", "--dry-run", "--approve"])
+      expect(values.filter((value) => value === option)).toHaveLength(2);
+    expect(values).not.toContain("--clear-labels");
+  },
+);
+
 test("generated completion scripts pass installed shell syntax checks", async () => {
   await checkSyntax("bash", ["-n", snapshots.bash.pathname]);
   await checkSyntax("zsh", ["-n", snapshots.zsh.pathname]);

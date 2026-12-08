@@ -1,48 +1,50 @@
-import { z } from "zod";
+import { Effect as Fx } from "effect";
+import type { z } from "zod";
+import { authored as a, repositoryFields } from "./authored-input";
+import { commandIO, defineCommand, defineRead, readIO } from "./effect-read";
+import { firstWriteFailure, uncertainWrite } from "./infrastructure";
 import {
   isErrorCode,
-  requireHostSession,
   type CapabilitySet,
   type CommandDefinition,
   type CommandError,
   type Effect,
   type MutationPlan,
 } from "./runtime";
-import { resolveRepositoryContext, type RepositoryContext } from "./repository-context";
+import { authenticatedContext, type RepositoryContext } from "./repository-context";
 import type { Issue, IssueInput, IssueListInput, IssuesGateway } from "./issue-gateway";
 
-const selector = z.string().regex(/^[^/\s]+\/[^/\s]+$/);
-const index = z.number().int().positive();
-const page = z.number().int().positive().max(1000).default(1);
-const limit = z.number().int().positive().max(100).default(30);
+const index = a.number({ integer: true, positive: true });
+const page = a.number({ integer: true, positive: true, max: 1000 }).default(1);
+const limit = a.number({ integer: true, positive: true, max: 100 }).default(30);
 type Input = Record<string, unknown>;
 type Resolved = { context: RepositoryContext; host: string; token: string; gateway: IssuesGateway };
 
 /** Creates the settled v1 issue command catalog. */
 export function createIssueCatalog(): CommandDefinition[] {
   return [
-    read("issue list", "List issues in a repository", listInput(), async (input, resolved) =>
-      list(input, resolved),
-    ),
+    read("issue list", "List issues in a repository", listInput(), list),
     read(
       "issue view",
       "Show one issue, optionally with its comments",
-      scoped({ index, comments: z.boolean().optional() }),
-      async (input, resolved) => {
-        const item = await issue(input, resolved);
+      scoped({ index, comments: a.boolean().optional() }),
+      Fx.fnUntraced(function* (input, resolved) {
+        const item = yield* readIO(() => issue(input, resolved));
         return input.comments
           ? {
               ...item,
-              comments: await resolved.gateway.comments(
-                resolved.host,
-                resolved.token,
-                owner(resolved),
-                repo(resolved),
-                number(input.index),
+              comments: yield* readIO(() =>
+                resolved.gateway.comments(
+                  resolved.host,
+                  resolved.token,
+                  owner(resolved),
+                  repo(resolved),
+                  number(input.index),
+                ),
               ),
             }
           : item;
-      },
+      }),
     ),
     create(),
     edit(),
@@ -54,16 +56,18 @@ export function createIssueCatalog(): CommandDefinition[] {
       "Permanently delete an issue",
       scoped({ index }),
       "issue.delete",
-      async (input, resolved) => {
-        await resolved.gateway.remove(
-          resolved.host,
-          resolved.token,
-          owner(resolved),
-          repo(resolved),
-          number(input.index),
+      Fx.fnUntraced(function* (input, resolved) {
+        yield* commandIO(() =>
+          resolved.gateway.remove(
+            resolved.host,
+            resolved.token,
+            owner(resolved),
+            repo(resolved),
+            number(input.index),
+          ),
         );
         return {};
-      },
+      }),
     ),
     pin("issue pin", "Pin an issue to the top of the list", true),
     pin("issue unpin", "Remove an issue's pin", false),
@@ -71,43 +75,43 @@ export function createIssueCatalog(): CommandDefinition[] {
       "issue status",
       "Summarize open issues in a repository",
       scoped({}),
-      async (input, resolved) => {
-        const items = await resolved.gateway.list(
-          resolved.host,
-          resolved.token,
-          owner(resolved),
-          repo(resolved),
-          { ...toList(input), state: "open", assignees: [] },
+      Fx.fnUntraced(function* (input, resolved) {
+        const items = yield* readIO(() =>
+          resolved.gateway.list(resolved.host, resolved.token, owner(resolved), repo(resolved), {
+            ...toList(input),
+            state: "open",
+            assignees: [],
+          }),
         );
         return { open: items.length, items };
-      },
+      }),
     ),
   ];
 }
 function listInput(): z.ZodType<Input> {
   return scoped({
-    state: z.enum(["open", "closed", "all"]).default("open"),
-    label: z.array(z.string().min(1)).default([]),
-    assignee: z.array(z.string().min(1)).default([]),
-    author: z.string().min(1).optional(),
-    mention: z.string().min(1).optional(),
-    milestone: z.string().min(1).optional(),
-    search: z.string().min(1).optional(),
-    type: z.enum(["issues", "pulls"]).optional(),
-    sort: z.string().min(1).optional(),
+    state: a.oneOf(["open", "closed", "all"]).default("open"),
+    label: a.array(a.text({ min: 1 })).default([]),
+    assignee: a.array(a.text({ min: 1 })).default([]),
+    author: a.text({ min: 1 }).optional(),
+    mention: a.text({ min: 1 }).optional(),
+    milestone: a.text({ min: 1 }).optional(),
+    search: a.text({ min: 1 }).optional(),
+    type: a.oneOf(["issues", "pulls"]).optional(),
+    sort: a.text({ min: 1 }).optional(),
     page,
     limit,
-    all: z.boolean().optional(),
+    all: a.boolean().optional(),
   });
 }
 function create(): CommandDefinition {
   const input = scoped({
-    title: z.string().min(1),
-    body: z.string().optional(),
-    assignee: z.array(z.string().min(1)).default([]),
-    label: z.array(z.string().min(1)).default([]),
-    milestone: z.string().min(1).optional(),
-    due_date: z.string().min(1).optional(),
+    title: a.text({ min: 1 }),
+    body: a.text().optional(),
+    assignee: a.array(a.text({ min: 1 })).default([]),
+    label: a.array(a.text({ min: 1 })).default([]),
+    milestone: a.text({ min: 1 }).optional(),
+    due_date: a.text({ min: 1 }).optional(),
   });
   return multi(
     "issue create",
@@ -120,36 +124,41 @@ function create(): CommandDefinition {
             effect("issue.labels.replace", "issue.labels.replace", String(value.title)),
           ]
         : [effect("issue.create", "issue.create", String(value.title))],
-    async (value, resolved) => {
-      const created = await resolved.gateway.create(
-        resolved.host,
-        resolved.token,
-        owner(resolved),
-        repo(resolved),
-        issueInput(value),
+    Fx.fnUntraced(function* (value, resolved) {
+      const created = yield* commandIO(() =>
+        resolved.gateway.create(
+          resolved.host,
+          resolved.token,
+          owner(resolved),
+          repo(resolved),
+          issueInput(value),
+        ),
       );
       const effects = [effect("issue.create", "issue.create", target(created), "succeeded")];
       // Create defaults `label` to an empty list, which means "none", not "clear", so only a
       // non-empty set earns the label write its plan promised.
       return labels(value).length
-        ? replaceLabels(value, resolved, created, effects)
+        ? yield* replaceLabels(value, resolved, created, effects)
         : { ...created, effects };
-    },
+    }),
   );
 }
 function edit(): CommandDefinition {
-  const input = scoped({
-    index,
-    title: z.string().min(1).optional(),
-    body: z.string().optional(),
-    assignee: z.array(z.string().min(1)).optional(),
-    label: z.array(z.string().min(1)).optional(),
-    milestone: z.string().min(1).optional(),
-    due_date: z.string().min(1).optional(),
-  }).superRefine((value, context) => {
-    if (Object.keys(value).every((key) => ["host", "repo", "index"].includes(key)))
-      context.addIssue({ code: z.ZodIssueCode.custom, message: "Expected an issue change" });
-  });
+  const input = scoped(
+    {
+      index,
+      title: a.text({ min: 1 }).optional(),
+      body: a.text().optional(),
+      assignee: a.array(a.text({ min: 1 })).optional(),
+      label: a.array(a.text({ min: 1 })).optional(),
+      milestone: a.text({ min: 1 }).optional(),
+      due_date: a.text({ min: 1 }).optional(),
+    },
+    (value) =>
+      Object.keys(value).every((key) => ["host", "repo", "index"].includes(key))
+        ? { message: "Expected an issue change" }
+        : undefined,
+  );
   return multi(
     "issue edit",
     "Change an issue's title, body, labels, assignees, or due date",
@@ -160,58 +169,74 @@ function edit(): CommandDefinition {
         ? [effect("issue.labels.replace", "issue.labels.replace", String(value.index))]
         : []),
     ],
-    async (value, resolved) => {
+    Fx.fnUntraced(function* (value, resolved) {
       // A labels-only edit has nothing to PATCH, so read the issue for the result instead of
       // sending the Host an empty change.
-      if (!edits(value)) return replaceLabels(value, resolved, await issue(value, resolved), []);
-      const edited = await resolved.gateway.edit(
-        resolved.host,
-        resolved.token,
-        owner(resolved),
-        repo(resolved),
-        number(value.index),
-        issueInput(value),
+      if (!edits(value)) {
+        const item = yield* commandIO(() => issue(value, resolved));
+        return yield* replaceLabels(value, resolved, item, []);
+      }
+      const edited = yield* commandIO(() =>
+        resolved.gateway.edit(
+          resolved.host,
+          resolved.token,
+          owner(resolved),
+          repo(resolved),
+          number(value.index),
+          issueInput(value),
+        ),
       );
-      return replaceLabels(value, resolved, edited, [
+      return yield* replaceLabels(value, resolved, edited, [
         effect("issue.edit", "issue.edit", target(edited), "succeeded"),
       ]);
-    },
+    }),
   );
 }
 function state(name: string, description: string, next: "open" | "closed"): CommandDefinition {
-  return mutation(name, description, scoped({ index }), `issue.${next}`, async (input, resolved) =>
-    resolved.gateway.edit(
-      resolved.host,
-      resolved.token,
-      owner(resolved),
-      repo(resolved),
-      number(input.index),
-      {
-        title: undefined,
-        body: undefined,
-        assignees: undefined,
-        milestone: undefined,
-        dueDate: undefined,
-        state: next,
-      },
-    ),
+  return mutation(
+    name,
+    description,
+    scoped({ index }),
+    `issue.${next}`,
+    Fx.fnUntraced(function* (input, resolved) {
+      return yield* commandIO(() =>
+        resolved.gateway.edit(
+          resolved.host,
+          resolved.token,
+          owner(resolved),
+          repo(resolved),
+          number(input.index),
+          {
+            title: undefined,
+            body: undefined,
+            assignees: undefined,
+            milestone: undefined,
+            dueDate: undefined,
+            state: next,
+          },
+        ),
+      );
+    }),
   );
 }
 function comment(): CommandDefinition {
   return mutation(
     "issue comment",
     "Add a comment to an issue",
-    scoped({ index, body: z.string().min(1) }),
+    scoped({ index, body: a.text({ min: 1 }) }),
     "issue.comment.create",
-    async (input, resolved) => ({
-      comment: await resolved.gateway.comment(
-        resolved.host,
-        resolved.token,
-        owner(resolved),
-        repo(resolved),
-        number(input.index),
-        String(input.body),
-      ),
+    Fx.fnUntraced(function* (input, resolved) {
+      const comment = yield* commandIO(() =>
+        resolved.gateway.comment(
+          resolved.host,
+          resolved.token,
+          owner(resolved),
+          repo(resolved),
+          number(input.index),
+          String(input.body),
+        ),
+      );
+      return { comment };
     }),
   );
 }
@@ -221,51 +246,56 @@ function pin(name: string, description: string, pinned: boolean): CommandDefinit
     description,
     scoped({ index }),
     pinned ? "issue.pin" : "issue.unpin",
-    async (input, resolved) => {
-      await resolved.gateway.pin(
-        resolved.host,
-        resolved.token,
-        owner(resolved),
-        repo(resolved),
-        number(input.index),
-        pinned,
+    Fx.fnUntraced(function* (input, resolved) {
+      yield* commandIO(() =>
+        resolved.gateway.pin(
+          resolved.host,
+          resolved.token,
+          owner(resolved),
+          repo(resolved),
+          number(input.index),
+          pinned,
+        ),
       );
       return {};
-    },
+    }),
   );
 }
 function read(
   name: string,
   description: string,
   input: z.ZodType<Input>,
-  handler: (input: Input, resolved: Resolved) => Promise<Record<string, unknown>>,
+  handler: (input: Input, resolved: Resolved) => Fx.Effect<Record<string, unknown>, unknown>,
 ): CommandDefinition {
-  return {
-    name,
-    description,
-    input,
-    mutation: false,
-    plan: emptyPlan(name),
-    handler: async (input, capabilities) => {
-      const resolved = await resolve(input, capabilities);
-      return { result: await handler(input, resolved), context: context(resolved.context) };
+  return defineRead(
+    {
+      name,
+      description,
+      input,
+      mutation: false,
+      plan: emptyPlan(name),
     },
-  };
+    Fx.fn(name)(function* (input, capabilities) {
+      const resolved = yield* resolveEffect(input, capabilities);
+      const result = yield* handler(input, resolved);
+      return { result, context: context(resolved.context) };
+    }),
+  );
 }
 function mutation(
   name: string,
   description: string,
   input: z.ZodType<Input>,
   action: string,
-  handler: (input: Input, resolved: Resolved) => Promise<Record<string, unknown>>,
+  handler: (input: Input, resolved: Resolved) => Fx.Effect<Record<string, unknown>, unknown>,
 ): CommandDefinition {
   return multi(
     name,
     description,
     input,
     (value) => [effect(action, action, String(value.index))],
-    async (input, resolved) => {
-      const outcome = await handler(input, resolved);
+    Fx.fnUntraced(function* (input, resolved) {
+      const outcome = yield* handler(input, resolved);
       // Append rather than assign, so a handler that reports its own extra effect keeps it
       // instead of having it silently dropped here.
       return {
@@ -275,7 +305,7 @@ function mutation(
           effect(action, action, indexTarget(input, resolved), "succeeded"),
         ],
       };
-    },
+    }),
   );
 }
 function multi(
@@ -283,22 +313,26 @@ function multi(
   description: string,
   input: z.ZodType<Input>,
   planned: (input: Input) => Effect[],
-  handler: (input: Input, resolved: Resolved) => Promise<Record<string, unknown>>,
+  handler: (input: Input, resolved: Resolved) => Fx.Effect<Record<string, unknown>, unknown>,
 ): CommandDefinition {
-  return {
-    name,
-    description,
-    input,
-    mutation: true,
-    plan: (input) => ({
-      command: name,
+  return defineCommand(
+    {
+      name,
+      description,
       input,
-      targets: planned(input).map((item) => item.target),
-      effects: planned(input),
-    }),
-    handler: async (input, capabilities) => {
-      const resolved = await resolve(input, capabilities);
-      const handled = await handler(input, resolved);
+      mutation: true,
+      plan: (input) => ({
+        command: name,
+        input,
+        targets: planned(input).map((item) => item.target),
+        effects: planned(input),
+      }),
+    },
+    Fx.fn(name)(function* (input, capabilities) {
+      const resolved = yield* resolveEffect(input, capabilities);
+      const handled = yield* handler(input, resolved).pipe(
+        Fx.mapError((error) => firstWriteFailure(error, planned(input))),
+      );
       const { effects, partial_error, ...result } = handled;
       return {
         result,
@@ -306,20 +340,19 @@ function multi(
         ...(Array.isArray(effects) ? { effects: effects as Effect[] } : {}),
         ...(partial_error ? { partial_error: partial_error as CommandError } : {}),
       };
-    },
-  };
+    }),
+  );
 }
-async function list(input: Input, resolved: Resolved): Promise<Record<string, unknown>> {
+const list = Fx.fn("issue.list")(function* (input: Input, resolved: Resolved) {
   const filter = toList(input);
   const items: Issue[] = [];
   let current = filter.page;
   do {
-    const next = await resolved.gateway.list(
-      resolved.host,
-      resolved.token,
-      owner(resolved),
-      repo(resolved),
-      { ...filter, page: current },
+    const next = yield* readIO(() =>
+      resolved.gateway.list(resolved.host, resolved.token, owner(resolved), repo(resolved), {
+        ...filter,
+        page: current,
+      }),
     );
     items.push(...next);
     if (!input.all || next.length < filter.limit || items.length >= 1000)
@@ -330,76 +363,72 @@ async function list(input: Input, resolved: Resolved): Promise<Record<string, un
     current += 1;
   } while (current <= 1000);
   return { items: items.slice(0, 1000), truncated: true };
-}
-async function replaceLabels(
+});
+const replaceLabels = Fx.fn("issue.labels.replace")(function* (
   value: Input,
   resolved: Resolved,
   item: Issue,
   effects: Effect[],
-): Promise<Record<string, unknown>> {
+) {
   if (!Array.isArray(value.label)) return { ...item, effects };
-  try {
-    // An empty set is an explicit clear, so it is sent rather than skipped.
-    await resolved.gateway.replaceLabels(
-      resolved.host,
-      resolved.token,
-      owner(resolved),
-      repo(resolved),
-      item.index,
-      labels(value),
-    );
+  // An empty set is an explicit clear, so it is sent rather than skipped.
+  const replacement = yield* Fx.result(
+    commandIO(() =>
+      resolved.gateway.replaceLabels(
+        resolved.host,
+        resolved.token,
+        owner(resolved),
+        repo(resolved),
+        item.index,
+        labels(value),
+      ),
+    ),
+  );
+  const action = "issue.labels.replace";
+  if (replacement._tag === "Failure") {
+    const details = uncertainWrite(replacement.failure);
     return {
       ...item,
       effects: [
         ...effects,
-        effect("issue.labels.replace", "issue.labels.replace", target(item), "succeeded"),
-      ],
-    };
-  } catch (error) {
-    return {
-      ...item,
-      effects: [
-        ...effects,
-        effect("issue.labels.replace", "issue.labels.replace", target(item), "failed"),
+        effect(action, action, target(item), details ? "unknown" : "failed", details),
       ],
       partial_error: failure(
-        error,
-        effects.length
-          ? "Issue was changed, but a later effect failed"
-          : "Replacing the issue's labels failed",
+        replacement.failure,
+        details
+          ? "The issue’s label change could not be confirmed"
+          : effects.length
+            ? "Issue was changed, but a later effect failed"
+            : "Replacing the issue's labels failed",
       ),
     };
   }
-}
-async function resolve(input: Input, capabilities: CapabilitySet): Promise<Resolved> {
-  const context = await resolveRepositoryContext(
+  return { ...item, effects: [...effects, effect(action, action, target(item), "succeeded")] };
+});
+const resolveEffect = Fx.fn("issue.resolve")(function* (input: Input, capabilities: CapabilitySet) {
+  const { context, authenticated } = yield* authenticatedContext(
     {
       host: stringOrUndefined(input.host),
       repo: stringOrUndefined(input.repo),
       environmentHost: capabilities.environment.FORGEJO_HOST,
-      cwd: capabilities.cwd,
       requestMode: input.__mode === "request",
       requireRepository: true,
     },
-    await requireHostSession(capabilities).profiles(),
-    capabilities.git,
+    capabilities,
   );
-  const authenticated = await requireHostSession(capabilities).authenticated(
-    context.deployment_url,
-    capabilities.keychainNoUi ?? true,
-  );
-  if (!capabilities.issues) throw new Error("issue.unavailable");
+  if (!capabilities.issues) return yield* Fx.fail(new Error("issue.unavailable"));
   return {
     context,
     host: authenticated.profile.url,
     token: authenticated.token,
     gateway: capabilities.issues,
-  };
-}
-function scoped(shape: z.ZodRawShape): z.ZodType<Input> {
-  return z
-    .object({ host: z.string().min(1).optional(), repo: selector.optional(), ...shape })
-    .strict();
+  } satisfies Resolved;
+});
+function scoped<F extends Parameters<typeof a.object>[0]>(
+  shape: F,
+  ...rules: NonNullable<Parameters<typeof a.object>[1]>
+) {
+  return a.object({ ...repositoryFields, ...shape }, rules);
 }
 function toList(input: Input): IssueListInput {
   return {
@@ -456,8 +485,9 @@ function effect(
   action: string,
   target: string,
   state: Effect["state"] = "planned",
+  details: Record<string, unknown> = {},
 ): Effect {
-  return { effect_id, action, target, state, details: {} };
+  return { effect_id, action, target, state, details };
 }
 function emptyPlan(command: string): (input: Input) => MutationPlan {
   return (input) => ({ command, input, targets: [], effects: [] });

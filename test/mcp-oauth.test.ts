@@ -1,14 +1,17 @@
 import { afterEach, expect, setSystemTime, test } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { exportJWK, generateKeyPair, jwtVerify, createLocalJWKSet, SignJWT, type JWK } from "jose";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { auth, type OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { FetchLike, Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js";
+import { createMcpHandler } from "@modelcontextprotocol/server";
 import { connectForgejo, type FetchAdapter, type CommandOutcome } from "@wyattjoh/forgejo";
 import { selectedOperations } from "../packages/forgejo/src/generated/operation-types";
 import {
@@ -23,8 +26,11 @@ import {
 } from "@wyattjoh/forgejo-mcp";
 
 const stores: TaskDatabase[] = [];
+const apps = new Set<ReturnType<typeof createApp>>();
 const directories: string[] = [];
 afterEach(async () => {
+  await Promise.all(Array.from(apps, (app) => app.dispose()));
+  apps.clear();
   for (const store of stores.splice(0)) store.close();
   for (const directory of directories.splice(0))
     await rm(directory, { recursive: true, force: true });
@@ -205,11 +211,8 @@ function ciFixture() {
   return { ci, route };
 }
 
-function fixture(settings: Partial<McpConfig> = {}, databasePath = ":memory:") {
-  const settingsWithDefaults = { ...config, ...settings };
-  const store = new TaskDatabase(databasePath, settingsWithDefaults.encryptionKey);
+function fakeUpstream(settingsWithDefaults: McpConfig, issues?: string) {
   const { ci, route: ciRoute } = ciFixture();
-  stores.push(store);
   const state = {
     exchanges: 0,
     writes: 0,
@@ -218,11 +221,15 @@ function fixture(settings: Partial<McpConfig> = {}, databasePath = ":memory:") {
     exchangeDelay: 0,
     exchangeReply: undefined as (() => Response) | undefined,
     expiresIn: 300 as unknown,
+    identityReply: undefined as (() => Response) | undefined,
     exchangeBodies: [] as URLSearchParams[],
     exchangeAuthorizations: [] as string[],
     issued: new Map<string, { user: { id: number; login: string }; scopes: string[] }>(),
     revoked: new Set<string>(),
     forgejoAuthorizations: [] as string[],
+    beforeRepoRead: undefined as
+      | ((login: string, signal: AbortSignal | undefined) => Promise<void>)
+      | undefined,
   };
   /** Resolves a token the fixture Forgejo issued at its exchange grant; Forgejo accepts nothing else. */
   const forgejoUser = (init: RequestInit | undefined) => {
@@ -257,7 +264,7 @@ function fixture(settings: Partial<McpConfig> = {}, databasePath = ":memory:") {
         { ...JSON.parse(String(init?.body)), client_id: "claude-dcr" },
         { status: 201 },
       );
-    if (url === `${config.forgejoHost}/login/oauth/access_token`) {
+    if (url === `${settingsWithDefaults.forgejoHost}/login/oauth/access_token`) {
       state.exchanges++;
       if (state.exchangeDelay) await Bun.sleep(state.exchangeDelay);
       // The patched Forgejo grant's wire contract, exactly.
@@ -293,7 +300,7 @@ function fixture(settings: Partial<McpConfig> = {}, databasePath = ":memory:") {
       expect(body.get("requested_token_type")).toBe(
         "urn:ietf:params:oauth:token-type:access_token",
       );
-      expect(body.get("resource")).toBe(forgejoResource);
+      expect(body.get("resource")).toBe(new URL(settingsWithDefaults.forgejoHost).href);
       const subject = body.get("subject_token")!;
       if (state.exchangeReply) return state.exchangeReply();
       if (state.revoked.has(subject))
@@ -309,7 +316,7 @@ function fixture(settings: Partial<McpConfig> = {}, databasePath = ":memory:") {
       // with the patch's 30 s allowance for iat and nbf ahead of its clock.
       const { payload } = await jwtVerify(subject, localJwks, {
         issuer: fapi,
-        audience: resource,
+        audience: new URL("/mcp", settingsWithDefaults.publicUrl).href,
         typ: "at+jwt",
         clockTolerance: 30,
       });
@@ -340,8 +347,9 @@ function fixture(settings: Partial<McpConfig> = {}, databasePath = ":memory:") {
     if (url.endsWith("/swagger.v1.json")) return new Response(swagger);
     const caller = forgejoUser(init);
     if (!caller?.user) return Response.json({ message: "token is required" }, { status: 401 });
-    if (url.endsWith("/api/v1/user")) return Response.json(caller.user);
-    if (url.endsWith("/api/v1/repos/alice/demo"))
+    if (url.endsWith("/api/v1/user")) return state.identityReply?.() ?? Response.json(caller.user);
+    if (url.endsWith("/api/v1/repos/alice/demo")) {
+      await state.beforeRepoRead?.(caller.user.login, init?.signal ?? undefined);
       return Response.json({
         id: 1,
         name: "demo",
@@ -356,10 +364,12 @@ function fixture(settings: Partial<McpConfig> = {}, databasePath = ":memory:") {
         permissions: { admin: true, push: true, pull: true },
         has_issues: true,
       });
+    }
     if (url.endsWith("/api/v1/repos/alice/demo/issues") && init?.method === "POST") {
       if (!caller.scopes.includes("write:issue"))
         return Response.json({ message: "token does not have required scope" }, { status: 403 });
       state.writes++;
+      if (issues) return fetch(new URL(new URL(url).pathname, issues), init);
       return Response.json(
         {
           id: 7,
@@ -377,13 +387,79 @@ function fixture(settings: Partial<McpConfig> = {}, databasePath = ":memory:") {
     if (explored) return explored;
     throw new Error(`Unexpected fixture URL ${init?.method ?? "GET"} ${url}`);
   };
+  return { ci, fetchAdapter, state };
+}
+
+function fixture(
+  settings: Partial<McpConfig> = {},
+  databasePath = ":memory:",
+  upstream?: {
+    workflow?: string;
+    issues?: string;
+    sdkConnect?: typeof connectForgejo;
+    wrapClient?: (
+      client: Awaited<ReturnType<typeof connectForgejo>>,
+    ) => Awaited<ReturnType<typeof connectForgejo>>;
+  },
+) {
+  const settingsWithDefaults = { ...config, ...settings };
+  const store = new TaskDatabase(databasePath, settingsWithDefaults.encryptionKey);
+  stores.push(store);
+  const { ci, fetchAdapter, state } = fakeUpstream(settingsWithDefaults, upstream?.issues);
   const clerk = new ClerkAuth(settingsWithDefaults, fetchAdapter);
-  const app = createApp(settingsWithDefaults, clerk, store.tasks, (options, user, signal, tasks) =>
-    createMcpServer(options, user, signal, {
-      tasks,
-      connect: (args) => connectForgejo({ ...args, fetch: fetchAdapter }),
-    }),
+  const connect: typeof connectForgejo = (args) =>
+    connectForgejo({
+      ...args,
+      fetch: (input, init) => {
+        const url = new URL(String(input));
+        if (upstream?.workflow && url.pathname.endsWith("/dispatches"))
+          return fetch(new URL(url.pathname, upstream.workflow), init);
+        return fetchAdapter(input, init);
+      },
+    });
+  let sdkServers = 0;
+  let effectConnections = 0;
+  const connectEffect: typeof connectForgejo = async (args) => {
+    effectConnections++;
+    const client = await connect(args);
+    return upstream?.wrapClient?.(client) ?? client;
+  };
+  const app = createApp(
+    settingsWithDefaults,
+    clerk,
+    store.tasks,
+    (options, user, signal, tasks, legacyTools) => {
+      sdkServers++;
+      return createMcpServer(options, user, signal, { tasks, connect, legacyTools });
+    },
+    { connect: connectEffect },
   );
+  apps.add(app);
+  // The public standalone SDK server is an independent read-only wire reference. Keep this
+  // oracle in tests rather than providing a server-wide SDK mode in the deployed handler.
+  const sdkRead = async (request: Request) => {
+    const user = await clerk.authenticate(request, { write: false });
+    const reference = createMcpHandler(
+      () =>
+        createMcpServer(settingsWithDefaults, user, request.signal, {
+          tasks: store.tasks,
+          connect: upstream?.sdkConnect ?? connect,
+        }),
+      { legacy: "reject", responseMode: "json" },
+    );
+    try {
+      return await reference.fetch(request, {
+        authInfo: {
+          token: user.forgejoToken,
+          clientId: user.clientId,
+          scopes: user.scopes,
+          extra: { user },
+        },
+      });
+    } finally {
+      await reference.close();
+    }
+  };
   const get = (path: string, headers: Record<string, string> = {}) =>
     app(new Request(`https://mcp.example${path}`, { headers }));
   const rpcResponse = (token: string, method: string, params: unknown = {}) =>
@@ -405,48 +481,109 @@ function fixture(settings: Partial<McpConfig> = {}, databasePath = ":memory:") {
     return (await response.json()).result;
   };
   /** A 2026-07-28 request: per-request `_meta` envelope plus the SEP-2243 routing headers. */
-  const modern = async (
+  const modernRequest = (
     token: string,
     method: string,
-    params: Record<string, unknown> = {},
-    capabilities: Record<string, unknown> = {},
-  ) => {
-    const name =
-      typeof params.name === "string"
-        ? params.name
-        : typeof params.taskId === "string"
-          ? params.taskId
-          : undefined;
-    const response = await app(
-      new Request("https://mcp.example/mcp", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-          Accept: "application/json, text/event-stream",
-          "MCP-Protocol-Version": "2026-07-28",
-          "Mcp-Method": method,
-          ...(name ? { "Mcp-Name": name } : {}),
-        },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          method,
-          params: {
-            ...params,
-            _meta: {
-              "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-              "io.modelcontextprotocol/clientInfo": { name: "modern-test", version: "1" },
-              "io.modelcontextprotocol/clientCapabilities": capabilities,
-            },
-          },
-        }),
-      }),
-    );
+    params?: Record<string, unknown>,
+    capabilities?: Record<string, unknown>,
+  ) => modernEnvelope(resource, token, method, params, capabilities);
+  const modern = async (...args: Parameters<typeof modernRequest>) => {
+    const response = await app(modernRequest(...args));
     return { status: response.status, body: await response.json() };
   };
-  return { app, clerk, fetchAdapter, get, rpc, rpcResponse, state, modern, ci, store };
+  return {
+    app,
+    sdkServers: () => sdkServers,
+    effectConnections: () => effectConnections,
+    clerk,
+    fetchAdapter,
+    get,
+    rpc,
+    rpcResponse,
+    state,
+    modern,
+    modernRequest,
+    sdkRead,
+    ci,
+    store,
+  };
 }
+
+function modernEnvelope(
+  endpoint: string,
+  token: string,
+  method: string,
+  params: Record<string, unknown> = {},
+  capabilities: Record<string, unknown> = {},
+): Request {
+  const name =
+    typeof params.name === "string"
+      ? params.name
+      : typeof params.taskId === "string"
+        ? params.taskId
+        : undefined;
+  return new Request(endpoint, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": method,
+      ...(name ? { "Mcp-Name": name } : {}),
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method,
+      params: {
+        ...params,
+        _meta: {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientInfo": { name: "modern-test", version: "1" },
+          "io.modelcontextprotocol/clientCapabilities": capabilities,
+        },
+      },
+    }),
+  });
+}
+
+test("standalone SDK sanitizes rendering failures without invoking the tool again", async () => {
+  let invocations = 0;
+  const f = fixture({}, ":memory:", {
+    sdkConnect: async (options) => {
+      const connected = await connectForgejo({ ...options, fetch: f.fetchAdapter });
+      return {
+        ...connected,
+        invoke: async (...args) => {
+          invocations++;
+          return { ...(await connected.invoke(...args)), result: { total: 1n } };
+        },
+      };
+    },
+  });
+  const response = await f.sdkRead(
+    f.modernRequest(await mint(), "tools/call", {
+      name: "repo_view",
+      arguments: { repo: "alice/demo" },
+    }),
+  );
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({
+    jsonrpc: "2.0",
+    id: 1,
+    result: {
+      isError: true,
+      content: [
+        {
+          type: "text",
+          text: "Forgejo request failed; reconnect if your authorization has expired.",
+        },
+      ],
+    },
+  });
+  expect(invocations).toBe(1);
+});
 
 test("MCP advertises Clerk as its authorization server and serves no OAuth endpoints", async () => {
   const f = fixture();
@@ -542,7 +679,10 @@ test("the MCP SDK discovers Clerk, then calls tools with a Clerk access token", 
       expect(tool.inputSchema.type).toBe("object");
       expect(tool.inputSchema.properties).not.toHaveProperty("host");
     }
-    const result = await client.callTool({ name: "repo_view", arguments: { repo: "alice/demo" } });
+    const result = await client.callTool({
+      name: "repo_view",
+      arguments: { repo: "alice/demo" },
+    });
     expect(result.isError).toBe(false);
     expect(JSON.stringify(result)).toContain("alice/demo");
   } finally {
@@ -762,6 +902,31 @@ test("Forgejo exchange failures map to re-authorization, step-up, denial or an o
   }
 });
 
+test("auth accepts decimal identity IDs but never coerces arrays into them", async () => {
+  const f = fixture();
+  for (const id of [123, 1e20, "00123"]) {
+    f.state.identityReply = () => Response.json({ id, login: "alice", extra: true });
+    const user = await f.clerk.authenticate(f.modernRequest(await mint(), "tools/list"), {
+      write: false,
+    });
+    expect(user.identity).toEqual({ id: String(id), login: "alice" });
+  }
+  for (const id of [[123], ["123"], null, false, -1, 1.5, "1e2", " 123"]) {
+    f.state.identityReply = () => Response.json({ id, login: "alice" });
+    const response = await f.rpcResponse(await mint(), "tools/list");
+    expect(response.status).toBe(500);
+    expect(response.headers.get("www-authenticate")).toBeNull();
+  }
+  for (const [upstream, expected] of [
+    [401, 403],
+    [403, 403],
+    [502, 500],
+  ] as const) {
+    f.state.identityReply = () => new Response(null, { status: upstream });
+    expect((await f.rpcResponse(await mint(), "tools/list")).status).toBe(expected);
+  }
+});
+
 test("a Forgejo or issuer outage at the exchange is retryable and never a challenge", async () => {
   const f = fixture();
   for (const reason of ["issuer_unavailable", "source_unavailable"]) {
@@ -807,71 +972,221 @@ test("users outside the allowlist or without a linked Forgejo account are denied
   expect((await f.rpcResponse(await mint({ sub: "user_bob" }), "tools/list")).status).toBe(200);
 });
 
-test("HTTP MCP tools use the shared core and approvals bound to user and client", async () => {
-  const f = fixture();
-  const alice = await mint();
-  const initialized = await f.rpc(alice, "initialize", {
-    protocolVersion: "2025-11-25",
-    capabilities: {},
-    clientInfo: { name: "test", version: "1" },
-  });
-  expect(initialized.serverInfo.name).toBe("forgejo");
-  const tools = await f.rpc(alice, "tools/list");
-  const names = tools.tools.map((tool: { name: string }) => tool.name);
-  expect(names).toContain("repo_view");
-  expect(names).toContain("issue_create");
-  for (const omitted of ["repo_create", "repo_delete", "pr_checkout", "api"])
-    expect(names).not.toContain(omitted);
-  const createIssue = tools.tools.find((tool: { name: string }) => tool.name === "issue_create");
-  expect(createIssue.inputSchema.required).toContain("title");
-  expect(createIssue.inputSchema.required).not.toContain("_approval");
-  expect(createIssue.inputSchema.properties).toMatchObject({
-    title: { type: "string", minLength: 1 },
-    label: { type: "array", items: { type: "string", minLength: 1 }, default: [] },
-  });
-  // The edit tools take the catalog's label field as is, so an empty set is the MCP way to clear.
-  for (const name of ["issue_edit", "pr_edit"]) {
-    const editTool = tools.tools.find((tool: { name: string }) => tool.name === name);
-    expect(editTool.inputSchema.properties.label).toEqual({
-      type: "array",
-      items: { type: "string", minLength: 1 },
+test.each(["legacy", "modern"] as const)(
+  "HTTP MCP tools use the shared core and approvals bound to user and client (%s)",
+  async (protocol) => {
+    const f = fixture();
+    const alice = await mint();
+    const rpc = async (token: string, method: string, params?: Record<string, unknown>) => {
+      if (protocol === "legacy") return f.rpc(token, method, params);
+      const response = await f.modern(token, method, params);
+      expect(response.status).toBe(200);
+      return response.body.result;
+    };
+    if (protocol === "legacy") {
+      const initialized = await rpc(alice, "initialize", {
+        protocolVersion: "2025-11-25",
+        capabilities: {},
+        clientInfo: { name: "test", version: "1" },
+      });
+      expect(initialized.serverInfo.name).toBe("forgejo");
+    } else {
+      const discovered = await rpc(alice, "server/discover");
+      expect(discovered.supportedVersions).toContain("2026-07-28");
+    }
+    const tools = await rpc(alice, "tools/list");
+    const names = tools.tools.map((tool: { name: string }) => tool.name);
+    expect(names).toContain("repo_view");
+    expect(names).toContain("issue_create");
+    for (const omitted of ["repo_create", "repo_delete", "pr_checkout", "api"])
+      expect(names).not.toContain(omitted);
+    const createIssue = tools.tools.find((tool: { name: string }) => tool.name === "issue_create");
+    expect(createIssue.inputSchema.required).toContain("title");
+    expect(createIssue.inputSchema.required).not.toContain("_approval");
+    expect(createIssue.inputSchema.properties).toMatchObject({
+      title: { type: "string", minLength: 1 },
+      label: { type: "array", items: { type: "string", minLength: 1 }, default: [] },
     });
-  }
-  const view = await f.rpc(alice, "tools/call", {
-    name: "repo_view",
-    arguments: { repo: "alice/demo" },
-  });
-  expect(view.structuredContent.status).toBe("success");
-  const rejected = await f.rpc(alice, "tools/call", {
-    name: "repo_view",
-    arguments: { repo: "alice/demo", host: "https://attacker.example" },
-  });
-  expect(rejected.isError).toBe(true);
-  const planned = await f.rpc(alice, "tools/call", {
-    name: "issue_create",
-    arguments: { repo: "alice/demo", title: "Approval test" },
-  });
-  const outcome = planned.structuredContent as CommandOutcome;
-  expect(outcome.error?.code).toBe("approval.required");
-  expect(f.state.writes).toBe(0);
-  const approval = outcome.next_steps.find((step) => step.action === "approve")!;
-  if (approval.action !== "approve") throw new Error("Missing approval");
-  const args = { repo: "alice/demo", title: "Approval test", _approval: approval.grant };
-  const bob = await f.rpc(await mint({ sub: "user_bob" }), "tools/call", {
-    name: "issue_create",
-    arguments: args,
-  });
-  expect(bob.structuredContent.error.code).toBe("approval.required");
-  const otherClient = await f.rpc(await mint({ clientId: "other-client" }), "tools/call", {
-    name: "issue_create",
-    arguments: args,
-  });
-  expect(otherClient.structuredContent.error.code).toBe("approval.required");
-  expect(f.state.writes).toBe(0);
-  const executed = await f.rpc(alice, "tools/call", { name: "issue_create", arguments: args });
-  expect(executed.structuredContent.status).toBe("success");
-  expect(f.state.writes).toBe(1);
-});
+    // The edit tools take the catalog's label field as is, so an empty set is the MCP way to clear.
+    for (const name of ["issue_edit", "pr_edit"]) {
+      const editTool = tools.tools.find((tool: { name: string }) => tool.name === name);
+      expect(editTool.inputSchema.properties.label).toEqual({
+        type: "array",
+        items: { type: "string", minLength: 1 },
+      });
+    }
+    const view = await rpc(alice, "tools/call", {
+      name: "repo_view",
+      arguments: { repo: "alice/demo" },
+    });
+    expect(view.structuredContent.status).toBe("success");
+    const rejected = await rpc(alice, "tools/call", {
+      name: "repo_view",
+      arguments: { repo: "alice/demo", host: "https://attacker.example" },
+    });
+    expect(rejected.isError).toBe(true);
+    const create = (token: string, extra: Record<string, unknown> = {}) =>
+      rpc(token, "tools/call", {
+        name: "issue_create",
+        arguments: { repo: "alice/demo", title: "Approval test", ...extra },
+      });
+    const dryRun = await create(alice, { _dry_run: true });
+    expect(dryRun.structuredContent).toMatchObject({
+      status: "success",
+      error: null,
+      effects: [{ action: "issue.create", state: "planned" }],
+      next_steps: [],
+    });
+    const planned = await create(alice);
+    const outcome = planned.structuredContent as CommandOutcome;
+    expect(outcome.error?.code).toBe("approval.required");
+    expect(f.state.writes).toBe(0);
+    const approval = outcome.next_steps.find((step) => step.action === "approve")!;
+    if (approval.action !== "approve") throw new Error("Missing approval");
+    const grant = { _approval: approval.grant };
+    expect(
+      (await create(alice, { ...grant, title: "Changed title" })).structuredContent.error.code,
+    ).toBe("approval.required");
+    for (const extra of [{ host: "https://attacker.example" }, { _dry_run: "false" }]) {
+      expect(await create(alice, { ...grant, ...extra })).toMatchObject({
+        isError: true,
+        content: [{ type: "text", text: "Invalid tool arguments" }],
+      });
+    }
+    for (const token of [
+      await mint({ sub: "user_bob" }),
+      await mint({ clientId: "other-client" }),
+    ]) {
+      const refused = await create(token, grant);
+      expect(refused.structuredContent.error.code).toBe("approval.required");
+    }
+    expect(f.state.writes).toBe(0);
+    const beforeWrite = f.effectConnections();
+    const executed = await create(alice, grant);
+    expect(executed.structuredContent).toMatchObject({
+      status: "success",
+      effects: [{ action: "issue.create", state: "succeeded" }],
+    });
+    expect(f.state.writes).toBe(1);
+    if (protocol === "modern") expect(f.sdkServers()).toBe(0);
+    expect(f.effectConnections()).toBe(beforeWrite + 1);
+  },
+);
+
+test.each(["modern", "legacy", "modern SDK envelope"] as const)(
+  "an authenticated %s Effect issue write is not replayed after losing its response",
+  async (protocol) => {
+    const sends: {
+      method: string | undefined;
+      path: string | undefined;
+      body: string;
+      authorization: string | undefined;
+    }[] = [];
+    // Close only the request's socket, leaving the fake Host able to observe a replay.
+    const upstream = createServer((request) => {
+      let body = "";
+      request.setEncoding("utf8");
+      request.on("data", (chunk) => {
+        body += chunk;
+      });
+      request.on("end", () => {
+        sends.push({
+          method: request.method,
+          path: request.url,
+          body,
+          authorization: request.headers.authorization,
+        });
+        request.socket.destroy();
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      upstream.once("error", reject);
+      upstream.listen(0, "127.0.0.1", resolve);
+    });
+    try {
+      const address = upstream.address();
+      if (!address || typeof address === "string") throw new Error("Missing loopback address");
+      const f = fixture({}, ":memory:", {
+        issues: `http://127.0.0.1:${address.port}`,
+      });
+      const post = (token: string, method: string, params?: Record<string, unknown>) => {
+        if (protocol === "legacy") return f.rpcResponse(token, method, params);
+        // SDK 2.4 accepts a string state. Exercise its compatibility framing without a
+        // separate execution path or a retry if the forwarded mutation loses its response.
+        const data =
+          protocol === "modern SDK envelope" && method === "tools/call"
+            ? { ...params, requestState: "stale" }
+            : params;
+        return f.app(f.modernRequest(token, method, data));
+      };
+      const arguments_ = { repo: "alice/demo", title: "Lost response" };
+      const create = (token: string, grant?: string) =>
+        post(token, "tools/call", {
+          name: "issue_create",
+          arguments: { ...arguments_, _approval: grant },
+        });
+      const reader = await mint({ scope: "forgejo:read" });
+      const listed = await post(reader, "tools/list");
+      expect(listed.status).toBe(200);
+      expect((await listed.json()).result.tools).toContainEqual(
+        expect.objectContaining({ name: "issue_create" }),
+      );
+      const rejected = await create("invalid");
+      expect(rejected.status).toBe(401);
+      expect(rejected.headers.get("www-authenticate")).toContain('error="invalid_token"');
+      const denied = await create(reader);
+      expect(denied.status).toBe(403);
+      expect(denied.headers.get("www-authenticate")).toContain(
+        'error="insufficient_scope", scope="forgejo:read forgejo:write"',
+      );
+      expect(f.effectConnections()).toBe(0);
+
+      const writer = await mint();
+      const plan = await create(writer);
+      expect(plan.status).toBe(200);
+      const { error } = (await plan.json()).result.structuredContent;
+      expect(error.code).toBe("approval.required");
+      expect(sends).toEqual([]);
+      const result = await create(writer, error.details.approve._approval);
+      expect(result.status).toBe(200);
+      const issued = [...f.state.issued.entries()].find(([, token]) =>
+        token.scopes.includes("write:issue"),
+      );
+      expect(issued).toBeDefined();
+      expect(issued?.[1].scopes).toEqual(writeForgejoScopes.split(" "));
+      expect(sends.map(({ body, ...request }) => ({ ...request, body: JSON.parse(body) }))).toEqual(
+        [
+          {
+            method: "POST",
+            path: "/api/v1/repos/alice/demo/issues",
+            body: { title: "Lost response", assignees: [] },
+            authorization: `token ${issued?.[0]}`,
+          },
+        ],
+      );
+      expect(f.state.writes).toBe(1);
+      expect((await result.json()).result).toMatchObject({
+        isError: true,
+        structuredContent: {
+          status: "error",
+          error: { code: "issue.network" },
+          effects: [{ action: "issue.create", state: "unknown", details: { transmitted: true } }],
+          next_steps: [],
+        },
+      });
+      expect(f.effectConnections()).toBe(2);
+      // Legacy frames every exchange; modern compatibility frames only the two admitted calls.
+      expect(f.sdkServers()).toBe(
+        protocol === "legacy" ? 3 : protocol === "modern SDK envelope" ? 2 : 0,
+      );
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        upstream.close((error) => (error ? reject(error) : resolve()));
+        upstream.closeAllConnections();
+      });
+    }
+  },
+);
 
 test("HTTP MCP exploration tools read repository files through the core api command", async () => {
   const f = fixture({ readOnly: true });
@@ -1002,6 +1317,643 @@ test("2026-07-28 clients discover the server, list tools, and call them over HTT
   expect(mismatched.status).toBe(400);
 });
 
+test.each(["application/json, text/event-stream", "application/json", "absent"])(
+  "modern Effect admission does not require SSE Accept (Accept: %s)",
+  async (accept) => {
+    const f = fixture({ readOnly: true });
+    const request = f.modernRequest(await mint({ scope: "forgejo:read" }), "tools/call", {
+      name: "repo_view",
+      arguments: { repo: "alice/demo" },
+    });
+    if (accept === "absent") request.headers.delete("Accept");
+    else request.headers.set("Accept", accept);
+    const response = await f.app(request);
+    expect(response.status).toBe(200);
+    expect((await response.json()).result.structuredContent.status).toBe("success");
+    expect(f.sdkServers()).toBe(0);
+  },
+);
+
+test("the standard Effect endpoint matches modern tools and their wire results", async () => {
+  const effect = fixture({ readOnly: true });
+  const token = await mint({ scope: "forgejo:read" });
+  for (const [method, params] of [
+    ["server/discover", {}],
+    ["tools/list", {}],
+    [
+      "tools/call",
+      { name: "repo_file", arguments: { repo: "alice/demo", path: "README.md", ref: "v1.0.0" } },
+    ],
+    ["tools/call", { name: "repo_file", arguments: { repo: "alice/demo", path: "missing.txt" } }],
+    ["tools/call", { name: "repo_view", arguments: { repo: "alice/demo", host: "other" } }],
+    ["tools/call", { name: "issue_create" }],
+  ] as const) {
+    const request = effect.modernRequest(token, method, params);
+    const [old, replacement] = await Promise.all([
+      effect.sdkRead(request.clone()),
+      effect.app(request),
+    ]);
+    expect(replacement.status).toBe(old.status);
+    expect(await replacement.json()).toEqual(await old.json());
+  }
+  // An SDK server would be instantiated by the existing framework for these requests.
+  const request = effect.modernRequest("invalid", "tools/list");
+  request.headers.delete("Accept");
+  expect((await effect.app(request)).status).toBe(401);
+  expect(effect.sdkServers()).toBe(0);
+  expect(effect.state.exchanges).toBe(1);
+  expect(effect.state.exchangeBodies[0]?.get("scope")).toBe(readForgejoScopes);
+});
+
+test.each([
+  ["Mcp-Name", "=?base64?cmVwb192aWV3?="],
+  ["Origin", ""],
+  ["Content-Type", "application/json;q=0"],
+] as const)("valid modern %s headers still take the Effect path", async (header, value) => {
+  const effect = fixture({ readOnly: true });
+  const token = await mint({ scope: "forgejo:read" });
+  const params = { name: "repo_view", arguments: { repo: "alice/demo" } };
+  const request = effect.modernRequest(token, "tools/call", params);
+  request.headers.set(header, value);
+  const [old, replacement] = await Promise.all([
+    effect.sdkRead(request.clone()),
+    effect.app(request),
+  ]);
+  expect(replacement.status).toBe(200);
+  expect(await replacement.json()).toEqual(await old.json());
+  expect(effect.sdkServers()).toBe(0);
+});
+
+test("a legacy Streamable HTTP client negotiates and uses standard Effect tools", async () => {
+  const effect = fixture({ readOnly: true });
+  const token = await mint({ scope: "forgejo:read" });
+  const client = new Client({ name: "legacy-effect", version: "1" });
+  const transport = new StreamableHTTPClientTransport(new URL(resource), {
+    requestInit: { headers: { Authorization: `Bearer ${token}` } },
+    fetch: (input, init) => effect.app(new Request(input, init)),
+  });
+  try {
+    await client.connect(transport);
+    expect(client.getServerVersion()).toMatchObject({ name: "forgejo" });
+    expect((await client.listTools()).tools).toEqual(
+      (await effect.modern(token, "tools/list")).body.result.tools,
+    );
+    const params = { name: "repo_branches", arguments: { repo: "alice/demo" } };
+    const legacyCall = await client.callTool(params);
+    expect(legacyCall).toMatchObject({ isError: false, structuredContent: { status: "success" } });
+    const invalid = { name: "repo_view", arguments: { host: "other" } };
+    expect(await client.callTool(invalid)).toMatchObject({
+      isError: true,
+      content: [{ text: "Invalid tool arguments" }],
+    });
+    expect(effect.effectConnections()).toBe(1);
+    // Legacy batching remains at the SDK framing layer; both reads share the HTTP identity.
+    const request = effect.modernRequest(token, "tools/call", params);
+    const headers = new Headers(request.headers);
+    headers.set("MCP-Protocol-Version", "2025-11-25");
+    headers.delete("Mcp-Method");
+    headers.delete("Mcp-Name");
+    const batch = new Request(resource, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(
+        [1, 2].map((id) => ({ jsonrpc: "2.0", id, method: "tools/call", params })),
+      ),
+    });
+    const response = await effect.app(batch);
+    expect(response.status).toBe(200);
+    const byId = (a: { id: number }, b: { id: number }) => a.id - b.id;
+    expect((await response.json()).sort(byId)).toEqual(
+      [1, 2].map((id) => ({ jsonrpc: "2.0", id, result: legacyCall })),
+    );
+    expect(effect.effectConnections()).toBe(2);
+  } finally {
+    await client.close();
+  }
+});
+
+test("modern SDK compatibility responses and the write scope challenge survive the Effect cutover", async () => {
+  const effect = fixture();
+  const token = await mint({ scope: "forgejo:read" });
+  const params = { name: "repo_view", arguments: { repo: "alice/demo" } };
+  for (const [header, value] of [
+    ["Mcp-Name", "issue_create"],
+    ["Mcp-Name", "=?base64?invalid?="],
+    ["Mcp-Name", "=?base64?/w==?="], // Invalid UTF-8.
+    ["Mcp-Name", "=?base64?Zh==?="], // Nonzero padding bits.
+    ["Mcp-Method", "tools/list"],
+    ["Mcp-Protocol-Version", null],
+    ["Content-Type", "text/plain"],
+  ] as const) {
+    const request = effect.modernRequest(token, "tools/call", params);
+    if (value === null) request.headers.delete(header);
+    else request.headers.set(header, value);
+    const [old, replacement] = await Promise.all([
+      effect.sdkRead(request.clone()),
+      effect.app(request),
+    ]);
+    expect(replacement.status).toBe(old.status);
+    expect(await replacement.json()).toEqual(await old.json());
+  }
+  // These names are accepted by the SDK but decoded differently by Effect 4.2.
+  const sdkServersBeforeNames = effect.sdkServers();
+  for (const [name, header] of [
+    ["repo_view", "=?base64?77u/cmVwb192aWV3?="],
+    ["unknowné", "unknowné"],
+  ] as const) {
+    const request = effect.modernRequest(token, "tools/call", {
+      name,
+      arguments: { host: "other" },
+    });
+    request.headers.set("Mcp-Name", header);
+    const [old, replacement] = await Promise.all([
+      effect.sdkRead(request.clone()),
+      effect.app(request),
+    ]);
+    expect(old.status).toBe(200);
+    expect(replacement.status).toBe(old.status);
+    expect(await replacement.json()).toEqual(await old.json());
+  }
+  expect(effect.sdkServers()).toBe(sdkServersBeforeNames);
+  const cursor = await effect.modern(
+    token,
+    "tools/list",
+    { cursor: "ignored-by-sdk" },
+    tasksCapability,
+  );
+  expect(cursor).toEqual(await effect.modern(token, "tools/list", {}, tasksCapability));
+  expect(cursor.body.result.tools).toContainEqual(expect.objectContaining({ name: "watch_pr" }));
+  expect(effect.sdkServers()).toBe(sdkServersBeforeNames + 1);
+  for (const malformed of [
+    { ...params, arguments: [] },
+    { ...params, requestState: 42 },
+    { ...params, requestState: "stale" },
+  ]) {
+    const request = effect.modernRequest(token, "tools/call", malformed);
+    const [old, next] = await Promise.all([effect.sdkRead(request.clone()), effect.app(request)]);
+    expect(next.status).toBe(old.status);
+    expect(await next.json()).toEqual(await old.json());
+  }
+  // SDK 2.4 accepts the string state and delegates the one admitted read to Effect.
+  expect(effect.effectConnections()).toBe(1);
+  const write = effect.modernRequest(token, "tools/call", { name: "issue_create" });
+  const denied = await effect.app(write);
+  expect(denied.status).toBe(403);
+  expect(denied.headers.get("www-authenticate")).toContain('scope="forgejo:read forgejo:write"');
+  expect(effect.effectConnections()).toBe(1);
+  expect(effect.state.writes).toBe(0);
+});
+
+test("default modern discovery and a guarded call do not construct an SDK server", async () => {
+  const f = fixture();
+  const token = await mint();
+  expect((await f.modern(token, "server/discover")).body.result.supportedVersions).toEqual([
+    "2026-07-28",
+  ]);
+  expect((await f.modern(token, "tools/list")).body.result.tools).toContainEqual(
+    expect.objectContaining({ name: "issue_create" }),
+  );
+  expect(
+    (
+      await f.modern(token, "tools/call", {
+        name: "issue_create",
+        arguments: { repo: "alice/demo", title: "Plan before sending" },
+      })
+    ).body.result.structuredContent.error.code,
+  ).toBe("approval.required");
+  expect(f.state.writes).toBe(0);
+  expect(f.sdkServers()).toBe(0);
+  expect(f.effectConnections()).toBe(1);
+});
+
+test("the deployed MCP entrypoint reports a lost write and still serves SQLite Tasks", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "forgejo-mcp-entry-"));
+  directories.push(directory);
+  const databasePath = join(directory, "data", "tasks.sqlite");
+  // Production config requires a fixed port and an exact public Host.
+  const reservation = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+  const { origin: publicUrl, port } = reservation.url;
+  await reservation.stop(true);
+  const endpoint = `${publicUrl}/mcp`;
+  let fake: ReturnType<typeof fakeUpstream>;
+  const writes: { body: unknown; authorization: string | undefined }[] = [];
+  const upstream = createServer(async (request, response) => {
+    try {
+      request.setEncoding("utf8");
+      let body = "";
+      for await (const chunk of request) body += chunk;
+      const path = request.url!;
+      const base = path === "/.well-known/jwks.json" ? fapi : `http://${request.headers.host}`;
+      const headers = new Headers();
+      for (const [name, value] of Object.entries(request.headers))
+        if (value !== undefined) headers.set(name, Array.isArray(value) ? value.join(", ") : value);
+      const answer = await fake.fetchAdapter(new URL(path, base), {
+        method: request.method!,
+        headers,
+        redirect: "error",
+        ...(body ? { body } : {}),
+      });
+      if (request.method === "POST" && path === "/api/v1/repos/alice/demo/issues") {
+        writes.push({ body: JSON.parse(body), authorization: request.headers.authorization });
+        // Drop just this response; keep the upstream listening to detect any replay.
+        request.socket.destroy();
+        return;
+      }
+      response.writeHead(answer.status, Object.fromEntries(answer.headers));
+      response.end(Buffer.from(await answer.arrayBuffer()));
+    } catch (error) {
+      response.writeHead(500).end(String(error));
+    }
+  });
+  await new Promise<void>((resolve, reject) => {
+    upstream.once("error", reject);
+    upstream.listen(0, "127.0.0.1", resolve);
+  });
+  try {
+    const address = upstream.address();
+    if (!address || typeof address === "string") throw new Error("Expected loopback address");
+    const host = `http://127.0.0.1:${address.port}`;
+    fake = fakeUpstream({ ...config, publicUrl, forgejoHost: host });
+    fake.ci.statuses.c0ffee1 = [{ context: "build", status: "pending" }];
+    // Clerk requires an HTTPS issuer. Map only its fake origin to the loopback server; the JWT
+    // still carries its Clerk issuer, while Forgejo uses real HTTP directly.
+    const preload = join(directory, "local-clerk.ts");
+    await writeFile(
+      preload,
+      `
+const fetchLoopback = globalThis.fetch;
+globalThis.fetch = (input, init) => {
+  const url = new URL(input instanceof Request ? input.url : input);
+  if (url.origin === ${JSON.stringify(fapi)}) {
+    return fetchLoopback(new URL(url.pathname + url.search, ${JSON.stringify(host)}), init);
+  }
+  if (url.origin !== ${JSON.stringify(host)}) throw new Error("Unexpected test upstream");
+  return fetchLoopback(input, init);
+};`,
+    );
+    const executable = process.env.FORGEJO_MCP_TEST_BIN;
+    const source = fileURLToPath(new URL("../packages/forgejo-mcp/src/main.ts", import.meta.url));
+    const child = Bun.spawn(executable ? [executable] : [process.execPath, source], {
+      env: {
+        ...process.env,
+        BUN_OPTIONS: `--preload=${preload}`,
+        CLERK_FRONTEND_API: fapi,
+        CLERK_PUBLISHABLE_KEY: config.clerkPublishableKey,
+        FORGEJO_HOST: host,
+        FORGEJO_EXCHANGE_CLIENT_ID: config.forgejoExchangeClientId,
+        FORGEJO_EXCHANGE_CLIENT_SECRET: config.forgejoExchangeClientSecret,
+        FORGEJO_EXCHANGE_SOURCE: config.forgejoExchangeSource,
+        MCP_PUBLIC_URL: publicUrl,
+        MCP_LISTEN_HOST: "127.0.0.1",
+        MCP_PORT: port,
+        MCP_READ_ONLY: "false",
+        MCP_ALLOWED_USERS: "alice",
+        MCP_ALLOWED_ORIGINS: "",
+        MCP_APPROVAL_KEY: config.approvalKey,
+        MCP_ENCRYPTION_KEY: config.encryptionKey,
+        MCP_DATABASE_PATH: databasePath,
+        NO_PROXY: "127.0.0.1",
+        no_proxy: "127.0.0.1",
+      },
+      stdout: "ignore",
+      stderr: "pipe",
+      timeout: 7000,
+      killSignal: "SIGKILL",
+    });
+    const stderr = new Response(child.stderr).text();
+    try {
+      const health = `${publicUrl}/healthz`;
+      let ready = false;
+      const deadline = performance.now() + 2500;
+      while (!ready && child.exitCode === null && performance.now() < deadline) {
+        ready = await fetch(health, { signal: AbortSignal.timeout(300) }).then(
+          (response) => response.ok,
+          () => false,
+        );
+        if (!ready) await Bun.sleep(25);
+      }
+      if (!ready) throw new Error(`MCP did not become ready at ${health}`);
+      expect((await stat(databasePath)).mode & 0o777).toBe(0o600);
+      const [writer, reader] = await Promise.all([
+        mint({ aud: endpoint }),
+        mint({ aud: endpoint, scope: "forgejo:read" }),
+      ]);
+      const post = async (
+        token: string,
+        method: string,
+        params?: Record<string, unknown>,
+        capabilities?: Record<string, unknown>,
+      ) => {
+        const request = modernEnvelope(endpoint, token, method, params, capabilities);
+        const response = await fetch(request, { signal: AbortSignal.timeout(1500) });
+        return { status: response.status, body: await response.json() };
+      };
+      expect((await post(reader, "server/discover")).body.result.capabilities.extensions).toEqual(
+        tasksCapability.extensions,
+      );
+      const tools = (await post(reader, "tools/list", {}, tasksCapability)).body.result.tools;
+      expect(tools).toContainEqual(expect.objectContaining({ name: "issue_create" }));
+      expect(tools).toContainEqual(expect.objectContaining({ name: "watch_pr" }));
+      const create = (token: string, grant?: string) =>
+        post(token, "tools/call", {
+          name: "issue_create",
+          arguments: {
+            repo: "alice/demo",
+            title: "Lost response at the entrypoint",
+            _approval: grant,
+          },
+        });
+      expect((await create(reader)).status).toBe(403);
+      const planned = await create(writer);
+      expect(planned.body.result.structuredContent.error.code).toBe("approval.required");
+      expect(writes).toEqual([]);
+      const interrupted = await create(
+        writer,
+        planned.body.result.structuredContent.error.details.approve._approval,
+      );
+      expect(interrupted).toMatchObject({
+        status: 200,
+        body: {
+          result: {
+            isError: true,
+            structuredContent: {
+              error: { code: "issue.network" },
+              effects: [
+                { action: "issue.create", state: "unknown", details: { transmitted: true } },
+              ],
+              next_steps: [],
+            },
+          },
+        },
+      });
+      const watched = await post(
+        reader,
+        "tools/call",
+        { name: "watch_pr", arguments: { repo: "alice/demo", pr: 7 } },
+        tasksCapability,
+      );
+      expect(watched).toMatchObject({
+        status: 200,
+        body: { result: { resultType: "task", status: "working" } },
+      });
+      const params = { taskId: watched.body.result.taskId };
+      expect(params.taskId).toMatch(/^[A-Za-z0-9_-]{16,128}$/);
+      expect((await post(reader, "tasks/get", params, tasksCapability)).body.result).toMatchObject({
+        ...params,
+        status: "working",
+      });
+      expect(
+        (await post(reader, "tasks/cancel", params, tasksCapability)).body.result,
+      ).toMatchObject({ resultType: "complete" });
+      expect((await post(reader, "tasks/get", params, tasksCapability)).body.result).toMatchObject({
+        ...params,
+        status: "cancelled",
+      });
+      const issued = [...fake.state.issued.entries()].find(([, grant]) =>
+        grant.scopes.includes("write:issue"),
+      );
+      expect(writes).toEqual([
+        {
+          body: { title: "Lost response at the entrypoint", assignees: [] },
+          authorization: `token ${issued?.[0]}`,
+        },
+      ]);
+    } catch (error) {
+      child.kill("SIGTERM");
+      const log = await stderr;
+      if (!log.includes("Forgejo MCP listening")) throw new Error(log, { cause: error });
+      throw error;
+    } finally {
+      child.kill("SIGTERM");
+      await child.exited;
+      await stderr;
+    }
+    expect(child.exitCode).toBe(0);
+  } finally {
+    const closed = new Promise<void>((resolve) => upstream.close(() => resolve()));
+    upstream.closeAllConnections();
+    await closed;
+  }
+}, 10_000);
+
+test("the Effect HTTP transport keeps overlapping identities and cancellation request-scoped", async () => {
+  const effect = fixture({ readOnly: true });
+  const [alice, bob] = await Promise.all([mint(), mint({ sub: "user_bob" })]);
+  const params = { name: "repo_view", arguments: { repo: "alice/demo" } };
+  const controller = new AbortController();
+  const aliceReading = Promise.withResolvers<AbortSignal | undefined>();
+  const release = Promise.withResolvers<void>();
+  const callers: string[] = [];
+  effect.state.beforeRepoRead = async (login, signal) => {
+    callers.push(login);
+    if (login === "alice") {
+      aliceReading.resolve(signal);
+      await release.promise;
+    }
+    signal?.throwIfAborted();
+  };
+  const aliceCall = effect.app(
+    new Request(effect.modernRequest(alice, "tools/call", params), { signal: controller.signal }),
+  );
+  try {
+    const upstreamSignal = await Promise.race([
+      aliceReading.promise,
+      aliceCall.then(() => {
+        throw new Error("Alice's call finished without reading Forgejo");
+      }),
+    ]);
+    const bobCall = await effect.modern(bob, "tools/call", params);
+    expect(bobCall.body.result).toMatchObject({ isError: false });
+    expect(callers).toEqual(["alice", "bob"]);
+    controller.abort();
+    expect(upstreamSignal?.aborted).toBe(true);
+  } finally {
+    release.resolve();
+  }
+  expect((await aliceCall).status).toBe(499);
+});
+
+test("the authenticated Effect workflow tool shares approvals and scope across modern and legacy framing", async () => {
+  const sends: unknown[] = [];
+  let dropConnection = false;
+  const upstream = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request, server) {
+      expect(request.method).toBe("POST");
+      expect(new URL(request.url).pathname).toBe(
+        "/api/v1/repos/alice/demo/actions/workflows/ci.yml/dispatches",
+      );
+      expect(request.headers.get("authorization")).toStartWith("token forgejo-");
+      sends.push(await request.json());
+      if (dropConnection) await server.stop(true);
+      return Response.json({ id: 7, run_number: 3 }, { status: 201 });
+    },
+  });
+  try {
+    const origin = `http://127.0.0.1:${upstream.port}`;
+    const effect = fixture({}, ":memory:", { workflow: origin });
+    const readOnly = fixture({ readOnly: true });
+    const writer = await mint();
+    const call = (server: typeof effect, token: string, extra: Record<string, unknown> = {}) =>
+      server.modern(token, "tools/call", {
+        name: "workflow_run",
+        arguments: { repo: "alice/demo", workflow: "ci.yml", ref: "main", ...extra },
+      });
+    expect((await call(effect, "invalid")).status).toBe(401);
+    expect((await call(effect, await mint({ scope: "forgejo:read" }))).status).toBe(403);
+    expect((await call(readOnly, writer)).body.result).toMatchObject({ isError: true });
+    expect(await call(effect, writer, { host: "http://127.0.0.1:1" })).toMatchObject({
+      body: { result: { isError: true, content: [{ text: "Invalid tool arguments" }] } },
+    });
+    const dry = await call(effect, writer, { _dry_run: true });
+    const parameterized = effect.modernRequest(writer, "tools/call", {
+      name: "workflow_run",
+      arguments: { repo: "alice/demo", workflow: "ci.yml", ref: "main", _dry_run: true },
+    });
+    parameterized.headers.set("Content-Type", "application/json;q=0");
+    const parameterizedResponse = await effect.app(parameterized);
+    expect({
+      status: parameterizedResponse.status,
+      body: await parameterizedResponse.json(),
+    }).toEqual(dry);
+    expect(dry.body.result.structuredContent.effects).toMatchObject([{ state: "planned" }]);
+    expect(effect.sdkServers()).toBe(0);
+    const effectConnectionsAfterDryRun = effect.effectConnections();
+    const legacyDryRun = {
+      name: "workflow_run",
+      arguments: { repo: "alice/demo", workflow: "ci.yml", ref: "main", _dry_run: true },
+    };
+    expect((await effect.rpc(writer, "tools/call", legacyDryRun)).structuredContent).toEqual(
+      dry.body.result.structuredContent,
+    );
+    expect(effect.sdkServers()).toBe(1);
+    expect(effect.effectConnections()).toBe(effectConnectionsAfterDryRun + 1);
+    const planned = await call(effect, writer);
+    expect(planned.body.result).toMatchObject({
+      isError: true,
+      structuredContent: {
+        error: { code: "approval.required" },
+        effects: [{ state: "planned" }],
+      },
+    });
+    const { _approval } = planned.body.result.structuredContent.error.details.approve;
+    expect(await call(effect, writer, { _approval: `${_approval}tampered` })).toEqual(planned);
+    expect(
+      (await call(effect, await mint({ sub: "user_bob" }), { _approval })).body.result
+        .structuredContent.error.code,
+    ).toBe("approval.required");
+    const malformed = async (header: string, value: string | null) => {
+      const request = effect.modernRequest(writer, "tools/call", {
+        name: "workflow_run",
+        arguments: { repo: "alice/demo", workflow: "ci.yml", ref: "main", _approval },
+      });
+      if (value === null) request.headers.delete(header);
+      else request.headers.set(header, value);
+      const response = await effect.app(request);
+      return { status: response.status, body: await response.json() };
+    };
+    for (const [header, value, status] of [
+      ["Content-Type", "text/plain", 415],
+      ["Mcp-Name", "repo_view", 400],
+      ["Mcp-Name", null, 400],
+      ["Mcp-Method", "tools/list", 400],
+    ] as const) {
+      expect((await malformed(header, value)).status).toBe(status);
+    }
+    const malformedArguments = (args: unknown) =>
+      effect.modern(writer, "tools/call", { name: "workflow_run", arguments: args });
+    for (const args of [null, [], "invalid"]) {
+      expect(await malformedArguments(args)).toMatchObject({
+        status: 200,
+        body: { error: { code: -32602 } },
+      });
+    }
+    expect(sends).toHaveLength(0);
+    const sdkServersBeforeWrites = effect.sdkServers();
+    const effectConnectionsBeforeWrites = effect.effectConnections();
+    const succeeded = await call(effect, writer, { _approval });
+    expect(succeeded.body.result.structuredContent).toMatchObject({
+      status: "success",
+      result: { run: { id: 7, index_in_repo: 3 } },
+      effects: [{ state: "succeeded" }],
+    });
+    expect(sends).toEqual([{ ref: "main", inputs: {}, return_run_info: true }]);
+    dropConnection = true;
+    const interrupted = await call(effect, writer, { _approval });
+    expect(interrupted.status).toBe(200);
+    expect(interrupted.body.result.structuredContent).toMatchObject({
+      status: "error",
+      error: { code: "actions.network" },
+      effects: [{ state: "unknown", details: { transmitted: true } }],
+      next_steps: [],
+    });
+    expect(sends).toHaveLength(2);
+    expect(effect.sdkServers()).toBe(sdkServersBeforeWrites);
+    expect(effect.effectConnections()).toBe(effectConnectionsBeforeWrites + 2);
+  } finally {
+    upstream.stop(true);
+  }
+});
+
+test.each([
+  ["workflow_run", 403, "auth.required", "failed"],
+  ["workflow_run", 502, "actions.request_failed", "unknown"],
+  ["issue_create", 403, "auth.required", "failed"],
+  ["issue_create", 502, "issue.request_failed", "unknown"],
+] as const)(
+  "authenticated %s classifies HTTP %i without a fallback send",
+  async (name, upstreamStatus, code, state) => {
+    const sends: string[] = [];
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        sends.push(`${request.method} ${new URL(request.url).pathname}`);
+        await request.text();
+        return Response.json({}, { status: upstreamStatus });
+      },
+    });
+    try {
+      const origin = `http://127.0.0.1:${upstream.port}`;
+      const f = fixture({}, ":memory:", { issues: origin, workflow: origin });
+      const writer = await mint();
+      const isWorkflow = name === "workflow_run";
+      const args = {
+        repo: "alice/demo",
+        ...(isWorkflow ? { workflow: "ci.yml", ref: "main" } : { title: "Fixture" }),
+      };
+      const call = (token: string, extra = {}) =>
+        f.modern(token, "tools/call", { name, arguments: { ...args, ...extra } });
+      expect((await call(await mint({ scope: "forgejo:read" }))).status).toBe(403);
+      const plan = (await call(writer)).body.result.structuredContent;
+      expect(plan.error?.code).toBe("approval.required");
+      expect(
+        (await call(writer, { _approval: "invalid" })).body.result.structuredContent.error.code,
+      ).toBe("approval.required");
+      expect(sends).toEqual([]);
+      const response = await call(writer, plan.error.details.approve);
+      expect(response.status).toBe(200);
+      const result = response.body.result;
+      expect(result).toMatchObject({
+        isError: true,
+        structuredContent: { error: { code }, effects: [{ state }], next_steps: [] },
+      });
+      expect(result.structuredContent.effects[0]?.details.transmitted).toBe(
+        state === "unknown" ? true : undefined,
+      );
+      expect(f.sdkServers()).toBe(0);
+      expect(sends).toEqual([
+        isWorkflow
+          ? "POST /api/v1/repos/alice/demo/actions/workflows/ci.yml/dispatches"
+          : "POST /api/v1/repos/alice/demo/issues",
+      ]);
+    } finally {
+      upstream.stop(true);
+    }
+  },
+);
+
 test("CORS preflight allows the 2026-07-28 routing headers", async () => {
   const f = fixture();
   const preflight = await f.app(
@@ -1028,11 +1980,15 @@ test("read-only policy hides writes, never steps up, and rejects direct calls", 
       (tool: { annotations: { readOnlyHint: boolean } }) => tool.annotations.readOnlyHint,
     ),
   ).toBe(true);
-  const direct = await f.rpc(token, "tools/call", {
-    name: "issue_create",
-    arguments: { repo: "alice/demo", title: "x" },
+  const create = { name: "issue_create", arguments: { repo: "alice/demo", title: "x" } };
+  expect((await f.rpc(token, "tools/call", create)).isError).toBe(true);
+  const modern = await f.modern(token, "tools/list");
+  expect(modern.status).toBe(200);
+  expect(modern.body.result.tools).toEqual(tools.tools);
+  expect(await f.modern(token, "tools/call", create)).toMatchObject({
+    status: 200,
+    body: { result: { isError: true } },
   });
-  expect(direct.isError).toBe(true);
   expect(f.state.writes).toBe(0);
 });
 
@@ -1158,7 +2114,64 @@ test("configuration requires Clerk settings, Forgejo exchange credentials and a 
 
 const tasksCapability = { extensions: { "io.modelcontextprotocol/tasks": {} } };
 
-test("watch_pr is offered only to requests that declare the tasks extension", async () => {
+test("the standard Effect route answers a completed watch with the existing modern result", async () => {
+  const effect = fixture({ readOnly: true });
+  effect.ci.statuses.c0ffee1 = [{ context: "build", status: "success" }];
+  const token = await mint({ scope: "forgejo:read" });
+  const params = { name: "watch_pr", arguments: { repo: "alice/demo", pr: 7 } };
+  const denied = await effect.modern("invalid", "tools/call", params, tasksCapability);
+  expect(denied.status).toBe(401);
+  expect(effect.effectConnections()).toBe(0);
+  const request = effect.modernRequest(token, "tools/call", params, tasksCapability);
+  const [old, replacement] = await Promise.all([
+    effect.sdkRead(request.clone()),
+    effect.app(request),
+  ]);
+  expect(replacement.status).toBe(200);
+  expect(replacement.headers.get("content-type")).toBe(old.headers.get("content-type"));
+  expect(await replacement.json()).toEqual(await old.json());
+  expect(effect.sdkServers()).toBe(0);
+  expect(effect.effectConnections()).toBe(1);
+});
+
+test("the Effect Tasks adapter preserves SDK admission and negotiation errors", async () => {
+  const effect = fixture({ readOnly: true });
+  const token = await mint({ scope: "forgejo:read" });
+  const watch = { name: "watch_pr", arguments: { repo: "alice/demo", pr: 7 } };
+  const get = { taskId: "unknown-task" };
+  const compare = async (request: Request) => {
+    const [old, next] = await Promise.all([effect.sdkRead(request.clone()), effect.app(request)]);
+    expect(next.status).toBe(old.status);
+    expect(next.headers.get("content-type")).toBe(old.headers.get("content-type"));
+    const result = await next.json();
+    expect(result).toEqual(await old.json());
+    return result.error.code;
+  };
+
+  for (const [method, params] of [
+    ["tools/call", watch],
+    ["tasks/get", get],
+    ["tasks/cancel", get],
+  ] as const) {
+    expect(await compare(effect.modernRequest(token, method, params))).toBe(-32021);
+  }
+  expect(effect.sdkServers()).toBe(0);
+
+  const mismatched = effect.modernRequest(token, "tasks/get", get, tasksCapability);
+  mismatched.headers.set("Mcp-Name", "different-task");
+  expect(await compare(mismatched)).toBe(-32020);
+  expect(
+    await compare(effect.modernRequest(token, "tasks/cancel", { taskId: 12 }, tasksCapability)),
+  ).toBe(-32602);
+  expect(
+    await compare(
+      effect.modernRequest(token, "tools/call", { ...watch, requestState: 12 }, tasksCapability),
+    ),
+  ).toBe(-32602);
+  expect(effect.effectConnections()).toBe(0);
+});
+
+test("watch_pr requires the Tasks extension", async () => {
   const f = fixture({ readOnly: true });
   const token = await mint({ scope: "forgejo:read" });
   const discovered = await f.modern(token, "server/discover");
@@ -1171,8 +2184,6 @@ test("watch_pr is offered only to requests that declare the tasks extension", as
     );
   expect(await names({})).not.toContain("watch_pr");
   expect(await names(tasksCapability)).toContain("watch_pr");
-  const legacy = await f.rpc(token, "tools/list");
-  expect(legacy.tools.map((tool: { name: string }) => tool.name)).not.toContain("watch_pr");
   const tool = (await f.modern(token, "tools/list", {}, tasksCapability)).body.result.tools.find(
     (item: { name: string }) => item.name === "watch_pr",
   );
@@ -1194,9 +2205,43 @@ test("watch_pr is offered only to requests that declare the tasks extension", as
     const denied = await f.modern(token, method, { taskId: "anything" });
     expect(denied.body.error).toMatchObject({ code: -32021, data: required });
   }
+  expect(f.sdkServers()).toBe(0);
+  const legacy = await f.rpc(token, "tools/list");
+  expect(legacy.tools.map((tool: { name: string }) => tool.name)).not.toContain("watch_pr");
 });
 
-test("watch_pr returns a durable task for running CI and completes it on tasks/get", async () => {
+test("watch timeout accepts only integer minutes in the advertised range before connecting", async () => {
+  const f = fixture({ readOnly: true });
+  const token = await mint({ scope: "forgejo:read" });
+  const watch = (timeoutMinutes: unknown) =>
+    f.modern(
+      token,
+      "tools/call",
+      {
+        name: "watch_pr",
+        arguments: { repo: "alice/demo", pr: 7, timeoutMinutes },
+      },
+      tasksCapability,
+    );
+  for (const timeout of [0, 121, 1.5, "30", null]) {
+    const response = await watch(timeout);
+    expect(response.body.result).toMatchObject({
+      isError: true,
+      content: [{ text: "Invalid tool arguments" }],
+    });
+  }
+  expect(f.effectConnections()).toBe(0);
+  for (const timeout of [undefined, 1, 120]) {
+    const response = await watch(timeout);
+    expect(response.body.result).toMatchObject({
+      resultType: "task",
+      ttlMs: ((timeout ?? 30) + 60) * 60_000,
+    });
+  }
+  expect(f.effectConnections()).toBe(3);
+});
+
+test("watch_pr returns a pollable durable task", async () => {
   const f = fixture({ readOnly: true });
   const token = await mint({ scope: "forgejo:read" });
   f.ci.statuses.c0ffee1 = [
@@ -1213,6 +2258,7 @@ test("watch_pr returns a durable task for running CI and completes it on tasks/g
   const task = created.body.result;
   expect(task).toMatchObject({
     resultType: "task",
+    content: [],
     status: "working",
     ttlMs: 90 * 60_000,
     pollIntervalMs: 10_000,
@@ -1222,7 +2268,9 @@ test("watch_pr returns a durable task for running CI and completes it on tasks/g
   expect(Number.isNaN(Date.parse(task.lastUpdatedAt))).toBe(false);
 
   const get = () => f.modern(token, "tasks/get", { taskId: task.taskId }, tasksCapability);
-  const working = (await get()).body.result;
+  const encoded = f.modernRequest(token, "tasks/get", { taskId: task.taskId }, tasksCapability);
+  encoded.headers.set("Mcp-Name", `=?base64?${Buffer.from(task.taskId).toString("base64")}?=`);
+  const working = (await (await f.app(encoded)).json()).result;
   expect(working).toMatchObject({ taskId: task.taskId, status: "working", ttlMs: 90 * 60_000 });
   expect(working.statusMessage).toBe("1 of 2 checks finished on c0ffee1; pending: test");
   expect(working.result).toBeUndefined();
@@ -1255,6 +2303,179 @@ test("watch_pr returns a durable task for running CI and completes it on tasks/g
   // The completed result is kept: later CI changes do not rewrite it.
   f.ci.statuses.c0ffee1 = [{ context: "build", status: "success" }];
   expect((await get()).body.result.result.structuredContent.outcome).toBe("failure");
+  expect(f.sdkServers()).toBe(0);
+});
+
+test.each([
+  ["standalone SDK", "status conversion"],
+  ["standalone SDK", "body getter"],
+  ["native HTTP", "status conversion"],
+  ["native HTTP", "body getter"],
+] as const)(
+  "%s sanitizes watch %s failures and retries only on the next poll",
+  async (transport, defect) => {
+    let malformed: "pull" | "status" | undefined = "pull";
+    const reads: string[] = [];
+    const wrapClient = (client: Awaited<ReturnType<typeof connectForgejo>>) => ({
+      ...client,
+      async invoke(...args: Parameters<typeof client.invoke>) {
+        const path = String(args[1].endpoint);
+        reads.push(path);
+        const outcome = await client.invoke(...args);
+        const step = path.includes("/commits/") ? "status" : "pull";
+        if (malformed !== step) return outcome;
+        if (defect === "status conversion")
+          return {
+            ...outcome,
+            result: { ...outcome.result, status: { toString: null, valueOf: null } },
+          };
+        const body = Object.defineProperty({}, step === "pull" ? "head" : "statuses", {
+          get() {
+            throw new Error("opaque reply getter");
+          },
+        });
+        return { ...outcome, result: { ...outcome.result, status: 200, body } };
+      },
+    });
+    const f = fixture({ readOnly: true }, ":memory:", {
+      wrapClient,
+      sdkConnect: async (options) =>
+        wrapClient(await connectForgejo({ ...options, fetch: f.fetchAdapter })),
+    });
+    const token = await mint({ scope: "forgejo:read" });
+    const send = async (method: string, params: Record<string, unknown>) => {
+      const request = f.modernRequest(token, method, params, tasksCapability);
+      const response = await (transport === "standalone SDK" ? f.sdkRead(request) : f.app(request));
+      expect(response.status).toBe(200);
+      const body = await response.json();
+      expect(body.error).toBeUndefined();
+      return body.result;
+    };
+    const create = () =>
+      send("tools/call", { name: "watch_pr", arguments: { repo: "alice/demo", pr: 7 } });
+    expect(await create()).toMatchObject({
+      resultType: "complete",
+      isError: true,
+      content: [
+        {
+          type: "text",
+          text: "Forgejo request failed; reconnect if your authorization has expired.",
+        },
+      ],
+    });
+    expect(reads).toEqual(["/repos/alice/demo/pulls/7"]);
+
+    malformed = undefined;
+    const task = await create();
+    const poll = () => send("tasks/get", { taskId: task.taskId });
+    expect(task.status).toBe("working");
+    f.ci.statuses.c0ffee1 = [{ context: "build", status: "success" }];
+    reads.length = 0;
+    malformed = "status";
+    expect(await poll()).toMatchObject({
+      taskId: task.taskId,
+      status: "working",
+      statusMessage: "Could not reach Forgejo; retrying",
+    });
+    const pullPath = "/repos/alice/demo/pulls/7";
+    const firstStatus = "/repos/alice/demo/commits/c0ffee1/status?page=1&limit=50";
+    expect(reads).toEqual([pullPath, firstStatus]);
+
+    malformed = undefined;
+    expect(await poll()).toMatchObject({
+      taskId: task.taskId,
+      status: "completed",
+      result: { structuredContent: { outcome: "success" } },
+    });
+    expect(reads).toEqual([
+      pullPath,
+      firstStatus,
+      pullPath,
+      firstStatus,
+      firstStatus.replace("page=1", "page=2"),
+    ]);
+    await poll();
+    expect(reads).toHaveLength(5);
+  },
+);
+
+test("an interrupted poll does not commit a late terminal Forgejo result", async () => {
+  const controller = new AbortController();
+  const reading = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let hold = false;
+  const f = fixture({ readOnly: true }, ":memory:", {
+    wrapClient: (client) => ({
+      ...client,
+      async invoke(...args) {
+        const result = await client.invoke(...args);
+        if (hold && String(args[1].endpoint).includes("/commits/")) {
+          reading.resolve();
+          // A compatibility client may finish even after its caller stopped waiting.
+          await release.promise;
+        }
+        return result;
+      },
+    }),
+  });
+  const token = await mint({ scope: "forgejo:read" });
+  const { body } = await f.modern(
+    token,
+    "tools/call",
+    {
+      name: "watch_pr",
+      arguments: { repo: "alice/demo", pr: 7 },
+    },
+    tasksCapability,
+  );
+  const params = { taskId: body.result.taskId };
+  f.ci.statuses.c0ffee1 = [{ context: "build", status: "success" }];
+  hold = true;
+  const poll = f.app(
+    new Request(f.modernRequest(token, "tasks/get", params, tasksCapability), {
+      signal: controller.signal,
+    }),
+  );
+  try {
+    await Promise.race([
+      reading.promise,
+      poll.then(() => {
+        throw new Error("Poll did not read Forgejo");
+      }),
+    ]);
+    controller.abort();
+    expect((await poll).status).toBe(499);
+  } finally {
+    release.resolve();
+  }
+  await Bun.sleep(25);
+  hold = false;
+  f.ci.statuses.c0ffee1 = [];
+  expect((await f.modern(token, "tasks/get", params, tasksCapability)).body.result.status).toBe(
+    "working",
+  );
+  expect(
+    (await f.modern(token, "tasks/cancel", params, tasksCapability)).body.result.resultType,
+  ).toBe("complete");
+  expect((await f.modern(token, "tasks/get", params, tasksCapability)).body.result.status).toBe(
+    "cancelled",
+  );
+});
+
+test("watch sanitizes a Forgejo head that cannot be encoded in a status URL", async () => {
+  const f = fixture({ readOnly: true });
+  f.ci.head = "\ud800";
+  const response = await f.modern(
+    await mint({ scope: "forgejo:read" }),
+    "tools/call",
+    { name: "watch_pr", arguments: { repo: "alice/demo", pr: 7 } },
+    tasksCapability,
+  );
+  expect(response.status).toBe(200);
+  expect(response.body.result).toMatchObject({
+    isError: true,
+    content: [{ text: "Forgejo request failed; reconnect if your authorization has expired." }],
+  });
 });
 
 test("watch_pr answers directly when CI has already finished, and reports tool errors", async () => {
@@ -1294,7 +2515,7 @@ test("watch_pr answers directly when CI has already finished, and reports tool e
   expect(accepted.structuredContent).toMatchObject({ failFast: true, requiredOnly: true });
 });
 
-test("tasks are private to their owner, cancellable, and survive reopening and token rotation", async () => {
+test("tasks keep their owner across restart", async () => {
   const directory = await mkdtemp(join(tmpdir(), "forgejo-tasks-test-"));
   directories.push(directory);
   const path = join(directory, "oauth.sqlite");
@@ -1314,19 +2535,38 @@ test("tasks are private to their owner, cancellable, and survive reopening and t
     cancelled = await watch();
 
   const bob = await mint({ scope: "forgejo:read", sub: "user_bob" });
+  const otherClient = await mint({ scope: "forgejo:read", clientId: "other-client" });
   for (const method of ["tasks/get", "tasks/cancel"]) {
-    for (const taskId of [kept, "unknown-task"]) {
-      const foreign = await first.modern(bob, method, { taskId }, tasksCapability);
+    expect((await first.modern("invalid", method, { taskId: kept }, tasksCapability)).status).toBe(
+      401,
+    );
+    for (const caller of [bob, otherClient]) {
+      const foreign = await first.modern(caller, method, { taskId: kept }, tasksCapability);
+      const unknown = await first.modern(
+        caller,
+        method,
+        { taskId: "unknown-task" },
+        tasksCapability,
+      );
       expect(foreign.body.error.code).toBe(-32602);
+      expect(foreign).toEqual(unknown);
     }
   }
 
   const cancel = await first.modern(alice, "tasks/cancel", { taskId: cancelled }, tasksCapability);
   expect(cancel.body.error).toBeUndefined();
   expect(cancel.body.result.resultType).toBe("complete");
+  expect(first.sdkServers()).toBe(0);
+  await first.app.dispose();
+  apps.delete(first.app);
   first.store.close();
 
   const second = fixture({ readOnly: true }, path);
+  const resumedList = await second.modern(alice, "tools/list", {}, tasksCapability);
+  expect(resumedList.body.result.tools).toContainEqual(
+    expect.objectContaining({ name: "watch_pr" }),
+  );
+  expect(second.sdkServers()).toBe(0);
   second.ci.statuses.c0ffee1 = [{ context: "build", status: "pending" }];
   const token = await mint({ scope: "forgejo:read" });
   expect(token).not.toBe(alice);
@@ -1341,6 +2581,7 @@ test("tasks are private to their owner, cancellable, and survive reopening and t
   });
   const again = await second.modern(token, "tasks/cancel", { taskId: kept }, tasksCapability);
   expect(again.body.error.code).toBe(-32602);
+  expect(second.sdkServers()).toBe(0);
 });
 
 test("a push to the pull request supersedes a running watch", async () => {
@@ -1416,7 +2657,7 @@ test("watches end with a timeout at their deadline, even while Forgejo reads kee
   }
 });
 
-test("tasks stop resolving once their ttl passes and the maintenance prune deletes them", async () => {
+test("tasks expire and maintenance prunes them", async () => {
   const f = fixture({ readOnly: true }),
     alice = await mint({ scope: "forgejo:read" });
   f.ci.statuses.c0ffee1 = [{ context: "build", status: "pending" }];
@@ -1447,6 +2688,7 @@ test("tasks stop resolving once their ttl passes and the maintenance prune delet
   // Back before the expiry, only a deleted row can still be unknown.
   expect((await get(token, short)).body.error.code).toBe(-32602);
   expect((await get(token, long)).body.result.status).toBe("working");
+  expect(f.sdkServers()).toBe(0);
 });
 
 test("watch_pr failFast ends a task on the first failing check", async () => {

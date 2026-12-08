@@ -1470,6 +1470,32 @@ test("run view --log-failed returns the failing job's own log", async () => {
   expect(recorder.written).toEqual(["log for job 4"]);
 });
 
+test("a failed job log does not abandon a sibling download or wait for it to finish", async () => {
+  const sibling = Promise.withResolvers<ReadableStream<Uint8Array>>();
+  const delivered = Promise.withResolvers<string>();
+  const gateway = actions({
+    jobs: async () => multiJobs.map((job) => ({ ...job, status: "failure" })),
+    jobLogs: async (_host, _token, _owner, _repo, job) => {
+      if (job === 3) throw new Error("actions.network");
+      if (job === 4) return sibling.promise;
+      return bodyStream(new Uint8Array());
+    },
+  });
+  const caps = capturing(gateway, []);
+  caps.output.stream = async (body) => {
+    const text = new TextDecoder().decode(await collect(body));
+    if (text) delivered.resolve(text);
+    return "/tmp/output";
+  };
+  try {
+    const result = await viewRun({ log_failed: true }, caps);
+    expect(result.error?.code).toBe("actions.network");
+  } finally {
+    sibling.resolve(bodyStream(new TextEncoder().encode("sibling log")));
+  }
+  expect(await delivered.promise).toBe("sibling log");
+});
+
 test("run view --job with --log returns only the selected job's log", async () => {
   const recorder = jobLogRecorder();
   const selected = await viewRun(

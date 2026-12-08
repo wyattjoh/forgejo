@@ -5,7 +5,7 @@ import {
   createAuthCatalog,
   createSmokeCatalog,
   decodeRequest,
-  execute,
+  executeCommand,
   recoverRequestId,
   serializeOutcome,
   type CapabilitySet,
@@ -16,6 +16,9 @@ import {
 import { schemaVersion } from "@wyattjoh/forgejo/internal/runtime";
 import { buildStamp, cliVersion, versionLine } from "./version";
 import type { HumanInterface } from "./human-interface";
+import { parseEffectHuman, type HumanLeaf } from "./effect-human";
+import { Effect } from "effect";
+import { commandIO } from "@wyattjoh/forgejo/internal/effect-read";
 
 /** Dependencies injected at the Human and Request CLI boundary. */
 export type CliDependencies = {
@@ -174,6 +177,16 @@ export async function run(
   stderr: (text: string) => void,
   dependencies: CliDependencies = smokeDependencies(),
 ): Promise<number> {
+  return Effect.runPromise(runCli(argv, stdin, stdout, stderr, dependencies));
+}
+
+const runCli = Effect.fn("forgejo.cli.run")(function* (
+  argv: string[],
+  stdin: string,
+  stdout: (text: string) => void,
+  stderr: (text: string) => void,
+  dependencies: CliDependencies,
+) {
   const requestMode = argv.includes("--input-output") && argv.includes("json");
   const agentMode = argv.includes("--agent");
   const typedMode = requestMode || agentMode;
@@ -194,7 +207,7 @@ export async function run(
     ? decodeRequestArgv(argv, stdin)
     : agentMode && (argv.includes("--help") || argv.includes("-h"))
       ? invalid(commandName(argv), "Help cannot be combined with --agent")
-      : await decodeHuman(
+      : yield* decodeHuman(
           argv,
           stdin,
           stdout,
@@ -207,47 +220,56 @@ export async function run(
   let outcome =
     "status" in decoded
       ? decoded
-      : await execute(decoded, dependencies.catalog, dependencies.capabilities);
+      : yield* executeCommand(decoded, dependencies.catalog, dependencies.capabilities);
   if (!typedMode && !("status" in decoded) && outcome.error?.code === "host.required") {
-    const profiles = await dependencies.capabilities.host?.profiles();
+    const host = dependencies.capabilities.host;
+    const profiles = host ? yield* commandIO(() => host.profiles()) : undefined;
+    const human = dependencies.human;
     const selectedHost =
       profiles?.length === 1
         ? profiles[0]!.url
-        : profiles && profiles.length > 1 && dependencies.human?.isInteractive
-          ? await dependencies.human.select(
-              "Select a Forgejo Host",
-              profiles.map((profile) => profile.url),
+        : profiles && profiles.length > 1 && human?.isInteractive
+          ? yield* commandIO(() =>
+              human.select(
+                "Select a Forgejo Host",
+                profiles.map((profile) => profile.url),
+              ),
             )
           : undefined;
     if (selectedHost) {
       decoded.input.host = selectedHost;
-      outcome = await execute(decoded, dependencies.catalog, dependencies.capabilities);
-    } else if (profiles && profiles.length > 1 && dependencies.human?.isInteractive) {
+      outcome = yield* executeCommand(decoded, dependencies.catalog, dependencies.capabilities);
+    } else if (profiles && profiles.length > 1 && human?.isInteractive) {
       outcome = cancelled(decoded.command);
     }
   }
+  const human = dependencies.human;
   if (
     !typedMode &&
     !("status" in decoded) &&
     outcome.error?.code === "approval.required" &&
-    dependencies.human?.isInteractive
+    human?.isInteractive
   ) {
-    const approved = await dependencies.human.confirm(approvalMessage(outcome));
+    const approved = yield* commandIO(() => human.confirm(approvalMessage(outcome)));
     if (approved === true) {
       const approval = approvalFrom(outcome);
       outcome = approval
-        ? await execute({ ...decoded, approval }, dependencies.catalog, dependencies.capabilities)
+        ? yield* executeCommand(
+            { ...decoded, approval },
+            dependencies.catalog,
+            dependencies.capabilities,
+          )
         : outcome;
     } else outcome = cancelled(decoded.command);
   }
   if (typedMode) stdout(serializeOutcome(outcome));
   else if (alreadyReported.has(outcome)) {
-    // Commander already stated this one in plain text.
+    // The parser already stated this one in plain text.
   } else if (dependencies.human) dependencies.human.render(outcome);
   else if (outcome.status === "success") stdout(`${JSON.stringify(outcome.result)}\n`);
   else stderr(`${outcome.error?.code}: ${outcome.error?.message}\n`);
   return outcome.status === "success" ? 0 : invalidExit(outcome);
-}
+});
 
 /**
  * Reads the four things Request mode takes from argv, and refuses every token beyond them.
@@ -337,8 +359,8 @@ function requestLeaf(selector: string[]): string {
 /**
  * Records failures whose text has already reached the caller in plain form.
  *
- * Commander writes argv failures and the usage that follows them itself, so the Human interface
- * skips these rather than decorating a second copy of the same line.
+ * Effect CLI already writes these failures, so the Human interface skips them rather than
+ * decorating a second copy of the same line.
  */
 const alreadyReported = new WeakSet<CommandOutcome>();
 
@@ -348,54 +370,20 @@ function reportedInvalid(command: string, message: string): CommandOutcome {
   return outcome;
 }
 
-async function decodeHuman(
+const decodeHuman = Effect.fnUntraced(function* (
   argv: string[],
   stdin: string,
   stdout: (text: string) => void,
   stderr: (text: string) => void,
   human: HumanInterface | undefined,
   catalog: CommandDefinition[],
-  agentMode = false,
-): Promise<Invocation | CommandOutcome | undefined> {
-  let parsed: ParsedHumanCommand | undefined;
-  const program = new Command()
-    .name("forgejo")
-    .description("A safe CLI for Forgejo")
-    .version(versionLine(), "-V, --version", "Show the version and the commit it was built on")
-    .option("--agent", "Emit one typed JSON outcome without prompting or inference")
-    .showHelpAfterError()
-    .exitOverride()
-    .configureOutput({
-      writeOut: agentMode ? () => {} : stdout,
-      writeErr: agentMode ? () => {} : stderr,
-      outputError: agentMode ? () => {} : stderr,
-    });
-  addHumanCommands(
-    program,
-    catalog,
-    (command) => {
-      parsed = command;
-    },
-    agentMode,
-  );
-  try {
-    await program.parseAsync(argv, { from: "user" });
-  } catch (error) {
-    // Help and version are answers, not failures, and commander has already written them.
-    if (
-      error instanceof CommanderError &&
-      (error.code === "commander.helpDisplayed" || error.code === "commander.version")
-    )
-      return undefined;
-    // Commander has already written the message and the usage that follows it, both as plain
-    // text. Rendering the same failure again through the Human interface would repeat it inside
-    // a decorated block, so this reports the outcome as already stated.
-    if (error instanceof CommanderError) return reportedInvalid(commandName(argv), error.message);
-    throw error;
-  }
-  if (!parsed)
-    return agentMode ? invalid("unknown", "Agent mode requires an exact command leaf") : undefined;
-  const input = await materializeInput(parsed.input, stdin, parsed.command, agentMode);
+  agentMode: boolean,
+): Effect.fn.Return<Invocation | CommandOutcome | undefined, unknown> {
+  const parsed = agentMode
+    ? yield* commandIO(() => decodeAgent(argv, catalog))
+    : yield* commandIO(() => decodeEffectHuman(argv, stdout, stderr, catalog));
+  if (!parsed || "status" in parsed) return parsed;
+  const input = yield* materializeInput(parsed.input, stdin, parsed.command, agentMode);
   if ("schema_version" in input) return input as CommandOutcome;
   if (parsed.command === "auth login" && input.token === undefined) {
     if (agentMode || !human?.isInteractive)
@@ -403,7 +391,7 @@ async function decodeHuman(
         parsed.command,
         "Token is required; use an interactive terminal or --token-stdin",
       );
-    const token = await human.password("Forgejo personal access token");
+    const token = yield* commandIO(() => human.password("Forgejo personal access token"));
     if (token === undefined) return cancelled(parsed.command);
     input.token = token;
   }
@@ -415,15 +403,64 @@ async function decodeHuman(
     dryRun: parsed.dryRun,
     mode: agentMode ? "request" : "human",
   };
+});
+
+async function decodeEffectHuman(
+  argv: string[],
+  stdout: (text: string) => void,
+  stderr: (text: string) => void,
+  catalog: CommandDefinition[],
+): Promise<ParsedHumanCommand | CommandOutcome | undefined> {
+  let parsed: ParsedHumanCommand | undefined;
+  const { leaves, descriptions } = effectHumanMetadata(catalog);
+  const error = await parseEffectHuman(
+    argv,
+    leaves,
+    descriptions,
+    versionLine(),
+    stdout,
+    stderr,
+    (command, positionals, options, approvals) => {
+      const input = optionInput(options);
+      assignPositionals(command, positionals, input, false);
+      // As in Commander, only a final bare --approve selects the review verdict.
+      if (command === "pr review" && approvals.at(-1) === true) input.approve = true;
+      parsed = {
+        command,
+        input,
+        approval: approvals.filter((value): value is string => typeof value === "string").at(-1),
+        dryRun: options.dryRun === true,
+      };
+    },
+  );
+  return error === undefined ? parsed : reportedInvalid(commandName(argv), error);
 }
 
-function addHumanCommands(
-  program: Command,
+async function decodeAgent(
+  argv: string[],
   catalog: CommandDefinition[],
-  onCommand: (command: ParsedHumanCommand) => void,
-  agentMode: boolean,
-): void {
-  for (const definition of catalog) addLeaf(program, definition, onCommand, agentMode);
+): Promise<ParsedHumanCommand | CommandOutcome | undefined> {
+  let parsed: ParsedHumanCommand | undefined;
+  const program = new Command()
+    .name("forgejo")
+    .description("A safe CLI for Forgejo")
+    .version(versionLine(), "-V, --version", "Show the version and the commit it was built on")
+    .option("--agent", "Emit one typed JSON outcome without prompting or inference")
+    .exitOverride()
+    .configureOutput({ writeOut: () => {}, writeErr: () => {} });
+  for (const definition of catalog)
+    addAgentLeaf(program, definition, (command) => {
+      parsed = command;
+    });
+  try {
+    await program.parseAsync(argv, { from: "user" });
+  } catch (error) {
+    if (!(error instanceof CommanderError)) throw error;
+    if (error.code === "commander.helpDisplayed" || error.code === "commander.version")
+      return undefined;
+    return invalid(commandName(argv), error.message);
+  }
+  return parsed ?? invalid("unknown", "Agent mode requires an exact command leaf");
 }
 
 /**
@@ -485,6 +522,31 @@ export function humanSurface(definition: CommandDefinition): {
   };
 }
 
+/**
+ * Projects the catalog into the metadata shared by Effect argv parsing and completions.
+ *
+ * @param catalog Every command to describe, regardless of its execution path.
+ * @returns Human leaf options, positionals, and descriptions of their command families.
+ */
+export function effectHumanMetadata(catalog: CommandDefinition[]): {
+  leaves: HumanLeaf[];
+  descriptions: Record<string, string>;
+} {
+  return {
+    leaves: catalog.map((definition) => {
+      const surface = humanSurface(definition);
+      return {
+        name: definition.name,
+        description: definition.description,
+        positional: surface.positional,
+        options: [...commonOptions, ...surface.options],
+        repeated: repeatableOptions(definition.name),
+      };
+    }),
+    descriptions: familyDescriptions,
+  };
+}
+
 /** Reports the flags a leaf advertises, which are exactly those its input schema accepts. */
 function leafOptions(definition: CommandDefinition, positional: string): OptionDefinition[] {
   const bound = positionalFields(positional);
@@ -494,11 +556,10 @@ function leafOptions(definition: CommandDefinition, positional: string): OptionD
     .flatMap((field) => overrides[field] ?? fieldOptions[field] ?? []);
 }
 
-function addLeaf(
+function addAgentLeaf(
   program: Command,
   definition: CommandDefinition,
   onCommand: (command: ParsedHumanCommand) => void,
-  agentMode: boolean,
 ): void {
   const name = definition.name;
   const positional = positionalArguments(name);
@@ -529,7 +590,7 @@ function addLeaf(
     const positionals = arguments_
       .slice(0, -1)
       .filter((value): value is string => typeof value === "string");
-    assignPositionals(name, positionals, input, agentMode);
+    assignPositionals(name, positionals, input, true);
     const approve = commandOptions.opts().approve;
     if (
       name === "pr review" &&
@@ -619,12 +680,12 @@ function assignPositionals(
     input.run = parseRunSelector(name, positionals[0] ?? "", input, agentMode);
 }
 
-async function materializeInput(
+const materializeInput = Effect.fnUntraced(function* (
   input: Record<string, unknown>,
   stdin: string,
   command: string,
   agentMode = false,
-): Promise<Record<string, unknown> | CommandOutcome> {
+): Effect.fn.Return<Record<string, unknown> | CommandOutcome> {
   if (input.token_stdin === true) {
     input.token = stdin.trimEnd();
     delete input.token_stdin;
@@ -632,21 +693,20 @@ async function materializeInput(
   if (input.body !== undefined && input.body_file !== undefined)
     return invalid(command, "--body and --body-file are mutually exclusive");
   if (typeof input.body_file === "string") {
-    try {
-      input.body = await readFile(input.body_file, "utf8");
-    } catch {
-      return invalid(command, "Could not read --body-file");
-    }
+    const path = input.body_file;
+    const body = yield* Effect.result(commandIO(() => readFile(path, "utf8")));
+    if (body._tag === "Failure") return invalid(command, "Could not read --body-file");
+    input.body = body.success;
     delete input.body_file;
   }
   if (typeof input.input === "string") {
     if (input.input === "-") input.input = stdin;
-    else
-      try {
-        input.input = new Uint8Array(await readFile(input.input));
-      } catch {
-        return invalid("api", "Could not read --input");
-      }
+    else {
+      const path = input.input;
+      const body = yield* Effect.result(commandIO(() => readFile(path)));
+      if (body._tag === "Failure") return invalid("api", "Could not read --input");
+      input.input = new Uint8Array(body.success);
+    }
   }
   const job = foldJobSelector(input, command);
   if (job) return job;
@@ -655,7 +715,7 @@ async function materializeInput(
   if (agentMode && input.run && typeof input.run === "object" && "schema_version" in input.run)
     return input.run as CommandOutcome;
   return input;
-}
+});
 
 /**
  * Folds `--clear-labels` into the empty label set Request mode sends to clear every label.

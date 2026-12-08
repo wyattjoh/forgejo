@@ -1,10 +1,11 @@
+import { Effect } from "effect";
 import { createCommandCatalog } from "./catalog";
 import { createActionsGateway } from "./actions-gateway";
 import { createRepositoryGateway } from "./repository-gateway";
 import { createIssuesGateway } from "./issue-gateway";
 import { createPullRequestsGateway } from "./pull-request-gateway";
 import { createRawApiGateway } from "./raw-api-gateway";
-import { createHttpHostInspector } from "./host-inspector";
+import { inspectHost } from "./host-inspector";
 import {
   normalizeDeploymentUrl,
   selectHost,
@@ -12,7 +13,7 @@ import {
   type HostProfile,
 } from "./host-session";
 import { selectedOperations } from "./generated/operation-types";
-import { validateAdvertisedContract, type FetchAdapter } from "./infrastructure";
+import { guardWrites, validateAdvertisedContract, type FetchAdapter } from "./infrastructure";
 import { execute, type CapabilitySet, type CommandOutcome } from "./runtime";
 
 export type ForgejoClientOptions = {
@@ -25,6 +26,10 @@ export type InvokeOptions = { approval?: string | undefined; dryRun?: boolean; r
 
 /** Connect with explicit credentials, without local configuration, prompts, or a secret store. */
 export async function connectForgejo(options: ForgejoClientOptions) {
+  return Effect.runPromise(connect(options));
+}
+
+const connect = Effect.fn("connectForgejo")(function* (options: ForgejoClientOptions) {
   const host = normalizeDeploymentUrl(options.host);
   const fetchAdapter: FetchAdapter = (url, init) =>
     (options.fetch ?? fetch)(url, {
@@ -35,10 +40,10 @@ export async function connectForgejo(options: ForgejoClientOptions) {
         AbortSignal.timeout(30_000),
       ]),
     });
-  const inspection = await createHttpHostInspector(fetchAdapter).inspect(host, options.token);
+  const inspection = yield* inspectHost(fetchAdapter, host, options.token);
   const now = () => new Date();
   const contract = validateAdvertisedContract(inspection.swagger, [...selectedOperations], now());
-  if (!contract.compatible) throw new Error("host.contract_incompatible");
+  if (!contract.compatible) return yield* Effect.fail(new Error("host.contract_incompatible"));
   const profile: HostProfile = {
     url: host,
     identity: inspection.identity,
@@ -69,13 +74,14 @@ export async function connectForgejo(options: ForgejoClientOptions) {
       throw new Error("auth.managed_externally");
     },
   };
+  const gatewayFetch = guardWrites(fetchAdapter, options.signal);
   const capabilities: CapabilitySet = {
     host: session,
-    repositories: createRepositoryGateway(fetchAdapter),
-    issues: createIssuesGateway(fetchAdapter),
-    pullRequests: createPullRequestsGateway(fetchAdapter),
-    actions: createActionsGateway(fetchAdapter),
-    rawApi: createRawApiGateway(fetchAdapter),
+    repositories: createRepositoryGateway(gatewayFetch),
+    issues: createIssuesGateway(gatewayFetch),
+    pullRequests: createPullRequestsGateway(gatewayFetch),
+    actions: createActionsGateway(gatewayFetch),
+    rawApi: createRawApiGateway(gatewayFetch),
     git: undefined,
     gateway: { smoke: async ({ value }) => ({ echoed: value }) },
     environment: {},
@@ -123,5 +129,5 @@ export async function connectForgejo(options: ForgejoClientOptions) {
       );
     },
   };
-}
+});
 export type ForgejoClient = Awaited<ReturnType<typeof connectForgejo>>;

@@ -1,26 +1,29 @@
-import { z } from "zod";
+import { Effect, Schema } from "effect";
 import { isFresh, validateAdvertisedContract } from "./infrastructure";
 import type { HostContractCacheStore } from "./host-contract-cache";
 import type { GitCredentialConfigurator } from "./git-config";
+import { readIO } from "./effect-read";
 
 const tokenService = "dev.wyattjoh.forgejo-cli.token";
-const profileSchema = z
-  .object({
-    url: z.string().url(),
-    identity: z
-      .object({ id: z.string().regex(/^\d+$/), login: z.string().min(1) })
-      .strict()
-      .nullable(),
-    server_version: z.string().min(1).nullable(),
-    swagger_sha256: z
-      .string()
-      .regex(/^[a-f0-9]{64}$/)
-      .nullable(),
-  })
-  .strict();
-const configSchema = z
-  .object({ schema_version: z.literal(1), hosts: z.array(profileSchema) })
-  .strict();
+const nonempty = Schema.String.check(Schema.isMinLength(1));
+const profileSchema = Schema.Struct({
+  url: Schema.String.check(Schema.makeFilter((value) => URL.canParse(value))),
+  identity: Schema.NullOr(
+    Schema.Struct({
+      id: Schema.String.check(Schema.isPattern(/^\d+$/)),
+      login: nonempty,
+    }),
+  ),
+  server_version: Schema.NullOr(nonempty),
+  swagger_sha256: Schema.NullOr(Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/))),
+});
+const decodeConfig = Schema.decodeUnknownResult(
+  Schema.Struct({
+    schema_version: Schema.Literal(1),
+    hosts: Schema.Array(profileSchema),
+  }),
+  { onExcessProperty: "error" },
+);
 
 /** A validated Forgejo user retained as the active identity for a Host profile. */
 export type ActiveIdentity = { id: string; login: string };
@@ -134,14 +137,14 @@ export function parseHostConfig(source: string): HostConfig {
   } catch {
     throw new Error("config.invalid");
   }
-  const parsed = configSchema.safeParse(value);
-  if (!parsed.success) throw new Error("config.invalid");
-  const urls = parsed.data.hosts.map((profile) => normalizeDeploymentUrl(profile.url));
+  const parsed = decodeConfig(value);
+  if (parsed._tag === "Failure") throw new Error("config.invalid");
+  const urls = parsed.success.hosts.map((profile) => normalizeDeploymentUrl(profile.url));
   if (new Set(urls).size !== urls.length) throw new Error("config.duplicate_host");
   return {
     schema_version: 1,
     hosts: sortProfiles(
-      parsed.data.hosts.map((profile, index) => ({ ...profile, url: urls[index]! })),
+      parsed.success.hosts.map((profile, index) => ({ ...profile, url: urls[index]! })),
     ),
   };
 }
@@ -175,43 +178,66 @@ export class HostSession {
    * @param noUi Whether Keychain UI is forbidden.
    * @returns The persisted state and optional Git configuration outcome.
    */
-  async login(url: string, token: string, noUi: boolean): Promise<HostLoginResult> {
-    if (!token) throw new Error("auth.token_empty");
-    const normalized = normalizeDeploymentUrl(url);
-    const inspection = await this.inspector.inspect(normalized, token);
+  login(url: string, token: string, noUi: boolean): Promise<HostLoginResult> {
+    return Effect.runPromise(this.#login(url, token, noUi));
+  }
+
+  #login = Effect.fn("HostSession.login")(function* (
+    this: HostSession,
+    url: string,
+    token: string,
+    noUi: boolean,
+  ): Effect.fn.Return<HostLoginResult, unknown> {
+    if (!token) return yield* Effect.fail(new Error("auth.token_empty"));
+    const normalized = yield* Effect.try({
+      try: () => normalizeDeploymentUrl(url),
+      catch: (error) => error,
+    });
+    const inspection = yield* readIO(() => this.inspector.inspect(normalized, token));
     const cache = validateAdvertisedContract(
       inspection.swagger,
       this.expectedOperations,
       this.now(),
     );
-    if (!cache.compatible) throw new Error("host.contract_incompatible");
-    const previous = await this.store.load();
-    const previousToken = await this.credentials.get(tokenService, normalized, noUi);
-    const previousCache = this.cache ? await this.cache.load(normalized) : undefined;
+    if (!cache.compatible) return yield* Effect.fail(new Error("host.contract_incompatible"));
+    const previous = yield* readIO(() => this.store.load());
+    const previousToken = yield* readIO(() => this.credentials.get(tokenService, normalized, noUi));
+    const store = this.cache;
+    const previousCache = store ? yield* readIO(() => store.load(normalized)) : undefined;
     const profile: HostProfile = {
       url: normalized,
       identity: inspection.identity,
       server_version: inspection.version,
       swagger_sha256: cache.fingerprint,
     };
-    try {
-      if (this.cache)
-        await this.cache.save({ url: normalized, swagger: inspection.swagger, cache });
-      await this.credentials.put(tokenService, normalized, token, noUi);
-      await this.store.save(upsert(previous, profile));
-    } catch (error) {
-      await rollbackCredential(this.credentials, normalized, previousToken, noUi);
-      await rollbackCache(this.cache, normalized, previousCache);
-      throw error;
-    }
-    if (!this.git) return { profile, git_config: "not_configured" };
-    try {
-      await this.git.configure(normalized);
-      return { profile, git_config: "configured" };
-    } catch {
-      return { profile, git_config: "failed" };
-    }
-  }
+    // Once persistence begins, finish it or restore the previous state before returning.
+    yield* Effect.gen({ self: this }, function* () {
+      if (store)
+        yield* readIO(() => store.save({ url: normalized, swagger: inspection.swagger, cache }));
+      yield* readIO(() => this.credentials.put(tokenService, normalized, token, noUi));
+      yield* readIO(() => this.store.save(upsert(previous, profile)));
+    }).pipe(
+      Effect.catch((error) =>
+        Effect.gen({ self: this }, function* () {
+          yield* readIO(() =>
+            previousToken === undefined
+              ? this.credentials.remove(tokenService, normalized, noUi)
+              : this.credentials.put(tokenService, normalized, previousToken, noUi),
+          );
+          if (store)
+            yield* readIO(() =>
+              previousCache === undefined ? store.remove(normalized) : store.save(previousCache),
+            );
+          return yield* Effect.fail(error);
+        }),
+      ),
+      Effect.uninterruptible,
+    );
+    const git = this.git;
+    if (!git) return { profile, git_config: "not_configured" };
+    const configured = yield* Effect.result(readIO(() => git.configure(normalized)));
+    return { profile, git_config: configured._tag === "Success" ? "configured" : "failed" };
+  });
 
   /**
    * Reports Host state without exposing credential material and refreshes no persistent data.
@@ -221,27 +247,38 @@ export class HostSession {
    * @returns Safe status for the selected Host.
    */
   async status(selector: string, noUi: boolean): Promise<HostStatus> {
-    const current = await this.store.load();
-    let profile = selectHost(current.hosts, selector);
-    const credential = await this.credentials.get(tokenService, profile.url, noUi);
-    let cached = this.cache ? await this.cache.load(profile.url) : undefined;
+    return Effect.runPromise(this.#status(selector, noUi));
+  }
+
+  #status = Effect.fn("HostSession.status")(function* (
+    this: HostSession,
+    selector: string,
+    noUi: boolean,
+  ) {
+    const current = yield* readIO(() => this.store.load());
+    let profile = yield* selectHostEffect(current.hosts, selector);
+    const credential = yield* readIO(() => this.credentials.get(tokenService, profile.url, noUi));
+    const store = this.cache;
+    let cached = store ? yield* readIO(() => store.load(profile.url)) : undefined;
     if (credential !== undefined) {
-      const inspection = await this.inspector.inspect(profile.url, credential);
+      const inspection = yield* readIO(() => this.inspector.inspect(profile.url, credential));
       const refreshed = validateAdvertisedContract(
         inspection.swagger,
         this.expectedOperations,
         this.now(),
       );
-      if (!refreshed.compatible) throw new Error("host.contract_incompatible");
+      if (!refreshed.compatible) return yield* Effect.fail(new Error("host.contract_incompatible"));
       profile = {
         ...profile,
         identity: inspection.identity,
         server_version: inspection.version,
         swagger_sha256: refreshed.fingerprint,
       };
-      if (this.cache)
-        await this.cache.save({ url: profile.url, swagger: inspection.swagger, cache: refreshed });
-      await this.store.save(upsert(current, profile));
+      if (store)
+        yield* readIO(() =>
+          store.save({ url: profile.url, swagger: inspection.swagger, cache: refreshed }),
+        );
+      yield* readIO(() => this.store.save(upsert(current, profile)));
       cached = { url: profile.url, swagger: inspection.swagger, cache: refreshed };
     }
     return {
@@ -251,7 +288,7 @@ export class HostSession {
       cache_missing_operations: cached?.cache.missing_operations ?? [],
       cache_fresh: cached ? isFresh(cached.cache, this.now()) : false,
     };
-  }
+  });
 
   /**
    * Loads a compatible advertised Swagger document for dynamic raw API validation.
@@ -261,20 +298,33 @@ export class HostSession {
    * @returns The bounded, compatible advertised Swagger document.
    */
   async advertisedSwagger(selector: string, noUi: boolean): Promise<string> {
-    const authenticated = await this.authenticated(selector, noUi);
-    const cached = this.cache ? await this.cache.load(authenticated.profile.url) : undefined;
+    return Effect.runPromise(this.#advertisedSwagger(selector, noUi));
+  }
+
+  #advertisedSwagger = Effect.fn("HostSession.advertisedSwagger")(function* (
+    this: HostSession,
+    selector: string,
+    noUi: boolean,
+  ) {
+    const authenticated = yield* readIO(() => this.authenticated(selector, noUi));
+    const store = this.cache;
+    const cached = store ? yield* readIO(() => store.load(authenticated.profile.url)) : undefined;
     if (cached && isFresh(cached.cache, this.now())) return cached.swagger;
-    const inspection = await this.inspector.inspect(authenticated.profile.url, authenticated.token);
+    const inspection = yield* readIO(() =>
+      this.inspector.inspect(authenticated.profile.url, authenticated.token),
+    );
     const cache = validateAdvertisedContract(
       inspection.swagger,
       this.expectedOperations,
       this.now(),
     );
-    if (!cache.compatible) throw new Error("host.contract_incompatible");
-    if (this.cache)
-      await this.cache.save({ url: authenticated.profile.url, swagger: inspection.swagger, cache });
+    if (!cache.compatible) return yield* Effect.fail(new Error("host.contract_incompatible"));
+    if (store)
+      yield* readIO(() =>
+        store.save({ url: authenticated.profile.url, swagger: inspection.swagger, cache }),
+      );
     return inspection.swagger;
-  }
+  });
 
   /**
    * Lists configured Host profiles without exposing their credentials.
@@ -282,7 +332,9 @@ export class HostSession {
    * @returns Configured profiles in their persisted deterministic order.
    */
   async profiles(): Promise<HostProfile[]> {
-    return (await this.store.load()).hosts;
+    return Effect.runPromise(
+      readIO(() => this.store.load()).pipe(Effect.map((config) => config.hosts)),
+    );
   }
 
   /**
@@ -293,11 +345,21 @@ export class HostSession {
    * @returns The selected profile and token, which callers must not render or diagnose.
    */
   async authenticated(selector: string, noUi: boolean): Promise<AuthenticatedHost> {
-    const profile = selectHost((await this.store.load()).hosts, selector);
-    const token = await this.credentials.get(tokenService, profile.url, noUi);
-    if (token === undefined || profile.identity === null) throw new Error("auth.required");
-    return { profile, token };
+    return Effect.runPromise(this.#authenticated(selector, noUi));
   }
+
+  #authenticated = Effect.fn("HostSession.authenticated")(function* (
+    this: HostSession,
+    selector: string,
+    noUi: boolean,
+  ) {
+    const config = yield* readIO(() => this.store.load());
+    const profile = yield* selectHostEffect(config.hosts, selector);
+    const token = yield* readIO(() => this.credentials.get(tokenService, profile.url, noUi));
+    if (token === undefined || profile.identity === null)
+      return yield* Effect.fail(new Error("auth.required"));
+    return { profile, token };
+  });
 
   /**
    * Removes the selected credential, then clears only that Host profile's active identity.
@@ -306,15 +368,29 @@ export class HostSession {
    * @param noUi Whether Keychain UI is forbidden.
    * @returns The profile left configured after logout.
    */
-  async logout(selector: string, noUi: boolean): Promise<HostProfile> {
-    const current = await this.store.load();
-    const profile = selectHost(current.hosts, selector);
-    await this.credentials.remove(tokenService, profile.url, noUi);
-    const loggedOut = { ...profile, identity: null };
-    await this.store.save(upsert(current, loggedOut));
-    return loggedOut;
+  logout(selector: string, noUi: boolean): Promise<HostProfile> {
+    return Effect.runPromise(this.#logout(selector, noUi));
   }
+
+  #logout = Effect.fn("HostSession.logout")(function* (
+    this: HostSession,
+    selector: string,
+    noUi: boolean,
+  ) {
+    const current = yield* readIO(() => this.store.load());
+    const profile = yield* selectHostEffect(current.hosts, selector);
+    yield* readIO(() => this.credentials.remove(tokenService, profile.url, noUi));
+    const loggedOut = { ...profile, identity: null };
+    yield* readIO(() => this.store.save(upsert(current, loggedOut)));
+    return loggedOut;
+  });
 }
+
+const selectHostEffect = (profiles: HostProfile[], selector: string) =>
+  Effect.try({
+    try: () => selectHost(profiles, selector),
+    catch: (error) => error,
+  });
 
 function assertNoDuplicateJsonKeys(source: string): void {
   let position = 0;
@@ -406,22 +482,4 @@ function upsert(config: HostConfig, profile: HostProfile): HostConfig {
     schema_version: 1,
     hosts: sortProfiles([...config.hosts.filter((item) => item.url !== profile.url), profile]),
   };
-}
-async function rollbackCredential(
-  credentials: HostCredentialStore,
-  account: string,
-  previous: string | undefined,
-  noUi: boolean,
-): Promise<void> {
-  if (previous === undefined) await credentials.remove(tokenService, account, noUi);
-  else await credentials.put(tokenService, account, previous, noUi);
-}
-async function rollbackCache(
-  cache: HostContractCacheStore | undefined,
-  url: string,
-  previous: Awaited<ReturnType<HostContractCacheStore["load"]>>,
-): Promise<void> {
-  if (!cache) return;
-  if (previous === undefined) await cache.remove(url);
-  else await cache.save(previous);
 }

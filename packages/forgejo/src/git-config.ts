@@ -1,4 +1,6 @@
+import { Effect } from "effect";
 import type { ProcessRunner } from "./adapters";
+import { commandIO } from "./effect-read";
 
 /**
  * A best-effort adapter for path-scoped user Git credential configuration.
@@ -14,19 +16,25 @@ export type GitCredentialConfigurator = {
  * @returns A configurator that never receives API tokens.
  */
 export function createGitCredentialConfigurator(process: ProcessRunner): GitCredentialConfigurator {
-  return {
-    configure: async (url) => {
-      await runGit(process, ["config", "--global", `credential.${url}.helper`, "osxkeychain"]);
-      await runGit(process, ["config", "--global", `credential.${url}.useHttpPath`, "true"]);
-    },
-  };
+  return { configure: (url) => Effect.runPromise(configureGit(process, url)) };
 }
-async function runGit(process: ProcessRunner, args: string[]): Promise<void> {
-  const result = await process.run(["git", ...args], {
-    cwd: "/",
-    timeout_ms: 10_000,
-    stdin: undefined,
-    environment: undefined,
-  });
-  if (result.exit_code !== 0) throw new Error("git.config_failed");
-}
+
+const configureGit = Effect.fn("git.configureCredentials")(function* (
+  process: ProcessRunner,
+  url: string,
+) {
+  yield* runGit(process, ["config", "--global", `credential.${url}.helper`, "osxkeychain"]);
+  yield* runGit(process, ["config", "--global", `credential.${url}.useHttpPath`, "true"]);
+});
+
+const runGit = Effect.fnUntraced(function* (process: ProcessRunner, args: string[]) {
+  const result = yield* commandIO(() =>
+    process.run(["git", ...args], {
+      cwd: "/",
+      timeout_ms: 10_000,
+      stdin: undefined,
+      environment: undefined,
+    }),
+  );
+  if (result.exit_code !== 0) return yield* Effect.fail(new Error("git.config_failed"));
+});

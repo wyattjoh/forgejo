@@ -7,7 +7,8 @@ import {
   type HostConfig,
   type HostCredentialStore,
 } from "../packages/forgejo/src/host-session";
-import { request, type FetchAdapter } from "../packages/forgejo/src/infrastructure";
+import { guardWrites, request, type FetchAdapter } from "../packages/forgejo/src/infrastructure";
+import { createIssueCatalog } from "../packages/forgejo/src/issue-catalog";
 import { createIssuesGateway } from "../packages/forgejo/src/issue-gateway";
 import { createPullRequestCatalog } from "../packages/forgejo/src/pull-request-catalog";
 import { createPullRequestsGateway } from "../packages/forgejo/src/pull-request-gateway";
@@ -124,6 +125,37 @@ function pullResponse(merged: boolean): Response {
 const unreachable: FetchAdapter = async () => {
   throw new TypeError("connection refused");
 };
+
+test.each([
+  ["workflow run", 403, "auth.required", "failed"],
+  ["workflow run", 502, "actions.request_failed", "unknown"],
+  ["issue create", 403, "auth.required", "failed"],
+  ["issue create", 502, "issue.request_failed", "unknown"],
+] as const)("%s classifies HTTP %i once after approval", async (command, status, code, state) => {
+  const sends: string[] = [];
+  const fetchAdapter = guardWrites(async (input, init) => {
+    sends.push(`${init?.method} ${new URL(String(input)).pathname}`);
+    return Response.json({}, { status });
+  });
+  const isWorkflow = command === "workflow run";
+  const outcome = await approved(
+    command,
+    isWorkflow ? { workflow: "ci.yml", ref: "main" } : { title: "Fixture" },
+    isWorkflow ? createApiActionsCatalog() : createIssueCatalog(),
+    isWorkflow
+      ? actionsCapabilities(fetchAdapter)
+      : capabilities({ issues: createIssuesGateway(fetchAdapter) }),
+  );
+  expect(outcome.error?.code).toBe(code);
+  expect(outcome.effects[0]?.state).toBe(state);
+  expect(outcome.effects[0]?.details.transmitted).toBe(state === "unknown" ? true : undefined);
+  expect(outcome.next_steps).toEqual([]);
+  expect(sends).toEqual([
+    isWorkflow
+      ? "POST /api/v1/repos/octo/demo/actions/workflows/ci.yml/dispatches"
+      : "POST /api/v1/repos/octo/demo/issues",
+  ]);
+});
 
 test("a dispatch whose answer cannot be read is not reported as never attempted", async () => {
   // The run is queued the moment the Host takes the POST. Reporting `planned` here reads as
@@ -270,6 +302,37 @@ test("a merge the Host refused outright reports both effects as failed, not merg
   ]);
 });
 
+test.each([
+  [
+    { delete_branch: true },
+    () => new Response("", { status: 502 }),
+    ["pull_request.merge", "branch.delete"],
+  ],
+  [{ when_checks_succeed: true }, () => pullResponse(false), ["pull_request.merge"]],
+] as const)(
+  "a guarded merge with %o cannot treat a 403 as definitive without reconciliation",
+  async (options, read, actions) => {
+    const calls: string[] = [];
+    const outcome = await approved(
+      "pr merge",
+      { index: 7, merge: true, ...options },
+      createPullRequestCatalog(),
+      pullCapabilities(
+        guardWrites(async (_input, init) => {
+          const method = init?.method ?? "GET";
+          calls.push(method);
+          return method === "POST" ? new Response("", { status: 403 }) : read();
+        }),
+      ),
+    );
+    expect(outcome.error?.code).toBe("auth.required");
+    expect(states(outcome)).toEqual(actions.map((action) => [action, "unknown"]));
+    expect(outcome.effects.every((item) => item.details.transmitted === true)).toBe(true);
+    expect(outcome.next_steps).toEqual([]);
+    expect(calls).toEqual(["POST", "GET"]);
+  },
+);
+
 test("a merge whose outcome the Host will not confirm stays unresolved rather than planned", async () => {
   const outcome = await approved(
     "pr merge",
@@ -309,6 +372,96 @@ test("a merge whose answer is too large to read is reconciled, not reported as n
   expect(outcome.result).toMatchObject({ scheduled: false });
   expect(outcome.error?.code).toBe("pull_request.response_too_large");
 });
+
+test.each([422, 500, 502])(
+  "an advertised HTTP %i after a raw write is classified without replay",
+  async (status) => {
+    const endpoint = "/repos/octo/demo/issues/7/comments";
+    let sends = 0;
+    const outcome = await approved(
+      "api",
+      { endpoint, method: "POST", input: '{"body":"Once only"}' },
+      createApiActionsCatalog(),
+      capabilities({
+        host: session({
+          "/repos/{owner}/{repo}/issues/{index}/comments": {
+            post: { operationId: "issueCreateComment", responses: { [status]: {} } },
+          },
+        }),
+        rawApi: createRawApiGateway(async () => {
+          sends++;
+          return Response.json({ message: "fixture" }, { status });
+        }),
+      }),
+    );
+    expect(sends).toBe(1);
+    expect(outcome.next_steps).toEqual([]);
+    if (status === 422) {
+      expect(outcome.result).toMatchObject({ status, body: { message: "fixture" } });
+      expect(states(outcome)).toEqual([["api.request", "failed"]]);
+    } else {
+      expect(outcome.status).toBe("error");
+      expect(outcome.error).toMatchObject({ code: "api.write_unknown", details: { status } });
+      expect(states(outcome)).toEqual([["api.request", "unknown"]]);
+      expect(outcome.effects[0]?.details).toMatchObject({ transmitted: true });
+    }
+  },
+);
+
+test.each([
+  [401, "auth.required", () => Response.json({}, { status: 401 })],
+  [403, "auth.required", () => Response.json({}, { status: 403 })],
+  [404, "api.unexpected_response", () => Response.json({}, { status: 404 })],
+  [422, "api.output_required", () => new Response(new Uint8Array([1]), { status: 422 })],
+  [
+    422,
+    "api.response_too_large",
+    () =>
+      new Response("{}", {
+        status: 422,
+        headers: { "content-length": String(64 * 1024 * 1024) },
+      }),
+  ],
+  [
+    422,
+    "api.network",
+    () =>
+      new Response(
+        new ReadableStream({
+          start: (stream) => stream.error(new Error("incomplete body")),
+        }),
+        { status: 422 },
+      ),
+  ],
+] as const)(
+  "raw write preserves definitive HTTP %i rejection through %s",
+  async (_, code, reply) => {
+    let sends = 0;
+    const outcome = await approved(
+      "api",
+      { endpoint: "/repos/octo/demo/issues/7/comments", method: "POST" },
+      createApiActionsCatalog(),
+      capabilities({
+        host: session({
+          "/repos/{owner}/{repo}/issues/{index}/comments": {
+            post: { operationId: "issueCreateComment", responses: { "201": {}, "422": {} } },
+          },
+        }),
+        rawApi: createRawApiGateway(
+          guardWrites(async () => {
+            sends++;
+            return reply();
+          }),
+        ),
+      }),
+    );
+    expect(sends).toBe(1);
+    expect(outcome.status).toBe("error");
+    expect(outcome.error?.code).toBe(code);
+    expect(states(outcome)).toEqual([["api.request", "failed"]]);
+    expect(outcome.next_steps).toEqual([]);
+  },
+);
 
 test("an api write whose answer is too large to read is not reported as never attempted", async () => {
   // The same composition through the raw gateway: the write is a mutation like any other, and an

@@ -1,31 +1,28 @@
 import type { CommandOutcome, ForgejoClient } from "@wyattjoh/forgejo";
-import { z } from "zod";
+import { Effect } from "effect";
+import type { z } from "zod";
+import { authored as a } from "@wyattjoh/forgejo/internal/authored-input";
 import { evaluateCi, type CiCheck, type CiEvaluation, type CiResult, type CiSnapshot } from "./ci";
-import { array, failure, field, get, repoPath, selector } from "./explore";
+import { array, failure, field, getEffect, repoPath, selector } from "./explore";
 
 export const watchPrName = "watch_pr";
 const command = "watch pr";
-export const watchPrSchema = z
-  .object({
-    repo: selector,
-    pr: z.number().int().positive().describe("Pull request number"),
-    failFast: z
-      .boolean()
-      .default(false)
-      .describe("End the watch on the first failing check instead of waiting for all"),
-    timeoutMinutes: z
-      .number()
-      .int()
-      .min(1)
-      .max(120)
-      .default(30)
-      .describe("Minutes to wait before the watch ends with a timeout outcome"),
-    requiredOnly: z
-      .boolean()
-      .default(false)
-      .describe("Consider only the base branch's required status checks"),
-  })
-  .strict();
+export const watchPrSchema = a.object({
+  repo: selector,
+  pr: a.number({ integer: true, positive: true }).describe("Pull request number"),
+  failFast: a
+    .boolean()
+    .default(false)
+    .describe("End the watch on the first failing check instead of waiting for all"),
+  timeoutMinutes: a
+    .number({ integer: true, min: 1, max: 120 })
+    .default(30)
+    .describe("Minutes to wait before the watch ends with a timeout outcome"),
+  requiredOnly: a
+    .boolean()
+    .default(false)
+    .describe("Consider only the base branch's required status checks"),
+});
 export type WatchInput = z.output<typeof watchPrSchema>;
 /** What a watch task stores: its inputs plus the head commit pinned at call time. */
 export type WatchPayload = WatchInput & { sha: string; last?: CiSnapshot };
@@ -35,14 +32,20 @@ export type Observation = { error: CommandOutcome } | { sha: string; evaluation:
 export const watchPrDescription =
   "Watch a pull request's CI on its current head commit. Answers as an MCP task that completes when every considered status check has finished (all statuses, or only the base branch's required contexts with requiredOnly; with failFast, on the first failure or error), or directly when CI has already finished. A red CI is a normal result with outcome failure. requiredOnly with nothing required succeeds at once. A push to the pull request ends the watch as superseded, no status within min(10, timeoutMinutes) minutes as no_checks, and the deadline as timeout";
 
-/** Reads the pull request and the pinned commit's combined status once, then evaluates it. */
-export async function observeWatch(
+/**
+ * Reads the pull request and the pinned commit's combined status once, then evaluates it.
+ *
+ * Custom clients can return JavaScript objects whose field reads or coercions throw.
+ * Treat those projection defects as failed observations without recovering interruptions.
+ */
+export const observeWatch = Effect.fn("watch.observe")(function* (
   client: ForgejoClient,
   input: WatchInput,
   pinned: string | undefined,
   times: WatchTimes,
-): Promise<Observation> {
-  const pull = await get(client, command, `${repoPath(input.repo)}/pulls/${input.pr}`);
+): Effect.fn.Return<Observation, unknown> {
+  const repo = yield* Effect.try(() => repoPath(input.repo));
+  const pull = yield* getEffect(client, command, `${repo}/pulls/${input.pr}`);
   if (pull.outcome.status === "error") return { error: pull.outcome };
   const headSha = field(field(pull.body, "head"), "sha");
   if (typeof headSha !== "string" || !headSha)
@@ -58,9 +61,10 @@ export async function observeWatch(
       ),
     };
   const sha = pinned ?? headSha;
-  const required = input.requiredOnly ? await requiredContexts(client, input, pull.body) : [];
+  const required = input.requiredOnly ? yield* requiredContexts(client, repo, pull.body) : [];
   if (!Array.isArray(required) && required !== "all") return { error: required };
-  const statuses = await combinedStatuses(client, input, sha);
+  const encodedSha = yield* Effect.try(() => encodeURIComponent(sha));
+  const statuses = yield* combinedStatuses(client, repo, encodedSha);
   if (!Array.isArray(statuses)) return { error: statuses };
   // Forgejo holds a merge on every status when checks are enforced without listed contexts.
   const everyStatus = required === "all";
@@ -84,7 +88,7 @@ export async function observeWatch(
       ? { ...evaluation, result: echo(evaluation.result) }
       : { ...evaluation, snapshot: echo(evaluation.snapshot) },
   };
-}
+}, Effect.catchDefect(Effect.fail));
 
 /** Forgejo caps a page at its own maximum (50 by default), so ask for that and follow the pages. */
 const statusPageSize = 50;
@@ -94,14 +98,26 @@ const maxStatusPages = 20;
  * Collect pages until one is shorter than the first (the server may cap pages below the
  * requested size) or adds no new context.
  */
-export async function collectStatuses<T, E>(
+export function collectStatuses<T, E>(
   fetchPage: (page: number) => Promise<T[] | E>,
   maxPages = maxStatusPages,
 ): Promise<T[] | E> {
+  return Effect.runPromise(
+    collectStatusPages(
+      (page) => Effect.tryPromise({ try: () => fetchPage(page), catch: (error) => error }),
+      maxPages,
+    ),
+  );
+}
+
+const collectStatusPages = Effect.fnUntraced(function* <T, E>(
+  fetchPage: (page: number) => Effect.Effect<T[] | E, unknown>,
+  maxPages = maxStatusPages,
+) {
   const byContext = new Map<unknown, T>();
   let pageSize = 0;
   for (let page = 1; page <= maxPages; page++) {
-    const statuses = await fetchPage(page);
+    const statuses = yield* fetchPage(page);
     if (!Array.isArray(statuses)) return statuses;
     const before = byContext.size;
     for (const status of statuses)
@@ -110,24 +126,23 @@ export async function collectStatuses<T, E>(
     if (statuses.length < pageSize || byContext.size === before) break;
   }
   return [...byContext.values()];
-}
+});
 
 /** Every status of the commit, paged until a short page or a page that adds no new context. */
-async function combinedStatuses(
-  client: ForgejoClient,
-  input: WatchInput,
-  sha: string,
-): Promise<unknown[] | CommandOutcome> {
-  return collectStatuses<unknown, CommandOutcome>(async (page) => {
-    const combined = await get(
+const combinedStatuses = (client: ForgejoClient, repo: string, encodedSha: string) =>
+  collectStatusPages((page) =>
+    getEffect(
       client,
       command,
-      `${repoPath(input.repo)}/commits/${encodeURIComponent(sha)}/status?page=${page}&limit=${statusPageSize}`,
-    );
-    if (combined.outcome.status === "error") return combined.outcome;
-    return array(field(combined.body, "statuses"));
-  });
-}
+      `${repo}/commits/${encodedSha}/status?page=${page}&limit=${statusPageSize}`,
+    ).pipe(
+      Effect.map((combined) =>
+        combined.outcome.status === "error"
+          ? combined.outcome
+          : array(field(combined.body, "statuses")),
+      ),
+    ),
+  );
 
 /** The timeout a watch ends with when no reading succeeded at the deadline: the last seen checks. */
 export function unobservedTimeout(payload: WatchPayload): CiResult {
@@ -150,25 +165,22 @@ export function unobservedTimeout(payload: WatchPayload): CiResult {
  * gets the protection rule Forgejo itself applies (the branch_protections API needs admin).
  * "all" means checks are enforced with no listed contexts, which Forgejo reads as every status.
  */
-async function requiredContexts(
+const requiredContexts = Effect.fnUntraced(function* (
   client: ForgejoClient,
-  input: WatchInput,
+  repo: string,
   pull: unknown,
-): Promise<string[] | "all" | CommandOutcome> {
+): Effect.fn.Return<string[] | "all" | CommandOutcome, unknown> {
   const base = field(field(pull, "base"), "ref");
   if (typeof base !== "string" || !base) return [];
-  const branch = await get(
-    client,
-    command,
-    `${repoPath(input.repo)}/branches/${base.split("/").map(encodeURIComponent).join("/")}`,
-  );
+  const encodedBase = yield* Effect.try(() => base.split("/").map(encodeURIComponent).join("/"));
+  const branch = yield* getEffect(client, command, `${repo}/branches/${encodedBase}`);
   if (branch.outcome.status === "error") return branch.outcome;
   if (field(branch.body, "enable_status_check") !== true) return [];
   const contexts = array(field(branch.body, "status_check_contexts")).filter(
     (context): context is string => typeof context === "string" && context !== "",
   );
   return contexts.length ? contexts : "all";
-}
+});
 
 /** Forgejo's CommitStatus names its state `status`; empty strings read as absent. */
 function check(value: unknown): CiCheck {

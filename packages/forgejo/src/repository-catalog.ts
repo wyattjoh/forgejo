@@ -1,6 +1,9 @@
-import { z } from "zod";
+import { Effect as Fx } from "effect";
+import type { z } from "zod";
+import { authored as a, repositoryFields } from "./authored-input";
+import { commandIO, defineCommand, definePreflight, defineRead, readIO } from "./effect-read";
+import { firstWriteFailure } from "./infrastructure";
 import {
-  requireHostSession,
   type CapabilitySet,
   type CommandDefinition,
   type CommandError,
@@ -8,13 +11,13 @@ import {
   type MutationPlan,
   type NextStep,
 } from "./runtime";
-import { resolveRepositoryContext, type RepositoryContext } from "./repository-context";
+import { authenticatedContext, type RepositoryContext } from "./repository-context";
 import type { EditRepositoryInput, Repository, RepositoryGateway } from "./repository-gateway";
 
-const selector = z.string().regex(/^[^/\s]+\/[^/\s]+$/);
-const remoteName = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/);
-const page = z.number().int().positive().max(1000).default(1);
-const limit = z.number().int().positive().max(100).default(30);
+const repoViewInput = a.object(repositoryFields);
+const remoteName = a.text({ pattern: /^[A-Za-z0-9][A-Za-z0-9._-]*$/ });
+const page = a.number({ integer: true, positive: true, max: 1000 }).default(1);
+const limit = a.number({ integer: true, positive: true, max: 100 }).default(30);
 type Input = Record<string, unknown>;
 type Resolved = {
   context: RepositoryContext;
@@ -30,24 +33,24 @@ export function createRepositoryCatalog(): CommandDefinition[] {
     read(
       "repo list",
       "List repositories for an owner or the authenticated account",
-      z
-        .object({
-          host: z.string().min(1).optional(),
-          owner: z.string().min(1).optional(),
-          page,
-          limit,
-          visibility: z.enum(["public", "private", "limited"]).optional(),
-          archived: z.boolean().optional(),
-        })
-        .strict(),
+      a.object({
+        host: repositoryFields.host,
+        owner: a.text({ min: 1 }).optional(),
+        page,
+        limit,
+        visibility: a.oneOf(["public", "private", "limited"]).optional(),
+        archived: a.boolean().optional(),
+      }),
       false,
-      async (input, resolved) => {
-        const items = await resolved.gateway.list(
-          resolved.host,
-          resolved.token,
-          stringOrUndefined(input.owner),
-          number(input.page),
-          number(input.limit),
+      Fx.fnUntraced(function* (input, resolved) {
+        const items = yield* readIO(() =>
+          resolved.gateway.list(
+            resolved.host,
+            resolved.token,
+            stringOrUndefined(input.owner),
+            number(input.page),
+            number(input.limit),
+          ),
         );
         return {
           items: items.filter(
@@ -56,43 +59,35 @@ export function createRepositoryCatalog(): CommandDefinition[] {
               (input.archived === undefined || item.archived === input.archived),
           ),
         };
-      },
+      }),
     ),
-    read(
-      "repo view",
-      "Show a repository's metadata",
-      z.object({ host: z.string().min(1).optional(), repo: selector.optional() }).strict(),
-      true,
-      async (_input, resolved) => repository(resolved),
+    read("repo view", "Show a repository's metadata", repoViewInput, true, (_input, resolved) =>
+      readIO(() => repository(resolved)),
     ),
     clone(),
     create(),
     mutation(
       "repo edit",
       "Change a repository's description, website, default branch, or visibility",
-      z
-        .object({
-          host: z.string().min(1).optional(),
-          repo: selector.optional(),
-          description: z.string().optional(),
-          website: z.string().url().optional(),
-          default_branch: z.string().min(1).optional(),
-          visibility: z.enum(["public", "private"]).optional(),
-        })
-        .strict(),
+      a.object({
+        host: repositoryFields.host,
+        repo: repositoryFields.repo,
+        description: a.text().optional(),
+        website: a.text({ url: true }).optional(),
+        default_branch: a.text({ min: 1 }).optional(),
+        visibility: a.oneOf(["public", "private"]).optional(),
+      }),
       "repository.edit",
       async (input, resolved) => edit(input, resolved, {}),
     ),
     mutation(
       "repo rename",
       "Rename a repository",
-      z
-        .object({
-          host: z.string().min(1).optional(),
-          repo: selector.optional(),
-          name: z.string().min(1),
-        })
-        .strict(),
+      a.object({
+        host: repositoryFields.host,
+        repo: repositoryFields.repo,
+        name: a.text({ min: 1 }),
+      }),
       "repository.rename",
       async (input, resolved) => edit(input, resolved, { name: String(input.name) }),
     ),
@@ -129,26 +124,29 @@ export function createRepositoryCatalog(): CommandDefinition[] {
   ];
 }
 function scoped(): z.ZodObject<z.ZodRawShape> {
-  return z.object({ host: z.string().min(1).optional(), repo: selector.optional() }).strict();
+  return a.object(repositoryFields);
 }
 function read(
   name: string,
   description: string,
   input: z.ZodObject<z.ZodRawShape>,
   requireRepository: boolean,
-  handler: (input: Input, resolved: Resolved) => Promise<Record<string, unknown>>,
+  handler: (input: Input, resolved: Resolved) => Fx.Effect<Record<string, unknown>, unknown>,
 ): CommandDefinition {
-  return {
-    name,
-    description,
-    input,
-    mutation: false,
-    plan: emptyPlan(name),
-    handler: async (input, capabilities) => {
-      const resolved = await resolve(input, capabilities, requireRepository);
-      return { result: await handler(input, resolved), context: contextRecord(resolved.context) };
+  return defineRead(
+    {
+      name,
+      description,
+      input,
+      mutation: false,
+      plan: emptyPlan(name),
     },
-  };
+    Fx.fn(name)(function* (input, capabilities) {
+      const resolved = yield* resolveEffect(input, capabilities, requireRepository);
+      const result = yield* handler(input, resolved);
+      return { result, context: contextRecord(resolved.context) };
+    }),
+  );
 }
 function mutation(
   name: string,
@@ -157,15 +155,18 @@ function mutation(
   action: string,
   handler: (input: Input, resolved: Resolved) => Promise<Record<string, unknown>>,
 ): CommandDefinition {
-  return {
-    name,
-    description,
-    input,
-    mutation: true,
-    plan: (input) => plan(name, input, [effect(action, action, String(input.repo ?? input.name))]),
-    handler: async (input, capabilities) => {
-      const resolved = await resolve(input, capabilities, true);
-      const result = await handler(input, resolved);
+  return defineCommand(
+    {
+      name,
+      description,
+      input,
+      mutation: true,
+      plan: (input) =>
+        plan(name, input, [effect(action, action, String(input.repo ?? input.name))]),
+    },
+    Fx.fn(name)(function* (input, capabilities) {
+      const resolved = yield* resolveEffect(input, capabilities, true);
+      const result = yield* commandIO(() => handler(input, resolved));
       return {
         result,
         context: contextRecord(resolved.context),
@@ -173,48 +174,54 @@ function mutation(
           effect(action, action, resolved.context.repository ?? String(input.name), "succeeded"),
         ],
       };
-    },
-  };
+    }),
+  );
 }
 function clone(): CommandDefinition {
-  const input = z
-    .object({
-      host: z.string().min(1).optional(),
-      repo: selector.optional(),
-      directory: z.string().min(1).optional(),
-      remote: remoteName.optional(),
-    })
-    .strict();
-  return {
-    name: "repo clone",
-    description: "Clone a repository and configure its Git remote",
-    input,
-    mutation: true,
-    plan: (value) =>
-      plan("repo clone", value, [
-        effect("git.clone", "clone_repository", String(value.repo), "planned", {
-          destination: value.directory ?? null,
-          remote: value.remote ?? "origin",
+  const input = a.object({
+    host: repositoryFields.host,
+    repo: repositoryFields.repo,
+    directory: a.text({ min: 1 }).optional(),
+    remote: remoteName.optional(),
+  });
+  return defineCommand(
+    {
+      name: "repo clone",
+      description: "Clone a repository and configure its Git remote",
+      input,
+      mutation: true,
+      plan: (value) =>
+        plan("repo clone", value, [
+          effect("git.clone", "clone_repository", String(value.repo), "planned", {
+            destination: value.directory ?? null,
+            remote: value.remote ?? "origin",
+          }),
+        ]),
+      preflight: definePreflight(
+        Fx.fnUntraced(function* (value: Input, capabilities: CapabilitySet) {
+          const resolved = yield* resolveEffect(value, capabilities, true);
+          const repo = yield* commandIO(() => repository(resolved));
+          const destination = stringOrUndefined(value.directory) ?? repo.name;
+          const state = yield* commandIO(() =>
+            requireGit(capabilities).destination(capabilities.cwd, destination),
+          );
+          if (state === "nonempty")
+            throw commandFailure(
+              "git.destination_exists",
+              "Clone destination already exists and is not empty",
+              { destination },
+            );
+          return { result: repo, context: contextRecord(resolved.context) };
         }),
-      ]),
-    preflight: async (value, capabilities) => {
-      const resolved = await resolve(value, capabilities, true);
-      const repo = await repository(resolved);
-      const destination = stringOrUndefined(value.directory) ?? repo.name;
-      const state = await requireGit(capabilities).destination(capabilities.cwd, destination);
-      if (state === "nonempty")
-        throw commandFailure(
-          "git.destination_exists",
-          "Clone destination already exists and is not empty",
-          { destination },
-        );
-      return { result: repo, context: contextRecord(resolved.context) };
+      ),
     },
-    handler: async (value, capabilities) => {
-      const resolved = await resolve(value, capabilities, true);
-      const repo = await repository(resolved);
+    Fx.fn("repository.clone")(function* (value, capabilities) {
+      const resolved = yield* resolveEffect(value, capabilities, true);
+      const repo = yield* commandIO(() => repository(resolved));
       const destination = stringOrUndefined(value.directory) ?? repo.name;
-      const state = await requireGit(capabilities).destination(capabilities.cwd, destination);
+      const state = yield* commandIO(() =>
+        requireGit(capabilities).destination(capabilities.cwd, destination),
+      );
       if (state === "nonempty")
         throw commandFailure(
           "git.destination_exists",
@@ -223,11 +230,8 @@ function clone(): CommandDefinition {
         );
       const url = required(repo.clone_urls.https);
       const remote = stringOrUndefined(value.remote) ?? "origin";
-      const operation = await requireGit(capabilities).clone(
-        capabilities.cwd,
-        url,
-        destination,
-        remote,
+      const operation = yield* commandIO(() =>
+        requireGit(capabilities).clone(capabilities.cwd, url, destination, remote),
       );
       const cloneEffect = effect(
         "git.clone",
@@ -252,72 +256,81 @@ function clone(): CommandDefinition {
         effects: [cloneEffect],
         diagnostics: operation.diagnostics,
       };
-    },
-  };
+    }),
+  );
 }
 function create(): CommandDefinition {
-  const input = z
-    .object({
-      host: z.string().min(1).optional(),
-      name: z.string().min(1),
-      owner: z.string().min(1).optional(),
-      description: z.string().optional(),
-      private: z.boolean().optional(),
-      init: z.boolean().optional(),
-      default_branch: z.string().min(1).optional(),
-      source: z.string().min(1).optional(),
+  const input = a.object(
+    {
+      host: repositoryFields.host,
+      name: a.text({ min: 1 }),
+      owner: a.text({ min: 1 }).optional(),
+      description: a.text().optional(),
+      private: a.boolean().optional(),
+      init: a.boolean().optional(),
+      default_branch: a.text({ min: 1 }).optional(),
+      source: a.text({ min: 1 }).optional(),
       remote: remoteName.optional(),
-      push: z.boolean().optional(),
-    })
-    .strict()
-    .superRefine((value, context) => {
-      if (value.push && !value.source)
-        context.addIssue({ code: z.ZodIssueCode.custom, message: "--push requires --source" });
-    });
-  return {
-    name: "repo create",
-    description: "Create a repository, optionally wiring it to a local source",
-    input,
-    mutation: true,
-    plan: (value) => {
-      const effects = [effect("repository.create", "repository.create", String(value.name))];
-      if (value.source)
-        effects.push(
-          effect("git.remote.add", "add_git_remote", String(value.source), "planned", {
-            remote: value.remote ?? "origin",
-          }),
-        );
-      if (value.push)
-        effects.push(
-          effect("git.push", "push_repository", String(value.source), "planned", {
-            remote: value.remote ?? "origin",
-          }),
-        );
-      return plan("repo create", value, effects);
+      push: a.boolean().optional(),
     },
-    preflight: async (value, capabilities) => {
-      const resolved = await resolve(value, capabilities, false);
-      if (!value.source) return { context: contextRecord(resolved.context) };
-      const remote = stringOrUndefined(value.remote) ?? "origin";
-      const observed = await requireGit(capabilities).remoteNames(String(value.source));
-      if (observed.names.includes(remote))
-        throw commandFailure("git.remote_exists", "Requested Git remote already exists", {
-          source: value.source,
-          remote,
-          diagnostics: observed.diagnostics,
-        });
-      return { context: contextRecord(resolved.context), diagnostics: observed.diagnostics };
+    [
+      (value) =>
+        value.push && !value.source ? { message: "--push requires --source" } : undefined,
+    ],
+  );
+  const planned = (value: Input) => {
+    const effects = [effect("repository.create", "repository.create", String(value.name))];
+    if (value.source)
+      effects.push(
+        effect("git.remote.add", "add_git_remote", String(value.source), "planned", {
+          remote: value.remote ?? "origin",
+        }),
+      );
+    if (value.push)
+      effects.push(
+        effect("git.push", "push_repository", String(value.source), "planned", {
+          remote: value.remote ?? "origin",
+        }),
+      );
+    return effects;
+  };
+  return defineCommand(
+    {
+      name: "repo create",
+      description: "Create a repository, optionally wiring it to a local source",
+      input,
+      mutation: true,
+      plan: (value) => plan("repo create", value, planned(value)),
+      preflight: definePreflight(
+        Fx.fnUntraced(function* (value: Input, capabilities: CapabilitySet) {
+          const resolved = yield* resolveEffect(value, capabilities, false);
+          if (!value.source) return { context: contextRecord(resolved.context) };
+          const remote = stringOrUndefined(value.remote) ?? "origin";
+          const observed = yield* commandIO(() =>
+            requireGit(capabilities).remoteNames(String(value.source)),
+          );
+          if (observed.names.includes(remote))
+            throw commandFailure("git.remote_exists", "Requested Git remote already exists", {
+              source: value.source,
+              remote,
+              diagnostics: observed.diagnostics,
+            });
+          return { context: contextRecord(resolved.context), diagnostics: observed.diagnostics };
+        }),
+      ),
     },
-    handler: async (value, capabilities) => {
-      const resolved = await resolve(value, capabilities, false);
-      const repo = await resolved.gateway.create(resolved.host, resolved.token, {
-        name: String(value.name),
-        organization: organization(stringOrUndefined(value.owner), resolved.identity),
-        description: stringOrUndefined(value.description),
-        private: booleanOrUndefined(value.private),
-        init: booleanOrUndefined(value.init),
-        defaultBranch: stringOrUndefined(value.default_branch),
-      });
+    Fx.fn("repository.create")(function* (value, capabilities) {
+      const resolved = yield* resolveEffect(value, capabilities, false);
+      const repo = yield* commandIO(() =>
+        resolved.gateway.create(resolved.host, resolved.token, {
+          name: String(value.name),
+          organization: organization(stringOrUndefined(value.owner), resolved.identity),
+          description: stringOrUndefined(value.description),
+          private: booleanOrUndefined(value.private),
+          init: booleanOrUndefined(value.init),
+          defaultBranch: stringOrUndefined(value.default_branch),
+        }),
+      ).pipe(Fx.mapError((error) => firstWriteFailure(error, planned(value))));
       const api = effect("repository.create", "repository.create", repo.full_name, "succeeded");
       if (!value.source)
         return {
@@ -328,7 +341,7 @@ function create(): CommandDefinition {
       const source = String(value.source);
       const remote = stringOrUndefined(value.remote) ?? "origin";
       const url = required(repo.clone_urls.https);
-      const names = await requireGit(capabilities).remoteNames(source);
+      const names = yield* commandIO(() => requireGit(capabilities).remoteNames(source));
       if (names.names.includes(remote))
         return partial(
           repo,
@@ -339,7 +352,7 @@ function create(): CommandDefinition {
           "Requested Git remote already exists",
           remoteRecovery(source, remote, url),
         );
-      const added = await requireGit(capabilities).addRemote(source, remote, url);
+      const added = yield* commandIO(() => requireGit(capabilities).addRemote(source, remote, url));
       const addedEffect = effect(
         "git.remote.add",
         "add_git_remote",
@@ -364,89 +377,117 @@ function create(): CommandDefinition {
           effects: [api, addedEffect],
           diagnostics: [...names.diagnostics, ...added.diagnostics],
         };
-      const pushed = await requireGit(capabilities).push(source, remote);
+      const context = contextRecord(repositoryContext(resolved.context, repo));
+      const diagnostics = [...names.diagnostics, ...added.diagnostics];
+      if (capabilities.cancelled())
+        return partial(
+          repo,
+          context,
+          [api, addedEffect, effect("git.push", "push_repository", source, "planned", { remote })],
+          diagnostics,
+          "command.cancelled",
+          "Repository was created, but pushing source was cancelled before starting",
+        );
+      const observed = yield* Fx.result(
+        commandIO(() => requireGit(capabilities).push(source, remote)),
+      );
+      const pushed = observed._tag === "Success" ? observed.success : undefined;
+      const unknown = !pushed || (!pushed.ok && pushed.uncertain !== false);
       const pushEffect = effect(
         "git.push",
         "push_repository",
         source,
-        pushed.ok ? "succeeded" : "failed",
-        { remote },
+        pushed?.ok ? "succeeded" : unknown ? "unknown" : "failed",
+        unknown ? { remote, transmitted: true } : { remote },
       );
-      if (!pushed.ok)
+      if (!pushed?.ok)
         return partial(
           repo,
-          contextRecord(repositoryContext(resolved.context, repo)),
+          context,
           [api, addedEffect, pushEffect],
-          [...names.diagnostics, ...added.diagnostics, ...pushed.diagnostics],
-          "git.push_failed",
-          "Repository was created, but pushing source failed",
-          { action: "invoke", argv: ["git", "-C", source, "push", "-u", remote, "HEAD"] },
+          [...diagnostics, ...(pushed?.diagnostics ?? [])],
+          unknown ? "git.push_unknown" : "git.push_failed",
+          unknown
+            ? "Repository was created, but the push outcome is unknown; check the remote before retrying"
+            : "Repository was created, but pushing source failed",
+          unknown
+            ? undefined
+            : { action: "invoke", argv: ["git", "-C", source, "push", "-u", remote, "HEAD"] },
         );
       return {
         result: repo,
-        context: contextRecord(repositoryContext(resolved.context, repo)),
+        context,
         effects: [api, addedEffect, pushEffect],
-        diagnostics: [...names.diagnostics, ...added.diagnostics, ...pushed.diagnostics],
+        diagnostics: [...diagnostics, ...pushed.diagnostics],
       };
-    },
-  };
+    }),
+  );
 }
 function fork(): CommandDefinition {
-  const input = z
-    .object({
-      host: z.string().min(1).optional(),
-      repo: selector.optional(),
-      owner: z.string().min(1).optional(),
-      name: z.string().min(1).optional(),
-      clone: z.boolean().optional(),
+  const input = a.object(
+    {
+      host: repositoryFields.host,
+      repo: repositoryFields.repo,
+      owner: a.text({ min: 1 }).optional(),
+      name: a.text({ min: 1 }).optional(),
+      clone: a.boolean().optional(),
       remote: remoteName.optional(),
-    })
-    .strict()
-    .superRefine((value, context) => {
-      if (value.remote && !value.clone)
-        context.addIssue({ code: z.ZodIssueCode.custom, message: "--remote requires --clone" });
-    });
-  return {
-    name: "repo fork",
-    description: "Fork a repository under an account or organization",
-    input,
-    mutation: true,
-    plan: (value) => {
-      const effects = [effect("repository.fork", "repository.fork", String(value.repo))];
-      if (value.clone)
-        effects.push(
-          effect("git.clone", "clone_repository", String(value.repo), "planned", {
-            remote: value.remote ?? "origin",
-          }),
-        );
-      return plan("repo fork", value, effects);
     },
-    preflight: async (value, capabilities) => {
-      const resolved = await resolve(value, capabilities, true);
-      if (!value.clone) return { context: contextRecord(resolved.context) };
-      const source = await repository(resolved);
-      const destination = stringOrUndefined(value.name) ?? source.name;
-      const state = await requireGit(capabilities).destination(capabilities.cwd, destination);
-      if (state === "nonempty")
-        throw commandFailure(
-          "git.destination_exists",
-          "Clone destination already exists and is not empty",
-          {
-            destination,
-          },
-        );
-      return { result: source, context: contextRecord(resolved.context) };
-    },
-    handler: async (value, capabilities) => {
-      const resolved = await resolve(value, capabilities, true);
-      const repo = await resolved.gateway.fork(
-        resolved.host,
-        resolved.token,
-        required(resolved.context.owner),
-        required(resolved.context.name),
-        organization(stringOrUndefined(value.owner), resolved.identity),
-        stringOrUndefined(value.name),
+    [
+      (value) =>
+        value.remote && !value.clone ? { message: "--remote requires --clone" } : undefined,
+    ],
+  );
+  const planned = (value: Input) => {
+    const effects = [effect("repository.fork", "repository.fork", String(value.repo))];
+    if (value.clone)
+      effects.push(
+        effect("git.clone", "clone_repository", String(value.repo), "planned", {
+          remote: value.remote ?? "origin",
+        }),
       );
+    return effects;
+  };
+  return defineCommand(
+    {
+      name: "repo fork",
+      description: "Fork a repository under an account or organization",
+      input,
+      mutation: true,
+      plan: (value) => plan("repo fork", value, planned(value)),
+      preflight: definePreflight(
+        Fx.fnUntraced(function* (value: Input, capabilities: CapabilitySet) {
+          const resolved = yield* resolveEffect(value, capabilities, true);
+          if (!value.clone) return { context: contextRecord(resolved.context) };
+          const source = yield* commandIO(() => repository(resolved));
+          const destination = stringOrUndefined(value.name) ?? source.name;
+          const state = yield* commandIO(() =>
+            requireGit(capabilities).destination(capabilities.cwd, destination),
+          );
+          if (state === "nonempty")
+            throw commandFailure(
+              "git.destination_exists",
+              "Clone destination already exists and is not empty",
+              {
+                destination,
+              },
+            );
+          return { result: source, context: contextRecord(resolved.context) };
+        }),
+      ),
+    },
+    Fx.fn("repository.fork")(function* (value, capabilities) {
+      const resolved = yield* resolveEffect(value, capabilities, true);
+      const repo = yield* commandIO(() =>
+        resolved.gateway.fork(
+          resolved.host,
+          resolved.token,
+          required(resolved.context.owner),
+          required(resolved.context.name),
+          organization(stringOrUndefined(value.owner), resolved.identity),
+          stringOrUndefined(value.name),
+        ),
+      ).pipe(Fx.mapError((error) => firstWriteFailure(error, planned(value))));
       const api = effect("repository.fork", "repository.fork", repo.full_name, "succeeded");
       if (!value.clone)
         return {
@@ -455,7 +496,9 @@ function fork(): CommandDefinition {
           effects: [api],
         };
       const destination = repo.name;
-      const state = await requireGit(capabilities).destination(capabilities.cwd, destination);
+      const state = yield* commandIO(() =>
+        requireGit(capabilities).destination(capabilities.cwd, destination),
+      );
       if (state === "nonempty")
         return partial(
           repo,
@@ -472,11 +515,8 @@ function fork(): CommandDefinition {
         );
       const remote = stringOrUndefined(value.remote) ?? "origin";
       const url = required(repo.clone_urls.https);
-      const cloned = await requireGit(capabilities).clone(
-        capabilities.cwd,
-        url,
-        destination,
-        remote,
+      const cloned = yield* commandIO(() =>
+        requireGit(capabilities).clone(capabilities.cwd, url, destination, remote),
       );
       const cloneEffect = effect(
         "git.clone",
@@ -501,29 +541,23 @@ function fork(): CommandDefinition {
         effects: [api, cloneEffect],
         diagnostics: cloned.diagnostics,
       };
-    },
-  };
+    }),
+  );
 }
-async function resolve(
+const resolveEffect = Fx.fn("repository.resolve")(function* (
   input: Input,
   capabilities: CapabilitySet,
   requireRepository: boolean,
-): Promise<Resolved> {
-  const context = await resolveRepositoryContext(
+) {
+  const { context, authenticated } = yield* authenticatedContext(
     {
       host: stringOrUndefined(input.host),
       repo: stringOrUndefined(input.repo),
       environmentHost: capabilities.environment.FORGEJO_HOST,
-      cwd: capabilities.cwd,
       requestMode: input.__mode === "request",
-      requireRepository,
+      requireRepository: requireRepository,
     },
-    await requireHostSession(capabilities).profiles(),
-    capabilities.git,
-  );
-  const authenticated = await requireHostSession(capabilities).authenticated(
-    context.deployment_url,
-    capabilities.keychainNoUi ?? true,
+    capabilities,
   );
   return {
     context,
@@ -531,8 +565,8 @@ async function resolve(
     token: authenticated.token,
     identity: authenticated.profile.identity?.login,
     gateway: gateway(capabilities),
-  };
-}
+  } satisfies Resolved;
+});
 async function repository(resolved: Resolved): Promise<Repository> {
   return resolved.gateway.get(
     resolved.host,
@@ -638,10 +672,17 @@ function partial(
   diagnostics: import("./runtime").Diagnostic[],
   code: string,
   message: string,
-  next: NextStep,
+  next?: NextStep,
 ) {
   const error: CommandError = { code, message, details: {} };
-  return { result, context, effects, diagnostics, partial_error: error, next_steps: [next] };
+  return {
+    result,
+    context,
+    effects,
+    diagnostics,
+    partial_error: error,
+    next_steps: next ? [next] : [],
+  };
 }
 /**
  * Describes the local Git work a partial repository outcome left undone.

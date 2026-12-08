@@ -1,6 +1,8 @@
+import { Effect } from "effect";
 import { selectHost, type HostProfile } from "./host-session";
+import { readIO } from "./effect-read";
 import type { GitOperations, GitRemote } from "./git-operations";
-import { isErrorCode, type NextStep } from "./runtime";
+import { isErrorCode, requireHostSession, type CapabilitySet, type NextStep } from "./runtime";
 
 /** The safe provenance through which the Host profile was selected. */
 export type HostSelectionSource = "explicit" | "environment" | "git_remote";
@@ -60,30 +62,50 @@ export async function resolveRepositoryContext(
   profiles: HostProfile[],
   git: GitOperations | undefined,
 ): Promise<RepositoryContext> {
-  const explicit = input.host ? chooseExplicit(profiles, input.host, "explicit") : undefined;
+  return Effect.runPromise(resolveRepositoryContextEffect(input, profiles, git));
+}
+
+/**
+ * Resolves the same target inside the Effect read program, including injected Git discovery.
+ *
+ * @param input Selection inputs from the current command mode.
+ * @param profiles Configured Host profiles.
+ * @param git Non-shell Git read boundary.
+ * @returns Safe repository context or the original structured selection failure.
+ */
+export const resolveRepositoryContextEffect = Effect.fn("resolveRepositoryContext")(function* (
+  input: RepositoryContextInput,
+  profiles: HostProfile[],
+  git: GitOperations | undefined,
+) {
+  const explicit = input.host ? yield* chooseExplicit(profiles, input.host, "explicit") : undefined;
   if (input.requestMode) {
-    if (!explicit) throw required("host.required", false);
-    if (input.requireRepository && !input.repo) throw required("repo.required", true);
+    if (!explicit) return yield* Effect.fail(required("host.required", false));
+    if (input.requireRepository && !input.repo)
+      return yield* Effect.fail(required("repo.required", true));
   }
   const environment =
     !explicit && input.environmentHost
-      ? chooseExplicit(profiles, input.environmentHost, "environment")
+      ? yield* chooseExplicit(profiles, input.environmentHost, "environment")
       : undefined;
   const selected = explicit ?? environment;
   const inferred =
-    input.requestMode || input.repo
+    input.requestMode || input.repo || !git
       ? undefined
-      : await infer(selected ? [selected.profile] : profiles, git, input.cwd);
+      : yield* infer(selected ? [selected.profile] : profiles, git, input.cwd);
   const host = selected ?? inferred;
-  if (!host) throw required("host.required", false);
+  if (!host) return yield* Effect.fail(required("host.required", false));
   const candidate = input.repo ? undefined : inferred?.candidate;
-  if (input.requireRepository && !input.repo && !candidate) throw required("repo.required", true);
+  if (input.requireRepository && !input.repo && !candidate)
+    return yield* Effect.fail(required("repo.required", true));
   if (input.repo && !isSelector(input.repo))
-    throw new RepositoryContextError("repo.invalid", "Repository must be OWNER/NAME", {
-      recovery: "--repo OWNER/NAME",
-    });
+    return yield* Effect.fail(
+      new RepositoryContextError("repo.invalid", "Repository must be OWNER/NAME", {
+        recovery: "--repo OWNER/NAME",
+      }),
+    );
   if (candidate && candidate.profile.url !== host.profile.url)
-    throw required("repo.required", true);
+    return yield* Effect.fail(required("repo.required", true));
   const repository = input.repo ?? candidate?.repository;
   const [owner, name] = repository ? repository.split("/") : [undefined, undefined];
   return {
@@ -96,56 +118,81 @@ export async function resolveRepositoryContext(
     remote_name: candidate?.remote.name,
     remote_url: candidate?.remote.url,
     working_directory: candidate ? input.cwd : undefined,
-  };
-}
+  } satisfies RepositoryContext;
+});
 
-function chooseExplicit(
-  profiles: HostProfile[],
-  selector: string,
-  source: HostSelectionSource,
-): { profile: HostProfile; source: HostSelectionSource; candidate: undefined } {
-  try {
-    return { profile: selectHost(profiles, selector), source, candidate: undefined };
-  } catch (error) {
-    // Selection reports `host.not_found` and `host.ambiguous` today, and both flow through. Any
-    // other failure is unexpected here, and its message describes the mishap rather than naming a
-    // code, so it reports the generic this site already used for a non-Error throw: the recovery
-    // and message attached below say the configured Host was not found, which is what a caller
-    // can act on regardless of why selection failed.
-    const code =
-      error instanceof Error && isErrorCode(error.message) ? error.message : "host.not_found";
-    throw new RepositoryContextError(code, "Configured Host was not found", {
-      recovery: "--host HOST",
-    });
-  }
+/**
+ * Selects and authenticates a Host with the command's injected credential and Git capabilities.
+ *
+ * @param input Host and repository selection for the current command.
+ * @param capabilities Scope of the invocation's Host access and Git reads.
+ * @returns Safe context plus authenticated Host facts for the gateway only.
+ */
+export const authenticatedContext = Effect.fn("authenticatedRepositoryContext")(function* (
+  input: Omit<RepositoryContextInput, "cwd">,
+  capabilities: CapabilitySet,
+) {
+  const session = yield* Effect.try({
+    try: () => requireHostSession(capabilities),
+    catch: (error) => error,
+  });
+  const profiles = yield* readIO(() => session.profiles());
+  const context = yield* resolveRepositoryContextEffect(
+    { ...input, cwd: capabilities.cwd },
+    profiles,
+    capabilities.git,
+  );
+  const authenticated = yield* readIO(() =>
+    session.authenticated(context.deployment_url, capabilities.keychainNoUi ?? true),
+  );
+  return { context, authenticated };
+});
+
+function chooseExplicit(profiles: HostProfile[], selector: string, source: HostSelectionSource) {
+  return Effect.try({
+    try: () => ({ profile: selectHost(profiles, selector), source, candidate: undefined }),
+    catch: (error) => {
+      // Selection reports `host.not_found` and `host.ambiguous` today, and both flow through. Any
+      // other failure is unexpected here, and its message describes the mishap rather than naming a
+      // code, so it reports the generic this site already used for a non-Error throw: the recovery
+      // and message attached below say the configured Host was not found, which is what a caller
+      // can act on regardless of why selection failed.
+      const code =
+        error instanceof Error && isErrorCode(error.message) ? error.message : "host.not_found";
+      return new RepositoryContextError(code, "Configured Host was not found", {
+        recovery: "--host HOST",
+      });
+    },
+  });
 }
-async function infer(
+const infer = Effect.fn("inferRepositoryFromGit")(function* (
   profiles: HostProfile[],
-  git: GitOperations | undefined,
+  git: GitOperations,
   cwd: string,
-): Promise<{ profile: HostProfile; source: "git_remote"; candidate: Candidate } | undefined> {
-  if (!git) return undefined;
-  const observed = await git.remotes(cwd);
+) {
+  const observed = yield* readIO(() => git.remotes(cwd));
   const candidates = observed.remotes.flatMap((remote) => parseCandidate(remote, profiles));
   const unique = new Map(
     candidates.map((candidate) => [`${candidate.profile.url}/${candidate.repository}`, candidate]),
   );
   if (unique.size === 0) return undefined;
   if (unique.size !== 1)
-    throw new RepositoryContextError(
-      "repo.ambiguous",
-      "Configured Git remotes identify different repositories",
-      {
-        remotes: [...unique.values()].map((candidate) => ({
-          name: candidate.remote.name,
-          target: `${candidate.profile.url}/${candidate.repository}`,
-        })),
-        recovery: "--repo OWNER/NAME",
-      },
+    return yield* Effect.fail(
+      new RepositoryContextError(
+        "repo.ambiguous",
+        "Configured Git remotes identify different repositories",
+        {
+          remotes: [...unique.values()].map((candidate) => ({
+            name: candidate.remote.name,
+            target: `${candidate.profile.url}/${candidate.repository}`,
+          })),
+          recovery: "--repo OWNER/NAME",
+        },
+      ),
     );
   const candidate = [...unique.values()][0]!;
-  return { profile: candidate.profile, source: "git_remote", candidate };
-}
+  return { profile: candidate.profile, source: "git_remote" as const, candidate };
+});
 type Candidate = { profile: HostProfile; repository: string; remote: GitRemote };
 function parseCandidate(remote: GitRemote, profiles: HostProfile[]): Candidate[] {
   const parsed = parseRemote(remote.url);

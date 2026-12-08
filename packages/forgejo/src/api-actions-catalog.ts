@@ -1,13 +1,16 @@
-import { z } from "zod";
+import { Cause, Effect as Fx, Fiber } from "effect";
+import type { z } from "zod";
+import { authored as a, repositoryFields } from "./authored-input";
+import { commandIO, defineCommand, definePreflight, defineRead, readIO } from "./effect-read";
 import type { ActionArtifact, ActionJob, ActionRun, ActionsGateway } from "./actions-gateway";
-import type { RawApiGateway } from "./raw-api-gateway";
+import { isRawRejection, isRawRejectionStatus, type RawApiGateway } from "./raw-api-gateway";
 import type { WorkflowGateway } from "./workflow-gateway";
 import {
   deliver,
-  deliverStream,
+  deliverStreamEffect,
   isErrorCode,
   requireHostSession,
-  watchUntilSettled,
+  watchUntilSettledEffect,
   type CapabilitySet,
   type CommandDefinition,
   type CommandError,
@@ -15,25 +18,24 @@ import {
   type Effect,
   type NextStep,
 } from "./runtime";
-import { resolveRepositoryContext, type RepositoryContext } from "./repository-context";
-import { markTransmitted } from "./infrastructure";
+import { authenticatedContext, type RepositoryContext } from "./repository-context";
+import { markTransmitted, uncertainWriteResponse } from "./infrastructure";
 
 // The advertised contract keys its path templates beneath this base path, and the raw gateway
 // re-anchors every request there, so endpoints are compared with the prefix removed.
 const apiBasePath = "/api/v1";
 const pathParameter = /^\{[^{}]+\}$/;
-const page = z.number().int().positive().max(1000).default(1);
-const limit = z.number().int().positive().max(100).default(30);
-const runId = z.number().int().positive();
-const selector = z.string().regex(/^[^/\s]+\/[^/\s]+$/);
-const runSelector = z.union([
-  z.object({ kind: z.literal("id"), value: runId }).strict(),
-  z.object({ kind: z.literal("number"), value: runId }).strict(),
-]);
-const jobSelector = z.union([
-  z.object({ kind: z.literal("id"), value: runId }).strict(),
-  z.object({ kind: z.literal("name"), value: z.string().min(1) }).strict(),
-]);
+const pageNumber = a.number({ integer: true, positive: true, max: 1000 });
+const limitNumber = a.number({ integer: true, positive: true, max: 100 });
+const page = pageNumber.default(1);
+const limit = limitNumber.default(30);
+const runId = a.number({ integer: true, positive: true });
+const idSelector = a.struct({ kind: a.literal("id"), value: runId });
+const runSelector = a.union(idSelector, a.struct({ kind: a.literal("number"), value: runId }));
+const jobSelector = a.union(
+  idSelector,
+  a.struct({ kind: a.literal("name"), value: a.text({ min: 1 }) }),
+);
 type Input = Record<string, unknown>;
 type Resolved = {
   context: RepositoryContext;
@@ -61,130 +63,152 @@ export function createApiActionsCatalog(): CommandDefinition[] {
   ];
 }
 function api(): CommandDefinition {
-  const input = z
-    .object({
-      host: z.string().min(1).optional(),
-      endpoint: z.string().min(1),
-      method: z.string().toUpperCase().default("GET"),
-      header: z.array(z.string().min(3)).default([]),
-      raw_field: z.array(z.string().min(3)).default([]),
-      field: z.array(z.string().min(3)).default([]),
-      input: z.union([z.string(), z.instanceof(Uint8Array)]).optional(),
+  const input = a.object(
+    {
+      host: repositoryFields.host,
+      endpoint: a.text({ min: 1 }),
+      method: a.uppercase().default("GET"),
+      header: a.array(a.text({ min: 3 })).default([]),
+      raw_field: a.array(a.text({ min: 3 })).default([]),
+      field: a.array(a.text({ min: 3 })).default([]),
+      input: a.union(a.text(), a.bytes()).optional(),
       // Raw API calls must not acquire pagination parameters when callers omit them.
-      page: page.unwrap().optional(),
-      limit: limit.unwrap().optional(),
-      all: z.boolean().optional(),
-      include: z.boolean().optional(),
-      output: z.string().min(1).optional(),
-    })
-    .strict()
-    .superRefine((value, context) => {
-      if (!validPath(value.endpoint))
-        context.addIssue({
-          code: z.ZodIssueCode.custom,
-          message: "Endpoint must be a path such as /version or /api/v1/version",
-        });
-      if (unservedMethod(value.method))
-        context.addIssue({
-          code: z.ZodIssueCode.custom,
-          message: `${value.method} reaches no advertised operation, since the contract declares none under it`,
-          params: { code: "api.method_unsupported" },
-        });
-      else if (!acceptedMethod(value.method))
-        context.addIssue({
-          code: z.ZodIssueCode.custom,
-          message: "Method is not a supported REST method",
-        });
-      if (value.all && writeMethod(value.method))
-        context.addIssue({
-          code: z.ZodIssueCode.custom,
-          message: "--all is only supported for GET requests",
-        });
-      if (value.input !== undefined && (value.field.length || value.raw_field.length))
-        context.addIssue({
-          code: z.ZodIssueCode.custom,
-          message: "--input and field flags are mutually exclusive",
-        });
-    });
-  return {
-    name: "api",
-    description: "Call an advertised Forgejo API operation directly",
-    input,
-    mutation: false,
-    requiresApproval: (value) => writeMethod(String(value.method)),
-    plan: (value) => ({
-      command: "api",
-      input: value,
-      targets: [String(value.endpoint)],
-      effects: writeMethod(String(value.method))
-        ? [effect("api.request", "api.request", String(value.endpoint))]
-        : [],
-    }),
-    handler: async (value, capabilities) => {
-      const context = await rawContext(value, capabilities);
-      const swagger = await requireHostSession(capabilities).advertisedSwagger(
-        context.host,
-        capabilities.keychainNoUi ?? true,
+      page: pageNumber.optional(),
+      limit: limitNumber.optional(),
+      all: a.boolean().optional(),
+      include: a.boolean().optional(),
+      output: a.text({ min: 1 }).optional(),
+    },
+    [
+      (value) =>
+        !validPath(String(value.endpoint))
+          ? { message: "Endpoint must be a path such as /version or /api/v1/version" }
+          : undefined,
+      (value) => {
+        const method = String(value.method);
+        if (unservedMethod(method))
+          return {
+            message: `${method} reaches no advertised operation, since the contract declares none under it`,
+            params: { code: "api.method_unsupported" },
+          };
+        if (!acceptedMethod(method)) return { message: "Method is not a supported REST method" };
+      },
+      (value) =>
+        value.all && writeMethod(String(value.method))
+          ? { message: "--all is only supported for GET requests" }
+          : undefined,
+      (value) =>
+        value.input !== undefined &&
+        (strings(value.field).length || strings(value.raw_field).length)
+          ? { message: "--input and field flags are mutually exclusive" }
+          : undefined,
+    ],
+  );
+  return defineCommand(
+    {
+      name: "api",
+      description: "Call an advertised Forgejo API operation directly",
+      input,
+      mutation: false,
+      requiresApproval: (value) => writeMethod(String(value.method)),
+      plan: (value) => ({
+        command: "api",
+        input: value,
+        targets: [String(value.endpoint)],
+        effects: writeMethod(String(value.method))
+          ? [effect("api.request", "api.request", String(value.endpoint))]
+          : [],
+      }),
+    },
+    Fx.fn("api.request")(function* (value, capabilities) {
+      const context = yield* rawContext(value, capabilities);
+      const swagger = yield* readIO(() =>
+        requireHostSession(capabilities).advertisedSwagger(
+          context.host,
+          capabilities.keychainNoUi ?? true,
+        ),
       );
       const operation = rawOperation(swagger, String(value.endpoint), String(value.method));
       const payload = body(value);
       const headers = withDefaultContentType(parseHeaders(strings(value.header)), value, payload);
       const call = (currentPage: number | undefined) =>
-        raw(capabilities).call(
-          context.host,
-          context.token,
-          path(String(value.endpoint), currentPage, value.limit),
-          {
-            method: String(value.method),
-            headers,
-            ...(payload === undefined ? {} : { body: inputBody(payload) }),
-          },
+        readIO(() =>
+          raw(capabilities).call(
+            context.host,
+            context.token,
+            path(String(value.endpoint), currentPage, value.limit),
+            {
+              method: String(value.method),
+              headers,
+              ...(payload === undefined ? {} : { body: inputBody(payload) }),
+            },
+          ),
         );
-      const response = await call(typeof value.page === "number" ? value.page : undefined);
-      // Everything past here reads an answer the Host has already given, so a requested write has
-      // landed by now and its effect must not report as never attempted.
-      const answered = <E>(error: E): E => markTransmitted(error, { method: String(value.method) });
+      const writing = writeMethod(String(value.method));
+      const writeEffect = (state: Effect["state"]) =>
+        effect("api.request", "api.request", String(value.endpoint), state);
+      const rejected = <E>(error: E): E =>
+        writing && typeof error === "object" && error !== null
+          ? Object.assign(error, { effects: [writeEffect("failed")] })
+          : error;
+      const response = yield* call(typeof value.page === "number" ? value.page : undefined).pipe(
+        Fx.mapError((error) => (isRawRejection(error) ? rejected(error) : error)),
+      );
+      // A response can establish rejection even when it fails contract or output handling.
+      const answered = <E>(error: E): E =>
+        isRawRejectionStatus(response.status)
+          ? rejected(error)
+          : markTransmitted(error, { method: String(value.method) });
       if (!operationAccepts(operation, response.status))
-        throw answered(
-          selectorError(
-            "api.unexpected_response",
-            "Response status is absent from advertised Swagger",
-            // The Host answered with something its own contract does not describe, so nothing here
-            // knows what a caller should do about it and no step is invented to say otherwise.
-            { details: { status: response.status }, next_steps: [] },
+        return yield* Fx.fail(
+          answered(
+            selectorError(
+              "api.unexpected_response",
+              "Response status is absent from advertised Swagger",
+              // The Host answered with something its own contract does not describe, so nothing here
+              // knows what a caller should do about it and no step is invented to say otherwise.
+              { details: { status: response.status }, next_steps: [] },
+            ),
+          ),
+        );
+      if (writing && uncertainWriteResponse(response.status))
+        return yield* Fx.fail(
+          answered(
+            selectorError("api.write_unknown", "The Host did not confirm the write outcome", {
+              details: { status: response.status },
+              next_steps: [],
+            }),
           ),
         );
       const bodiless = response.body.byteLength === 0;
       const binary =
         !bodiless && !/^(?:application\/(?:json|[^;]+\+json)|text\/)/i.test(response.media_type);
-      if (binary && value.output === undefined) throw answered(new Error("api.output_required"));
+      if (binary && value.output === undefined)
+        return yield* Fx.fail(answered(new Error("api.output_required")));
       let responseBody: unknown = bodiless
         ? null
         : binary
           ? // Delivering the bytes is local work over an answer the Host already gave, so an
             // unwritable destination must not read as a write that never happened either.
-            await delivery(
-              capabilities,
-              response.body,
-              response.media_type,
-              string(value.output),
-            ).catch((error: unknown) => {
-              throw answered(error);
-            })
+            yield* readIO(() =>
+              delivery(capabilities, response.body, response.media_type, string(value.output)),
+            ).pipe(Fx.mapError(answered))
           : decodeJsonOrText(response.body);
       let truncated = false;
       if (value.all) {
-        if (!Array.isArray(responseBody)) throw answered(new Error("api.all_requires_array"));
+        if (!Array.isArray(responseBody))
+          return yield* Fx.fail(answered(new Error("api.all_requires_array")));
         const items = [...responseBody];
         let last = responseBody;
         const size = typeof value.limit === "number" ? value.limit : 30;
         let current = (typeof value.page === "number" ? value.page : 1) + 1;
         while (items.length < 1000 && last.length === size) {
-          const next = await call(current);
+          const next = yield* call(current);
           if (!/^application\/(?:json|[^;]+\+json)/i.test(next.media_type))
-            throw answered(new Error("api.all_requires_array"));
+            return yield* Fx.fail(answered(new Error("api.all_requires_array")));
           const decoded = decodeJsonOrText(next.body);
-          if (!Array.isArray(decoded)) throw answered(new Error("api.all_requires_array"));
+          if (!Array.isArray(decoded))
+            return yield* Fx.fail(answered(new Error("api.all_requires_array")));
           last = decoded;
           items.push(...decoded);
           current += 1;
@@ -202,55 +226,48 @@ function api(): CommandDefinition {
         context: rawContextRecord(context),
         // An advertised status is not necessarily a successful one. A write answered 4xx changed
         // nothing, so its effect must not read as though the write landed.
-        effects: writeMethod(String(value.method))
-          ? [
-              effect(
-                "api.request",
-                "api.request",
-                String(value.endpoint),
-                response.status >= 200 && response.status < 300 ? "succeeded" : "failed",
-              ),
-            ]
+        effects: writing
+          ? [writeEffect(response.status >= 200 && response.status < 300 ? "succeeded" : "failed")]
           : [],
       };
-    },
-  };
+    }),
+  );
 }
 function workflowList(): CommandDefinition {
   return local(
     "workflow list",
     "List workflow files in the local working directory",
-    z.object({}).strict(),
-    async (_value, capabilities) => ({
-      source: "local",
-      workflows: (await workflows(capabilities).list(capabilities.cwd)).map(({ name, path }) => ({
-        name,
-        path,
-      })),
-    }),
+    a.object({}),
+    (_value, capabilities) =>
+      readIO(() => workflows(capabilities).list(capabilities.cwd)).pipe(
+        Fx.map((files) => ({
+          source: "local",
+          workflows: files.map(({ name, path }) => ({ name, path })),
+        })),
+      ),
   );
 }
 function workflowView(): CommandDefinition {
   return local(
     "workflow view",
     "Show a workflow file from the local working directory",
-    z.object({ workflow: z.string().min(1) }).strict(),
-    async (value, capabilities) => ({
-      source: "local",
-      workflow: await workflows(capabilities).get(capabilities.cwd, String(value.workflow)),
-    }),
+    a.object({ workflow: a.text({ min: 1 }) }),
+    (value, capabilities) =>
+      readIO(() => workflows(capabilities).get(capabilities.cwd, String(value.workflow))).pipe(
+        Fx.map((workflow) => ({ source: "local", workflow })),
+      ),
   );
 }
 function workflowRun(): CommandDefinition {
   const input = scoped({
-    workflow: z.string().min(1),
-    ref: z.string().min(1),
+    workflow: a.text({ min: 1 }),
+    ref: a.text({ min: 1 }),
     // The contract declares dispatch inputs as a map of strings, so `field` is the only form and
     // it never interprets its value. `raw_field` exists on `api`, whose body is arbitrary JSON.
-    field: z.array(z.string().min(3)).default([]),
-    watch: z.boolean().optional(),
+    field: a.array(a.text({ min: 3 })).default([]),
+    watch: a.boolean().optional(),
     // A one-second floor bounds the loop without hammering the Host.
-    interval: duration.min(1).default(5),
+    interval: interval,
     timeout: duration.default(300),
   });
   return mutation(
@@ -260,111 +277,116 @@ function workflowRun(): CommandDefinition {
     (value) => [effect("workflow.dispatch", "workflow.dispatch", String(value.workflow))],
     // Dispatch is a Host-side operation, so it never reads the local working directory. The
     // workflow inspection commands are the local ones, and the Host answers not-found itself.
-    async (value, resolved, capabilities) => {
-      const created = await resolved.actions.dispatch(
-        resolved.host,
-        resolved.token,
-        owner(resolved),
-        repo(resolved),
-        String(value.workflow),
-        String(value.ref),
-        dispatchInputs(value),
+    Fx.fnUntraced(function* (value, resolved, capabilities) {
+      const created = yield* commandIO(() =>
+        resolved.actions.dispatch(
+          resolved.host,
+          resolved.token,
+          owner(resolved),
+          repo(resolved),
+          String(value.workflow),
+          String(value.ref),
+          dispatchInputs(value),
+        ),
       );
       if (!created) return { run: null, watching: false, complete: false, attempts: 0 };
       if (value.watch !== true)
         return { run: created, watching: false, complete: complete(created), attempts: 1 };
-      try {
-        return await watch(created, value, resolved, capabilities);
-      } catch (error) {
-        // The run is already queued, so a failed poll must not report the dispatch as unfinished.
-        // Re-dispatching on that reading would queue the job a second time.
-        return {
-          run: created,
-          watching: false,
-          complete: false,
-          attempts: 1,
-          partial_error: partial(error, "Workflow was dispatched, but watching its run failed"),
-        };
-      }
-    },
+      const observed = yield* Fx.result(Fx.sandbox(watch(created, value, resolved, capabilities)));
+      if (observed._tag === "Success") return observed.success;
+      // The run is already queued, so a failed poll must not report the dispatch as unfinished.
+      // Re-dispatching on that reading would queue the job a second time.
+      return {
+        run: created,
+        watching: false,
+        complete: false,
+        attempts: 1,
+        partial_error: partial(
+          Cause.squash(observed.failure),
+          "Workflow was dispatched, but watching its run failed",
+        ),
+      };
+    }),
   );
 }
 function runList(): CommandDefinition {
   const input = scoped({
-    workflow: z.string().min(1).optional(),
-    event: z.string().min(1).optional(),
-    status: z.string().min(1).optional(),
-    ref: z.string().min(1).optional(),
-    commit: z.string().min(1).optional(),
+    workflow: a.text({ min: 1 }).optional(),
+    event: a.text({ min: 1 }).optional(),
+    status: a.text({ min: 1 }).optional(),
+    ref: a.text({ min: 1 }).optional(),
+    commit: a.text({ min: 1 }).optional(),
     run_number: runId.optional(),
     page,
     limit,
-    all: z.boolean().optional(),
+    all: a.boolean().optional(),
   });
-  return read("run list", "List Actions runs in a repository", input, async (value, resolved) => {
-    const ref = qualifyRef(string(value.ref));
-    const items: ActionRun[] = [];
-    let current = number(value.page);
-    while (items.length < 1000) {
-      const next = await resolved.actions.list(
-        resolved.host,
-        resolved.token,
-        owner(resolved),
-        repo(resolved),
-        {
-          page: current,
-          limit: number(value.limit),
-          workflow: string(value.workflow),
-          event: string(value.event),
-          status: string(value.status),
-          ref,
-          commit: string(value.commit),
-          run_number: typeof value.run_number === "number" ? value.run_number : undefined,
-        },
-      );
-      items.push(...next);
-      if (!value.all || next.length < number(value.limit)) break;
-      current++;
-    }
-    return {
-      items: items.slice(0, 1000),
-      truncated: items.length >= 1000,
-      ...(ref === undefined ? {} : { ref }),
-    };
-  });
+  return read(
+    "run list",
+    "List Actions runs in a repository",
+    input,
+    Fx.fnUntraced(function* (value, resolved) {
+      const ref = qualifyRef(string(value.ref));
+      const items: ActionRun[] = [];
+      let current = number(value.page);
+      while (items.length < 1000) {
+        const next = yield* readIO(() =>
+          resolved.actions.list(resolved.host, resolved.token, owner(resolved), repo(resolved), {
+            page: current,
+            limit: number(value.limit),
+            workflow: string(value.workflow),
+            event: string(value.event),
+            status: string(value.status),
+            ref,
+            commit: string(value.commit),
+            run_number: typeof value.run_number === "number" ? value.run_number : undefined,
+          }),
+        );
+        items.push(...next);
+        if (!value.all || next.length < number(value.limit)) break;
+        current++;
+      }
+      return {
+        items: items.slice(0, 1000),
+        truncated: items.length >= 1000,
+        ...(ref === undefined ? {} : { ref }),
+      };
+    }),
+  );
 }
 function runView(): CommandDefinition {
-  const input = scoped({
-    run: runSelector,
-    job: jobSelector.optional(),
-    log: z.boolean().optional(),
-    log_failed: z.boolean().optional(),
-    output: z.string().min(1).optional(),
-  }).superRefine((value, context) => {
-    if (value.log && value.log_failed)
-      context.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "--log and --log-failed are mutually exclusive",
-      });
+  const input = scoped(
+    {
+      run: runSelector,
+      job: jobSelector.optional(),
+      log: a.boolean().optional(),
+      log_failed: a.boolean().optional(),
+      output: a.text({ min: 1 }).optional(),
+    },
+    (value) =>
+      value.log && value.log_failed
+        ? { message: "--log and --log-failed are mutually exclusive" }
+        : undefined,
     // --log-failed selects the failed jobs itself, so a job selector would be silently discarded.
-    if (value.job && value.log_failed)
-      context.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "--job and --log-failed are mutually exclusive",
-      });
-  });
+    (value) =>
+      value.job && value.log_failed
+        ? { message: "--job and --log-failed are mutually exclusive" }
+        : undefined,
+  );
   return read(
     "run view",
     "Show one Actions run, optionally with job logs",
     input,
-    async (value, resolved, capabilities) => {
-      const selected = await resolveRun(value, resolved);
-      const jobs = await resolved.actions.jobs(
-        resolved.host,
-        resolved.token,
-        owner(resolved),
-        repo(resolved),
-        selected.id,
+    Fx.fnUntraced(function* (value, resolved, capabilities) {
+      const selected = yield* resolveRunEffect(value, resolved);
+      const jobs = yield* readIO(() =>
+        resolved.actions.jobs(
+          resolved.host,
+          resolved.token,
+          owner(resolved),
+          repo(resolved),
+          selected.id,
+        ),
       );
       const chosen = value.job ? selectJob(value.job, jobs) : undefined;
       if (!value.log && !value.log_failed)
@@ -375,38 +397,51 @@ function runView(): CommandDefinition {
         : chosen
           ? [chosen]
           : jobs;
-      if (value.log && chosen === undefined)
-        return streamedDelivery(
-          capabilities,
-          await resolved.actions.logs(
+      if (value.log && chosen === undefined) {
+        const response = yield* readIO(() =>
+          resolved.actions.logs(
             resolved.host,
             resolved.token,
             owner(resolved),
             repo(resolved),
             selected.id,
           ),
+        );
+        return yield* streamedDelivery(
+          capabilities,
+          response,
           "application/zip",
           string(value.output),
         );
-      const logs = await Promise.all(
-        logJobs.map(async (item) => ({
-          job: item,
-          log: await streamedDelivery(
-            capabilities,
-            await resolved.actions.jobLogs(
-              resolved.host,
-              resolved.token,
-              owner(resolved),
-              repo(resolved),
-              item.id,
-            ),
-            "text/plain",
-            string(value.output),
-          ),
-        })),
+      }
+      // Each started download must still deliver or abandon its body if a sibling fails.
+      // Join concurrently but do not interrupt the downloads when one join fails.
+      const downloads = yield* Fx.forEach(logJobs, (item) =>
+        Fx.forkDetach(
+          Fx.gen(function* () {
+            const body = yield* readIO(() =>
+              resolved.actions.jobLogs(
+                resolved.host,
+                resolved.token,
+                owner(resolved),
+                repo(resolved),
+                item.id,
+              ),
+            );
+            const log = yield* streamedDelivery(
+              capabilities,
+              body,
+              "text/plain",
+              string(value.output),
+            );
+            return { job: item, log };
+          }),
+          { startImmediately: true },
+        ),
       );
+      const logs = yield* Fx.forEach(downloads, Fiber.join, { concurrency: "unbounded" });
       return { run: selected, logs };
-    },
+    }),
   );
 }
 function runCancel(): CommandDefinition {
@@ -414,16 +449,18 @@ function runCancel(): CommandDefinition {
     "run cancel",
     "Cancel an in-progress Actions run",
     "run.cancel",
-    async (run, resolved) => {
-      await resolved.actions.cancel(
-        resolved.host,
-        resolved.token,
-        owner(resolved),
-        repo(resolved),
-        run.id,
+    Fx.fnUntraced(function* (run, resolved) {
+      yield* commandIO(() =>
+        resolved.actions.cancel(
+          resolved.host,
+          resolved.token,
+          owner(resolved),
+          repo(resolved),
+          run.id,
+        ),
       );
       return {};
-    },
+    }),
   );
 }
 function runDelete(): CommandDefinition {
@@ -431,38 +468,42 @@ function runDelete(): CommandDefinition {
     "run delete",
     "Delete an Actions run and its logs",
     "run.delete",
-    async (run, resolved) => {
-      await resolved.actions.remove(
-        resolved.host,
-        resolved.token,
-        owner(resolved),
-        repo(resolved),
-        run.id,
+    Fx.fnUntraced(function* (run, resolved) {
+      yield* commandIO(() =>
+        resolved.actions.remove(
+          resolved.host,
+          resolved.token,
+          owner(resolved),
+          repo(resolved),
+          run.id,
+        ),
       );
       return {};
-    },
+    }),
   );
 }
 function runDownload(): CommandDefinition {
   const input = scoped({
     run: runSelector,
-    artifact: z.array(z.string().min(1)).min(1),
-    dir: z.string().min(1),
+    artifact: a.array(a.text({ min: 1 }), 1),
+    dir: a.text({ min: 1 }),
   });
   return mutation(
     "run download",
     "Download an Actions run's artifacts",
     input,
     (value) => [effect("artifact.download", "artifact.download", JSON.stringify(value.artifact))],
-    async (value, resolved, capabilities) => {
-      const run = await resolveRun(value, resolved);
-      const available = await resolved.actions.artifacts(
-        resolved.host,
-        resolved.token,
-        owner(resolved),
-        repo(resolved),
-        run.id,
-        undefined,
+    Fx.fnUntraced(function* (value, resolved, capabilities) {
+      const run = yield* commandIO(() => resolveRun(value, resolved));
+      const available = yield* commandIO(() =>
+        resolved.actions.artifacts(
+          resolved.host,
+          resolved.token,
+          owner(resolved),
+          repo(resolved),
+          run.id,
+          undefined,
+        ),
       );
       // Every selector resolves before the first download, because the ledger declares one
       // `artifact.download` effect for the whole list and so cannot report that some of the
@@ -472,24 +513,25 @@ function runDownload(): CommandDefinition {
       );
       const result = [];
       for (const item of selected) {
-        result.push({
-          artifact: item,
-          ...(await streamedDelivery(
-            capabilities,
-            await resolved.actions.downloadArtifact(
-              resolved.host,
-              resolved.token,
-              owner(resolved),
-              repo(resolved),
-              item.id,
-            ),
-            "application/zip",
-            `${String(value.dir).replace(/\/$/, "")}/${safeName(item.name)}.zip`,
-          )),
-        });
+        const response = yield* commandIO(() =>
+          resolved.actions.downloadArtifact(
+            resolved.host,
+            resolved.token,
+            owner(resolved),
+            repo(resolved),
+            item.id,
+          ),
+        );
+        const delivery = yield* streamedDelivery(
+          capabilities,
+          response,
+          "application/zip",
+          `${String(value.dir).replace(/\/$/, "")}/${safeName(item.name)}.zip`,
+        );
+        result.push({ artifact: item, ...delivery });
       }
       return { run, artifacts: result };
-    },
+    }),
   );
 }
 function runWatch(): CommandDefinition {
@@ -499,12 +541,14 @@ function runWatch(): CommandDefinition {
     scoped({
       run: runSelector,
       // A one-second floor bounds the loop without hammering the Host.
-      interval: duration.min(1).default(5),
+      interval: interval,
       timeout: duration.default(300),
-      exit_status: z.boolean().optional(),
+      exit_status: a.boolean().optional(),
     }),
-    async (value, resolved, capabilities) =>
-      watch(await resolveRun(value, resolved), value, resolved, capabilities),
+    Fx.fnUntraced(function* (value, resolved, capabilities) {
+      const initial = yield* resolveRunEffect(value, resolved);
+      return yield* watch(initial, value, resolved, capabilities);
+    }),
   );
 }
 function runRerun(): CommandDefinition {
@@ -514,56 +558,60 @@ function runRerun(): CommandDefinition {
       required_capability: "actions-rerun@1",
     }),
   ];
-  return {
-    name: "run rerun",
-    description: "Rerun an Actions run, which needs a Host extension",
-    input,
-    mutation: true,
-    preflightBeforeApproval: true,
-    plan: (value) => ({
-      command: "run rerun",
-      input: value,
-      targets: planned(value).map((item) => item.target),
-      effects: planned(value),
-    }),
-    preflight: async (value, capabilities) => {
-      const resolved = await resolve(value, capabilities);
-      const target = await rerunTarget(value, resolved);
-      return { result: target, context: context(resolved.context) };
+  return defineCommand(
+    {
+      name: "run rerun",
+      description: "Rerun an Actions run, which needs a Host extension",
+      input,
+      mutation: true,
+      preflightBeforeApproval: true,
+      plan: (value) => ({
+        command: "run rerun",
+        input: value,
+        targets: planned(value).map((item) => item.target),
+        effects: planned(value),
+      }),
+      preflight: definePreflight(
+        Fx.fnUntraced(function* (value: Input, capabilities: CapabilitySet) {
+          const resolved = yield* resolveEffect(value, capabilities);
+          const target = yield* rerunTarget(value, resolved);
+          return { result: target, context: context(resolved.context) };
+        }),
+      ),
     },
-    handler: async (value, capabilities) => {
-      const resolved = await resolve(value, capabilities);
-      const target = await rerunTarget(value, resolved);
-      const result = await resolved.actions.rerun(
-        resolved.host,
-        resolved.token,
-        owner(resolved),
-        repo(resolved),
-        target.run.id,
-        target.job?.id,
+    Fx.fn("run rerun")(function* (value, capabilities) {
+      const resolved = yield* resolveEffect(value, capabilities);
+      const target = yield* rerunTarget(value, resolved);
+      const result = yield* commandIO(() =>
+        resolved.actions.rerun(
+          resolved.host,
+          resolved.token,
+          owner(resolved),
+          repo(resolved),
+          target.run.id,
+          target.job?.id,
+        ),
       );
       return {
         result: { ...result, resolved: target },
         context: context(resolved.context),
         effects: planned(value).map((item) => ({ ...item, state: "succeeded" as const })),
       };
-    },
-  };
+    }),
+  );
 }
-async function rerunTarget(
+const rerunTarget = Fx.fnUntraced(function* (
   value: Input,
   resolved: Resolved,
-): Promise<{ run: ActionRun; job: ActionJob | null }> {
-  const run = await resolveRun(value, resolved);
-  const jobs = await resolved.actions.jobs(
-    resolved.host,
-    resolved.token,
-    owner(resolved),
-    repo(resolved),
-    run.id,
+): Fx.fn.Return<{ run: ActionRun; job: ActionJob | null }, unknown> {
+  const run = yield* resolveRunEffect(value, resolved);
+  const jobs = yield* readIO(() =>
+    resolved.actions.jobs(resolved.host, resolved.token, owner(resolved), repo(resolved), run.id),
   );
   const selected = value.job ? selectJob(value.job, jobs) : undefined;
-  const capability = await resolved.actions.rerunCapability(resolved.host, resolved.token);
+  const capability = yield* readIO(() =>
+    resolved.actions.rerunCapability(resolved.host, resolved.token),
+  );
   if (
     !capability ||
     capability.name !== "actions-rerun" ||
@@ -580,19 +628,22 @@ async function rerunTarget(
       { details: { required: "actions-rerun@1", next: "workflow run" }, next_steps: [] },
     );
   return { run, job: selected ?? null };
-}
+});
 function runMutation(
   name: string,
   description: string,
   action: string,
-  handler: (run: ActionRun, resolved: Resolved) => Promise<Record<string, unknown>>,
+  handler: (run: ActionRun, resolved: Resolved) => Fx.Effect<Record<string, unknown>, unknown>,
 ): CommandDefinition {
   return mutation(
     name,
     description,
     scoped({ run: runSelector }),
     (value) => [effect(action, action, JSON.stringify(value.run))],
-    async (value, resolved) => handler(await resolveRun(value, resolved), resolved),
+    Fx.fnUntraced(function* (value, resolved) {
+      const run = yield* commandIO(() => resolveRun(value, resolved));
+      return yield* handler(run, resolved);
+    }),
   );
 }
 function read(
@@ -603,22 +654,22 @@ function read(
     value: Input,
     resolved: Resolved,
     capabilities: CapabilitySet,
-  ) => Promise<Record<string, unknown>>,
+  ) => Fx.Effect<Record<string, unknown>, unknown>,
 ): CommandDefinition {
-  return {
-    name,
-    description,
-    input,
-    mutation: false,
-    plan: (value) => ({ command: name, input: value, targets: [], effects: [] }),
-    handler: async (value, capabilities) => {
-      const resolved = await resolve(value, capabilities);
-      return {
-        result: await handler(value, resolved, capabilities),
-        context: context(resolved.context),
-      };
+  return defineRead(
+    {
+      name,
+      description,
+      input,
+      mutation: false,
+      plan: (value) => ({ command: name, input: value, targets: [], effects: [] }),
     },
-  };
+    Fx.fn(name)(function* (value, capabilities) {
+      const resolved = yield* resolveEffect(value, capabilities);
+      const result = yield* handler(value, resolved, capabilities);
+      return { result, context: context(resolved.context) };
+    }),
+  );
 }
 function mutation(
   name: string,
@@ -629,22 +680,24 @@ function mutation(
     value: Input,
     resolved: Resolved,
     capabilities: CapabilitySet,
-  ) => Promise<Record<string, unknown>>,
+  ) => Fx.Effect<Record<string, unknown>, unknown>,
 ): CommandDefinition {
-  return {
-    name,
-    description,
-    input,
-    mutation: true,
-    plan: (value) => ({
-      command: name,
-      input: value,
-      targets: planned(value).map((item) => item.target),
-      effects: planned(value),
-    }),
-    handler: async (value, capabilities) => {
-      const resolved = await resolve(value, capabilities);
-      const handled = await handler(value, resolved, capabilities);
+  return defineCommand(
+    {
+      name,
+      description,
+      input,
+      mutation: true,
+      plan: (value) => ({
+        command: name,
+        input: value,
+        targets: planned(value).map((item) => item.target),
+        effects: planned(value),
+      }),
+    },
+    Fx.fn(name)(function* (value, capabilities) {
+      const resolved = yield* resolveEffect(value, capabilities);
+      const handled = yield* handler(value, resolved, capabilities);
       // A handler may report its own effects and an explicit partial failure, so an effect that
       // already landed stays visible when a later step fails.
       const { effects, partial_error, diagnostics, ...result } = handled;
@@ -657,92 +710,87 @@ function mutation(
         ...(partial_error ? { partial_error: partial_error as CommandError } : {}),
         ...(Array.isArray(diagnostics) ? { diagnostics: diagnostics as Diagnostic[] } : {}),
       };
-    },
-  };
+    }),
+  );
 }
 function local(
   name: string,
   description: string,
   input: z.ZodType<Input>,
-  handler: (value: Input, capabilities: CapabilitySet) => Promise<Record<string, unknown>>,
+  handler: (
+    value: Input,
+    capabilities: CapabilitySet,
+  ) => Fx.Effect<Record<string, unknown>, unknown>,
 ): CommandDefinition {
-  return {
-    name,
-    description,
-    input,
-    mutation: false,
-    plan: (value) => ({ command: name, input: value, targets: [], effects: [] }),
-    handler: async (value, capabilities) => ({ result: await handler(value, capabilities) }),
-  };
+  return defineRead(
+    {
+      name,
+      description,
+      input,
+      mutation: false,
+      plan: (value) => ({ command: name, input: value, targets: [], effects: [] }),
+    },
+    (value, capabilities) => Fx.map(handler(value, capabilities), (result) => ({ result })),
+  );
 }
-function scoped(shape: z.ZodRawShape): z.ZodType<Input> {
-  return z
-    .object({ host: z.string().min(1).optional(), repo: selector.optional(), ...shape })
-    .strict();
+function scoped<F extends Parameters<typeof a.object>[0]>(
+  shape: F,
+  ...rules: NonNullable<Parameters<typeof a.object>[1]>
+) {
+  return a.object({ ...repositoryFields, ...shape }, rules);
 }
-async function resolve(value: Input, capabilities: CapabilitySet): Promise<Resolved> {
-  const context = await resolveRepositoryContext(
+const resolveEffect = Fx.fn("actions.resolve")(function* (
+  value: Input,
+  capabilities: CapabilitySet,
+) {
+  const { context, authenticated } = yield* authenticatedContext(
     {
       host: string(value.host),
       repo: string(value.repo),
       environmentHost: capabilities.environment.FORGEJO_HOST,
-      cwd: capabilities.cwd,
       requestMode: value.__mode === "request",
       requireRepository: true,
     },
-    await requireHostSession(capabilities).profiles(),
-    capabilities.git,
+    capabilities,
   );
-  const authenticated = await requireHostSession(capabilities).authenticated(
-    context.deployment_url,
-    capabilities.keychainNoUi ?? true,
-  );
-  if (!capabilities.actions) throw new Error("actions.unavailable");
+  if (!capabilities.actions) return yield* Fx.fail(new Error("actions.unavailable"));
   return {
     context,
     host: authenticated.profile.url,
     token: authenticated.token,
     actions: capabilities.actions,
-  };
-}
-async function rawContext(
-  value: Input,
-  capabilities: CapabilitySet,
-): Promise<{ host: string; token: string }> {
-  const context = await resolveRepositoryContext(
+  } satisfies Resolved;
+});
+const rawContext = Fx.fn("api.resolve")(function* (value: Input, capabilities: CapabilitySet) {
+  const { authenticated } = yield* authenticatedContext(
     {
       host: string(value.host),
       repo: undefined,
       environmentHost: undefined,
-      cwd: capabilities.cwd,
       requestMode: true,
       requireRepository: false,
     },
-    await requireHostSession(capabilities).profiles(),
-    capabilities.git,
-  );
-  const authenticated = await requireHostSession(capabilities).authenticated(
-    context.deployment_url,
-    capabilities.keychainNoUi ?? true,
+    capabilities,
   );
   return { host: authenticated.profile.url, token: authenticated.token };
-}
+});
 async function resolveRun(value: Input, resolved: Resolved): Promise<ActionRun> {
+  return Fx.runPromise(resolveRunEffect(value, resolved));
+}
+const resolveRunEffect = Fx.fn("actions.selectRun")(function* (value: Input, resolved: Resolved) {
   const selector = value.run as { kind: "id" | "number"; value: number };
   if (selector.kind === "id")
-    return resolved.actions.get(
-      resolved.host,
-      resolved.token,
-      owner(resolved),
-      repo(resolved),
-      selector.value,
+    return yield* readIO(() =>
+      resolved.actions.get(
+        resolved.host,
+        resolved.token,
+        owner(resolved),
+        repo(resolved),
+        selector.value,
+      ),
     );
-  const candidates = await resolved.actions.list(
-    resolved.host,
-    resolved.token,
-    owner(resolved),
-    repo(resolved),
-    {
+  const candidates = yield* readIO(() =>
+    resolved.actions.list(resolved.host, resolved.token, owner(resolved), repo(resolved), {
       page: 1,
       limit: 100,
       workflow: undefined,
@@ -751,7 +799,7 @@ async function resolveRun(value: Input, resolved: Resolved): Promise<ActionRun> 
       ref: undefined,
       commit: undefined,
       run_number: selector.value,
-    },
+    }),
   );
   if (candidates.length !== 1)
     // The Host filtered the listing by run number, so the runs it returned are the matches and the
@@ -770,7 +818,7 @@ async function resolveRun(value: Input, resolved: Resolved): Promise<ActionRun> 
       ),
     );
   return candidates[0]!;
-}
+});
 function selectArtifact(requested: string, available: ActionArtifact[]): ActionArtifact {
   const matches = available.filter(
     (item) => String(item.id) === requested || item.name === requested,
@@ -812,32 +860,34 @@ function selectJob(selector: unknown, jobs: ActionJob[]): ActionJob {
     );
   return matches[0]!;
 }
-async function watch(
+const watch = Fx.fn("run.watch")(function* (
   initial: ActionRun,
   value: Input,
   resolved: Resolved,
   capabilities: CapabilitySet,
-): Promise<Record<string, unknown>> {
+) {
   // The caller already holds a freshly read run, so the first attempt reuses it instead of
   // spending a request re-reading what it just read. Every later attempt reads by stable ID, so
   // a run selected by number is not searched for again.
-  const { value: run, attempts } = await watchUntilSettled(
+  const { value: run, attempts } = yield* watchUntilSettledEffect(
     capabilities,
     { watch: true, interval: number(value.interval), timeout: number(value.timeout) },
-    async (attempt) =>
+    (attempt) =>
       attempt === 1
-        ? initial
-        : resolved.actions.get(
-            resolved.host,
-            resolved.token,
-            owner(resolved),
-            repo(resolved),
-            initial.id,
+        ? Fx.succeed(initial)
+        : readIO(() =>
+            resolved.actions.get(
+              resolved.host,
+              resolved.token,
+              owner(resolved),
+              repo(resolved),
+              initial.id,
+            ),
           ),
     complete,
   );
   return { run, watching: true, complete: complete(run), attempts };
-}
+});
 /**
  * The run statuses Forgejo will not revise, its `DoneStatuses` in `models/actions/status.go`.
  */
@@ -878,15 +928,15 @@ async function delivery(
  * buffered and handed over: their size is bounded by that destination, not by what this client
  * will hold, and an artifact larger than the read bound is written out instead of refused.
  */
-async function streamedDelivery(
+const streamedDelivery = Fx.fnUntraced(function* (
   capabilities: CapabilitySet,
   body: ReadableStream<Uint8Array>,
   media: string,
   output: string | undefined,
-): Promise<Record<string, unknown>> {
-  if (!capabilities.output) throw new Error("output.unavailable");
-  return deliverStream(capabilities.output, body, media, output);
-}
+) {
+  if (!capabilities.output) return yield* Fx.fail(new Error("output.unavailable"));
+  return yield* deliverStreamEffect(capabilities.output, body, media, output);
+});
 function owner(resolved: Resolved): string {
   if (!resolved.context.owner) throw new Error("repo.required");
   return resolved.context.owner;
@@ -1249,4 +1299,5 @@ function partial(error: unknown, message: string): CommandError {
       : "actions.request_failed";
   return { code, message, details: {} };
 }
-const duration = z.number().positive().max(3600);
+const duration = a.number({ positive: true, max: 3600 });
+const interval = a.number({ positive: true, max: 3600, min: 1 }).default(5);

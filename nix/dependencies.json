@@ -1,5 +1,5 @@
 {
-  "lockHash": "70c9e399458de8c47a09ae9d117847fa1ab1f67d5ce11bb886669dd4363600fd",
+  "lockHash": "e70f2867407d8dc86111500f88da99ce595eb04a9395288a6a33ef2effcf11ca",
   "workspaces": [
     {
       "path": "packages/forgejo",
@@ -26,6 +26,16 @@
       "hash": "sha512-tEj8X2No2A1c9NDnZECxiiJ8TP3vmFlN9tLlLeSaMqVW4tUmVG2R4qpv/eP4zymWxnymYLkLcIYVV0VcWj3RCQ=="
     },
     {
+      "location": "@effect/platform-bun",
+      "url": "https://registry.npmjs.org/@effect/platform-bun/-/platform-bun-4.2.0.tgz",
+      "hash": "sha512-cfkZD1TAMFbLqujyMjTrMKiawBS3I6Yaf8piaGXdZvGSyMXYjnGoQaqxi0RB8BG53MWnGnEgprWgQUm/8Rzd9w=="
+    },
+    {
+      "location": "@effect/platform-node-shared",
+      "url": "https://registry.npmjs.org/@effect/platform-node-shared/-/platform-node-shared-4.2.0.tgz",
+      "hash": "sha512-jDUwIMXXv+K0cGVg/3P/rFeDNbmPZw1gMwLBXIl8YWo4tExNtE2BI6fSpiFG2ivF8vQ80ee9IZZ0D2YMoTXIEg=="
+    },
+    {
       "location": "@modelcontextprotocol/core",
       "url": "https://registry.npmjs.org/@modelcontextprotocol/core/-/core-2.4.0.tgz",
       "hash": "sha512-z8QBKqdfXLPzkLQuG4xp8hrVEMm1PZ1IgxMN2sMbJiFiAKOWXnAzogXn2W4aqIBlP1ea6U5yiqVquvUNM1Cj6Q=="
@@ -36,9 +46,24 @@
       "hash": "sha512-rgR9yxSaAJ+bcsi/XroT/S2AfPiIWloXAnrdfYSCms9ivVju0ishu/wW0J21Ho6+ZOR1r7RyeRbjiRuF87ix5Q=="
     },
     {
+      "location": "@types/node",
+      "url": "https://registry.npmjs.org/@types/node/-/node-26.6.6.tgz",
+      "hash": "sha512-MzQj+8Kx3XI40OmUAE6Qoh58ZMNstNNMwn2nfd3qWsfe7nDNSqJNzes4njhz6AHwrSHOffSLwXU6yb474Q4aog=="
+    },
+    {
+      "location": "@types/ws",
+      "url": "https://registry.npmjs.org/@types/ws/-/ws-8.18.2.tgz",
+      "hash": "sha512-67MQl+fpWKVTT1NYdnmo3U4sc/xPo/zQBncVnI74qmQa0z/b+1g6iYqNmGCPbxO+zz2aklb08a0oHfegiVd0/w=="
+    },
+    {
       "location": "commander",
       "url": "https://registry.npmjs.org/commander/-/commander-15.1.0.tgz",
       "hash": "sha512-cgnQ88TRrWcC7pVq46RzJVRMktu3W2RcbnoidnfBsl1bmDCBwJS/udcIZpKoCrbAYYaCqsz1yZCVIgbIaU3ddQ=="
+    },
+    {
+      "location": "effect",
+      "url": "https://registry.npmjs.org/effect/-/effect-4.2.0.tgz",
+      "hash": "sha512-F5lnrhVrAME4UWzeguo4Wi7PEKzWB9hLWa23FU1ZN5j3mY0EgJkLw0Oi+7Xu06IS+ek6Lyhop1lT3mN0+f6yvQ=="
     },
     {
       "location": "fast-string-truncated-width",
@@ -64,6 +89,16 @@
       "location": "sisteransi",
       "url": "https://registry.npmjs.org/sisteransi/-/sisteransi-2.0.0.tgz",
       "hash": "sha512-2WCqLdt12eN6ehLI50S2/ZxoowXU3DD1KVPRyVP0WEsFahrGZZmCdq1K59qjJljMRIDTwx1D9YaRK+hDneBUMg=="
+    },
+    {
+      "location": "undici-types",
+      "url": "https://registry.npmjs.org/undici-types/-/undici-types-8.9.0.tgz",
+      "hash": "sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg=="
+    },
+    {
+      "location": "ws",
+      "url": "https://registry.npmjs.org/ws/-/ws-8.23.1.tgz",
+      "hash": "sha512-1rzWDSN0NOi3tpwgHsQExjWRoKUGtjCkJ2gZRaaRtzhYLboMytOI9pj9PU7yCgY37auqdd4OyLofZDbkeuZmPA=="
     },
     {
       "location": "zod",
