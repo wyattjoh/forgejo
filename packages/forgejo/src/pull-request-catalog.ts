@@ -1,7 +1,7 @@
 import { Effect as Fx } from "effect";
 import { z } from "zod";
 import { commandIO, defineCommand, defineRead, readIO } from "./effect-read";
-import { uncertainTransfer } from "./infrastructure";
+import { firstWriteFailure, uncertainWrite } from "./infrastructure";
 import {
   deliver,
   isErrorCode,
@@ -179,8 +179,12 @@ function create(): CommandDefinition {
       const labeled = labels(input).length
         ? yield* replaceLabels(input, resolved, created, effects)
         : { ...created, effects };
-      if (("partial_error" in labeled && labeled.partial_error) || reviewers(input).length === 0)
-        return labeled;
+      const action = "pull_request.reviewers.request";
+      if (reviewers(input).length === 0) return labeled;
+      if ("partial_error" in labeled && labeled.partial_error)
+        return labeled.effects.at(-1)?.state === "unknown"
+          ? { ...labeled, effects: [...labeled.effects, effect(action, action, target(created))] }
+          : labeled;
       const requested = yield* Fx.result(
         commandIO(() =>
           resolved.gateway.reviewers(
@@ -193,9 +197,8 @@ function create(): CommandDefinition {
           ),
         ),
       );
-      const action = "pull_request.reviewers.request";
       if (requested._tag === "Failure") {
-        const details = uncertainTransfer(requested.failure);
+        const details = uncertainWrite(requested.failure);
         return {
           ...labeled,
           effects: [
@@ -204,7 +207,9 @@ function create(): CommandDefinition {
           ],
           partial_error: partial(
             requested.failure,
-            "Pull request was created, but requesting reviewers failed",
+            details
+              ? "Pull request was created, but reviewer requests could not be confirmed"
+              : "Pull request was created, but requesting reviewers failed",
           ),
         };
       }
@@ -460,6 +465,7 @@ function merge(): CommandDefinition {
         })),
       };
     }),
+    "same-request",
   );
 }
 /**
@@ -484,7 +490,7 @@ const reconcileMerge = Fx.fn("pr.merge.reconcile")(function* (
   if (!wasTransmitted(error)) return yield* Fx.fail(error);
   const item = yield* Fx.result(commandIO(() => pull(input, resolved)));
   if (item._tag === "Failure") return yield* Fx.fail(error);
-  const details = uncertainTransfer(error);
+  const details = uncertainWrite(error);
   if (!item.success.merged) {
     if (details || input.when_checks_succeed === true) return yield* Fx.fail(error);
     return yield* Fx.fail({
@@ -500,17 +506,33 @@ const reconcileMerge = Fx.fn("pr.merge.reconcile")(function* (
     scheduled: false,
     effects: [
       effect("pull_request.merge", "pull_request.merge", target, "succeeded"),
-      ...(deleting ? [effect("branch.delete", "branch.delete", target, "failed")] : []),
+      ...(deleting
+        ? [
+            effect(
+              "branch.delete",
+              "branch.delete",
+              target,
+              details ? "unknown" : "failed",
+              details,
+            ),
+          ]
+        : []),
     ],
     // The read says the pull request is merged, not that this call is what merged it, so the
     // message states the state rather than narrating an attempt.
-    partial_error: deleting
-      ? {
-          code: "pull_request.branch_delete_failed",
-          message: "Pull request is merged, but its head branch was not deleted",
-          details: { cause: errorCode(error) },
-        }
-      : partial(error, "Pull request is merged, but the merge call reported a failure"),
+    partial_error:
+      deleting && !details
+        ? {
+            code: "pull_request.branch_delete_failed",
+            message: "Pull request is merged, but its head branch was not deleted",
+            details: { cause: errorCode(error) },
+          }
+        : partial(
+            error,
+            deleting
+              ? "Pull request is merged, but head branch deletion could not be confirmed"
+              : "Pull request is merged, but the merge call reported a failure",
+          ),
   };
 });
 /**
@@ -578,6 +600,7 @@ function multi(
   input: z.ZodType<Input>,
   planned: (input: Input) => Effect[],
   handler: (input: Input, resolved: Resolved) => Fx.Effect<Record<string, unknown>, unknown>,
+  relatedEffects: "sequential" | "same-request" = "sequential",
 ): CommandDefinition {
   return defineCommand(
     {
@@ -594,7 +617,11 @@ function multi(
     },
     Fx.fn(name)(function* (input, capabilities) {
       const resolved = yield* resolveEffect(input, capabilities);
-      const handled = yield* handler(input, resolved);
+      const handled = yield* handler(input, resolved).pipe(
+        Fx.mapError((error) =>
+          relatedEffects === "sequential" ? firstWriteFailure(error, planned(input)) : error,
+        ),
+      );
       const { effects, partial_error, diagnostics, ...result } = handled;
       return {
         result,
@@ -741,7 +768,7 @@ const replaceLabels = Fx.fn("pull_request.labels.replace")(function* (
   );
   const action = "pull_request.labels.replace";
   if (replacement._tag === "Failure") {
-    const details = uncertainTransfer(replacement.failure);
+    const details = uncertainWrite(replacement.failure);
     return {
       ...item,
       effects: [
@@ -750,9 +777,11 @@ const replaceLabels = Fx.fn("pull_request.labels.replace")(function* (
       ],
       partial_error: partial(
         replacement.failure,
-        effects.length
-          ? "Pull request was changed, but replacing labels failed"
-          : "Replacing the pull request's labels failed",
+        details
+          ? "The pull request’s label change could not be confirmed"
+          : effects.length
+            ? "Pull request was changed, but replacing labels failed"
+            : "Replacing the pull request's labels failed",
       ),
     };
   }

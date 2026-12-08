@@ -1,6 +1,7 @@
 import {
   decodeJsonBody,
   markTransmitted,
+  markWriteFailure,
   readAnswer,
   request,
   responseTooLarge,
@@ -380,14 +381,19 @@ async function send(
   // landed. Every failure records whether the Host received the request, a size failure included:
   // an answer arrived at all, so whatever the request asked for has already happened.
   if (response.kind === "too_large")
-    throw markTransmitted(responseTooLarge(domain, response), init, response.transmitted);
-  if (response.kind !== "response") throw transferFailure(domain, response, init);
+    throw markWriteFailure(
+      responseTooLarge(domain, response),
+      fetchAdapter,
+      init,
+      response.status >= 200 && response.status < 300,
+    );
+  if (response.kind !== "response") throw transferFailure(domain, response, fetchAdapter, init);
   if (response.response.status < 200 || response.response.status >= 300) {
     if (response.response.status === 401 || response.response.status === 403)
-      throw markTransmitted(new Error("auth.required"), init);
+      throw markWriteFailure(new Error("auth.required"), fetchAdapter, init, false);
     if (response.response.status === 404)
-      throw markTransmitted(new Error(`${domain}.not_found`), init);
-    throw markTransmitted(new Error(`${domain}.request_failed`), init);
+      throw markWriteFailure(new Error(`${domain}.not_found`), fetchAdapter, init, false);
+    throw markWriteFailure(new Error(`${domain}.request_failed`), fetchAdapter, init, false);
   }
   return response.response;
 }
@@ -400,13 +406,11 @@ async function call<T>(
   domain: "issue" | "pull_request",
 ): Promise<T> {
   const response = await send(fetchAdapter, host, token, path, init, domain);
-  try {
-    return decodeJsonBody<T>(response.body, `${domain}.invalid_response`) as T;
-  } catch (error) {
-    // The Host answered, so a body this client cannot read says nothing about whether the request
-    // took effect.
-    throw markTransmitted(error, init);
-  }
+  return readAnswer(
+    init,
+    () => decodeJsonBody<T>(response.body, `${domain}.invalid_response`) as T,
+    fetchAdapter,
+  );
 }
 /**
  * Executes an operation whose contract requires a collection body.
@@ -443,7 +447,7 @@ async function callNormalized<T>(
   normalize: (value: unknown) => T,
 ): Promise<T> {
   const value = await call<unknown>(fetchAdapter, host, token, path, init, domain);
-  return readAnswer(init, () => normalize(value));
+  return readAnswer(init, () => normalize(value), fetchAdapter);
 }
 /** Executes a selected pull-request REST operation using the same bounded transport policy. */
 export async function pullCall<T>(

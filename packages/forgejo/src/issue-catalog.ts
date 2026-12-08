@@ -1,7 +1,7 @@
 import { Effect as Fx } from "effect";
 import { z } from "zod";
 import { commandIO, defineCommand, defineRead, readIO } from "./effect-read";
-import { uncertainTransfer } from "./infrastructure";
+import { firstWriteFailure, uncertainWrite } from "./infrastructure";
 import {
   isErrorCode,
   type CapabilitySet,
@@ -327,7 +327,9 @@ function multi(
     },
     Fx.fn(name)(function* (input, capabilities) {
       const resolved = yield* resolveEffect(input, capabilities);
-      const handled = yield* handler(input, resolved);
+      const handled = yield* handler(input, resolved).pipe(
+        Fx.mapError((error) => firstWriteFailure(error, planned(input))),
+      );
       const { effects, partial_error, ...result } = handled;
       return {
         result,
@@ -381,7 +383,7 @@ const replaceLabels = Fx.fn("issue.labels.replace")(function* (
   );
   const action = "issue.labels.replace";
   if (replacement._tag === "Failure") {
-    const details = uncertainTransfer(replacement.failure);
+    const details = uncertainWrite(replacement.failure);
     return {
       ...item,
       effects: [
@@ -390,9 +392,11 @@ const replaceLabels = Fx.fn("issue.labels.replace")(function* (
       ],
       partial_error: failure(
         replacement.failure,
-        effects.length
-          ? "Issue was changed, but a later effect failed"
-          : "Replacing the issue's labels failed",
+        details
+          ? "The issue’s label change could not be confirmed"
+          : effects.length
+            ? "Issue was changed, but a later effect failed"
+            : "Replacing the issue's labels failed",
       ),
     };
   }

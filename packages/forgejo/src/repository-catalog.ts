@@ -1,6 +1,7 @@
 import { Effect as Fx } from "effect";
 import { z } from "zod";
 import { commandIO, defineCommand, defineRead, readIO } from "./effect-read";
+import { firstWriteFailure } from "./infrastructure";
 import {
   type CapabilitySet,
   type CommandDefinition,
@@ -284,28 +285,29 @@ function create(): CommandDefinition {
       if (value.push && !value.source)
         context.addIssue({ code: z.ZodIssueCode.custom, message: "--push requires --source" });
     });
+  const planned = (value: Input) => {
+    const effects = [effect("repository.create", "repository.create", String(value.name))];
+    if (value.source)
+      effects.push(
+        effect("git.remote.add", "add_git_remote", String(value.source), "planned", {
+          remote: value.remote ?? "origin",
+        }),
+      );
+    if (value.push)
+      effects.push(
+        effect("git.push", "push_repository", String(value.source), "planned", {
+          remote: value.remote ?? "origin",
+        }),
+      );
+    return effects;
+  };
   return defineCommand(
     {
       name: "repo create",
       description: "Create a repository, optionally wiring it to a local source",
       input,
       mutation: true,
-      plan: (value) => {
-        const effects = [effect("repository.create", "repository.create", String(value.name))];
-        if (value.source)
-          effects.push(
-            effect("git.remote.add", "add_git_remote", String(value.source), "planned", {
-              remote: value.remote ?? "origin",
-            }),
-          );
-        if (value.push)
-          effects.push(
-            effect("git.push", "push_repository", String(value.source), "planned", {
-              remote: value.remote ?? "origin",
-            }),
-          );
-        return plan("repo create", value, effects);
-      },
+      plan: (value) => plan("repo create", value, planned(value)),
       preflight: async (value, capabilities) => {
         const resolved = await resolve(value, capabilities, false);
         if (!value.source) return { context: contextRecord(resolved.context) };
@@ -331,7 +333,7 @@ function create(): CommandDefinition {
           init: booleanOrUndefined(value.init),
           defaultBranch: stringOrUndefined(value.default_branch),
         }),
-      );
+      ).pipe(Fx.mapError((error) => firstWriteFailure(error, planned(value))));
       const api = effect("repository.create", "repository.create", repo.full_name, "succeeded");
       if (!value.source)
         return {
@@ -420,22 +422,23 @@ function fork(): CommandDefinition {
       if (value.remote && !value.clone)
         context.addIssue({ code: z.ZodIssueCode.custom, message: "--remote requires --clone" });
     });
+  const planned = (value: Input) => {
+    const effects = [effect("repository.fork", "repository.fork", String(value.repo))];
+    if (value.clone)
+      effects.push(
+        effect("git.clone", "clone_repository", String(value.repo), "planned", {
+          remote: value.remote ?? "origin",
+        }),
+      );
+    return effects;
+  };
   return defineCommand(
     {
       name: "repo fork",
       description: "Fork a repository under an account or organization",
       input,
       mutation: true,
-      plan: (value) => {
-        const effects = [effect("repository.fork", "repository.fork", String(value.repo))];
-        if (value.clone)
-          effects.push(
-            effect("git.clone", "clone_repository", String(value.repo), "planned", {
-              remote: value.remote ?? "origin",
-            }),
-          );
-        return plan("repo fork", value, effects);
-      },
+      plan: (value) => plan("repo fork", value, planned(value)),
       preflight: async (value, capabilities) => {
         const resolved = await resolve(value, capabilities, true);
         if (!value.clone) return { context: contextRecord(resolved.context) };
@@ -464,7 +467,7 @@ function fork(): CommandDefinition {
           organization(stringOrUndefined(value.owner), resolved.identity),
           stringOrUndefined(value.name),
         ),
-      );
+      ).pipe(Fx.mapError((error) => firstWriteFailure(error, planned(value))));
       const api = effect("repository.fork", "repository.fork", repo.full_name, "succeeded");
       if (!value.clone)
         return {

@@ -408,7 +408,7 @@ async function call(
   });
   if (result.kind === "too_large")
     throw markTransmitted(responseTooLarge("actions", result), init, result.transmitted);
-  if (result.kind !== "response") throw transferFailure("actions", result, init);
+  if (result.kind !== "response") throw transferFailure("actions", result, fetchAdapter, init);
   assertAnswered(result.response.status, init);
   return result.response;
 }

@@ -44,7 +44,7 @@ export function createRawApiGateway(fetchAdapter: FetchAdapter): RawApiGateway {
       // large to read is one the Host already sent.
       if (response.kind === "too_large")
         throw markTransmitted(responseTooLarge("api", response), init, response.transmitted);
-      if (response.kind !== "response") throw transferFailure("api", response, init);
+      if (response.kind !== "response") throw transferFailure("api", response, fetchAdapter, init);
       if (response.response.status === 401 || response.response.status === 403)
         throw markTransmitted(new Error("auth.required"), init);
       const headers = Object.fromEntries(response.response.headers.entries());

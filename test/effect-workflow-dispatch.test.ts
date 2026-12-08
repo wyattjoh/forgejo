@@ -120,7 +120,74 @@ test("guarded REST writes do not follow redirects or confuse failed lookups with
   }
 });
 
-test("an interrupted label write retains the succeeded issue edit without replay", async () => {
+test.each([
+  [false, "malformed", "issue.invalid_response"],
+  [true, "malformed", "issue.invalid_response"],
+  [false, "interrupted", "issue.network"],
+  [true, "interrupted", "issue.network"],
+  [true, "oversized", "issue.request_failed"],
+] as const)(
+  "an unreadable label answer preserves the earlier issue edit (staged writes: %s; %s)",
+  async (effectWrites, answer, errorCode) => {
+    const requests: string[] = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request, upstream) {
+        const path = new URL(request.url).pathname;
+        const inspected = inspect(path);
+        if (inspected) return inspected;
+        const route = `${request.method} ${path}`;
+        requests.push(route);
+        if (route === "PATCH /api/v1/repos/alice/demo/issues/7")
+          return Response.json({ number: 7, title: "updated", state: "open" });
+        if (route === "DELETE /api/v1/repos/alice/demo/issues/7/labels") {
+          if (answer === "malformed") return new Response("{malformed", { status: 200 });
+          if (answer === "oversized") return new Response(new Uint8Array(16 * 1024 * 1024 + 1));
+          return new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode("{"));
+                setTimeout(() => void upstream.stop(true), 50);
+              },
+            }),
+          );
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+    try {
+      const client = await connectForgejo({
+        host: `http://127.0.0.1:${server.port}`,
+        token: "loopback-token",
+        effectWrites,
+      });
+      const input = { repo: "alice/demo", index: 7, title: "updated", label: [] };
+      const grant = approval(await client.invoke("issue edit", input));
+      expect(await client.invoke("issue edit", input, { approval: grant })).toMatchObject({
+        result: { title: "updated" },
+        error: { code: errorCode },
+        effects: [
+          { action: "issue.edit", state: "succeeded" },
+          {
+            action: "issue.labels.replace",
+            state: effectWrites ? "unknown" : "failed",
+            details: effectWrites ? { transmitted: true } : {},
+          },
+        ],
+        next_steps: [],
+      });
+      expect(requests).toEqual([
+        "PATCH /api/v1/repos/alice/demo/issues/7",
+        "DELETE /api/v1/repos/alice/demo/issues/7/labels",
+      ]);
+    } finally {
+      server.stop(true);
+    }
+  },
+);
+
+test("a lost pull request creation answer leaves label and reviewer effects unattempted", async () => {
   const requests: string[] = [];
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -129,13 +196,8 @@ test("an interrupted label write retains the succeeded issue edit without replay
       const path = new URL(request.url).pathname;
       const inspected = inspect(path);
       if (inspected) return inspected;
-      const route = `${request.method} ${path}`;
-      requests.push(route);
-      if (route === "PATCH /api/v1/repos/alice/demo/issues/7")
-        return Response.json({ number: 7, title: "updated", state: "open" });
-      if (route === "DELETE /api/v1/repos/alice/demo/issues/7/labels")
-        return new Response(null, { status: 307, headers: { Location: "/resend" } });
-      return new Response(null, { status: 404 });
+      requests.push(`${request.method} ${path}`);
+      return new Response(null, { status: 307, headers: { Location: "/resend" } });
     },
   });
   try {
@@ -144,20 +206,71 @@ test("an interrupted label write retains the succeeded issue edit without replay
       token: "loopback-token",
       effectWrites: true,
     });
-    const input = { repo: "alice/demo", index: 7, title: "updated", label: [] };
-    const grant = approval(await client.invoke("issue edit", input));
-    expect(await client.invoke("issue edit", input, { approval: grant })).toMatchObject({
-      result: { title: "updated" },
-      error: { code: "issue.network" },
+    const input = {
+      repo: "alice/demo",
+      title: "PR",
+      head: "feature",
+      base: "main",
+      label: ["bug"],
+      reviewer: ["bob"],
+    };
+    const grant = approval(await client.invoke("pr create", input));
+    expect(await client.invoke("pr create", input, { approval: grant })).toMatchObject({
+      error: { code: "pull_request.network" },
       effects: [
-        { action: "issue.edit", state: "succeeded" },
-        { action: "issue.labels.replace", state: "unknown", details: { transmitted: true } },
+        { action: "pull_request.create", state: "unknown", details: { transmitted: true } },
+        { action: "pull_request.labels.replace", state: "planned", details: {} },
+        { action: "pull_request.reviewers.request", state: "planned", details: {} },
+      ],
+      next_steps: [],
+    });
+    expect(requests).toEqual(["POST /api/v1/repos/alice/demo/pulls"]);
+  } finally {
+    server.stop(true);
+  }
+});
+
+test("a merge observed after a lost answer does not confirm branch deletion", async () => {
+  const requests: string[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const path = new URL(request.url).pathname;
+      const inspected = inspect(path);
+      if (inspected) return inspected;
+      requests.push(`${request.method} ${path}`);
+      if (request.method === "POST")
+        return new Response(null, { status: 307, headers: { Location: "/resend" } });
+      return Response.json({
+        number: 7,
+        title: "PR",
+        state: "closed",
+        merged: true,
+        base: { ref: "main" },
+        head: { ref: "feature", sha: "abc" },
+      });
+    },
+  });
+  try {
+    const client = await connectForgejo({
+      host: `http://127.0.0.1:${server.port}`,
+      token: "loopback-token",
+      effectWrites: true,
+    });
+    const input = { repo: "alice/demo", index: 7, squash: true, delete_branch: true };
+    const grant = approval(await client.invoke("pr merge", input));
+    expect(await client.invoke("pr merge", input, { approval: grant })).toMatchObject({
+      error: { code: "pull_request.network" },
+      effects: [
+        { action: "pull_request.merge", state: "succeeded" },
+        { action: "branch.delete", state: "unknown", details: { transmitted: true } },
       ],
       next_steps: [],
     });
     expect(requests).toEqual([
-      "PATCH /api/v1/repos/alice/demo/issues/7",
-      "DELETE /api/v1/repos/alice/demo/issues/7/labels",
+      "POST /api/v1/repos/alice/demo/pulls/7/merge",
+      "GET /api/v1/repos/alice/demo/pulls/7",
     ]);
   } finally {
     server.stop(true);

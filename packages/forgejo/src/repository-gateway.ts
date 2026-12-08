@@ -1,6 +1,6 @@
 import {
   decodeJsonBody,
-  markTransmitted,
+  markWriteFailure,
   readAnswer,
   request,
   responseTooLarge,
@@ -95,20 +95,26 @@ export function createRepositoryGateway(fetchAdapter: FetchAdapter): RepositoryG
     // have landed is never reported as never attempted. An answer too large to read is one the
     // Host sent, so it marks too.
     if (response.kind === "too_large")
-      throw markTransmitted(responseTooLarge("repository", response), init, response.transmitted);
-    if (response.kind !== "response") throw transferFailure("repository", response, init);
+      throw markWriteFailure(
+        responseTooLarge("repository", response),
+        fetchAdapter,
+        init,
+        response.status >= 200 && response.status < 300,
+      );
+    if (response.kind !== "response")
+      throw transferFailure("repository", response, fetchAdapter, init);
     if (response.response.status < 200 || response.response.status >= 300) {
       if (response.response.status === 401 || response.response.status === 403)
-        throw markTransmitted(new Error("auth.required"), init);
+        throw markWriteFailure(new Error("auth.required"), fetchAdapter, init, false);
       if (response.response.status === 404)
-        throw markTransmitted(new Error("repository.not_found"), init);
-      throw markTransmitted(new Error("repository.request_failed"), init);
+        throw markWriteFailure(new Error("repository.not_found"), fetchAdapter, init, false);
+      throw markWriteFailure(new Error("repository.request_failed"), fetchAdapter, init, false);
     }
-    try {
-      return decodeJsonBody<T>(response.response.body, "repository.invalid_response") as T;
-    } catch (error) {
-      throw markTransmitted(error, init);
-    }
+    return readAnswer(
+      init,
+      () => decodeJsonBody<T>(response.response.body, "repository.invalid_response") as T,
+      fetchAdapter,
+    );
   };
   // Normalizing an answer fails over a mutation the Host has already performed just as decoding
   // does, and under the same error code, so both belong inside the same marked region.
@@ -120,7 +126,7 @@ export function createRepositoryGateway(fetchAdapter: FetchAdapter): RepositoryG
     shape: (value: unknown) => T,
   ): Promise<T> => {
     const value = await call<unknown>(host, token, path, init);
-    return readAnswer(init, () => shape(value));
+    return readAnswer(init, () => shape(value), fetchAdapter);
   };
   return {
     list: async (host, token, owner, page, limit) => {

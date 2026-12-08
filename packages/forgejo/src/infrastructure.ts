@@ -3,8 +3,8 @@ import { Effect } from "effect";
 import { abandonBody } from "./adapters";
 import {
   compareManifest,
-  wasTransmitted,
   type Diagnostic,
+  type Effect as LedgerEffect,
   type TransmittedFailure,
 } from "./runtime";
 
@@ -47,6 +47,9 @@ export type StreamResult =
   | { kind: "timeout" | "cancelled" | "network"; message: string; transmitted: boolean };
 /** Minimal fetch seam for deterministic transport tests. */
 export type FetchAdapter = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+const guardedAdapters = new WeakSet<FetchAdapter>();
+const guardedFailures = new WeakMap<object, boolean>();
+
 class WriteInterrupted extends Error {
   constructor(readonly reason: unknown) {
     super("Guarded write interrupted");
@@ -88,7 +91,7 @@ export function guardWrites(
   signal: AbortSignal | undefined = undefined,
   cancelled: (() => boolean) | undefined = undefined,
 ): FetchAdapter {
-  return async (input, init = {}) => {
+  const guarded: FetchAdapter = async (input, init = {}) => {
     const method = init.method ?? (input instanceof Request ? input.method : undefined);
     if (!changesState(method)) return fetchAdapter(input, init);
     const result = await Effect.runPromise(
@@ -97,6 +100,8 @@ export function guardWrites(
     if (result._tag === "Failure") throw result.failure;
     return result.success;
   };
+  guardedAdapters.add(guarded);
+  return guarded;
 }
 
 /** Fetches one bounded response and classifies infrastructure failures. */
@@ -149,38 +154,88 @@ function interrupted(
     : { kind: "network", message: "Request failed", transmitted };
 }
 
-class IncompleteAnswer extends Error {}
+/**
+ * Classifies a gateway failure without changing its public code or default ledger behavior.
+ * @param error Original safe gateway failure.
+ * @param fetchAdapter Adapter that handled the request.
+ * @param init Request whose method distinguishes writes from lookups.
+ * @param uncertain Whether the response is unusable rather than a known rejection.
+ * @param reached Whether the written request may have reached the Host.
+ * @returns The original error, with guarded write metadata kept out of the wire result.
+ */
+export function markWriteFailure<E>(
+  error: E,
+  fetchAdapter: FetchAdapter,
+  init: RequestInit,
+  uncertain: boolean,
+  reached = true,
+): E {
+  if (
+    reached &&
+    changesState(init.method) &&
+    guardedAdapters.has(fetchAdapter) &&
+    typeof error === "object" &&
+    error !== null
+  )
+    guardedFailures.set(error, uncertain);
+  return markTransmitted(error, init, reached);
+}
 
 /**
- * Retains the distinction between a rejected response and a missing or interrupted response.
- * @param domain Gateway namespace for the existing public error code.
- * @param result The failed transfer, including possible transmission.
- * @param init The request that was sent.
- * @returns A classifiable error for the runtime's execution ledger.
+ * Classifies a failed transfer with the existing domain-specific public code.
+ * @param domain Gateway namespace.
+ * @param result Transfer failure with possible-transmission evidence.
+ * @param fetchAdapter Adapter that handled the request.
+ * @param init Request that encountered the failure.
+ * @returns A classifiable error for the execution ledger.
  */
 export function transferFailure(
   domain: string,
-  result: Extract<
-    TransportResult,
-    { transmitted: boolean; message: string; kind: "timeout" | "cancelled" | "network" }
-  >,
+  result: Exclude<TransportResult, { kind: "response" | "too_large" }>,
+  fetchAdapter: FetchAdapter,
   init: RequestInit,
 ): Error {
-  return markTransmitted(
-    new IncompleteAnswer(`${domain}.${result.kind}`),
+  return markWriteFailure(
+    new Error(`${domain}.${result.kind}`),
+    fetchAdapter,
     init,
+    true,
     result.transmitted,
   );
 }
 
 /**
- * Returns ledger details when a failed transfer cannot rule out a write.
+ * Reports when a guarded write may have landed but its answer cannot establish the result.
  * @param error A gateway failure.
- * @returns Details for an unknown effect, or undefined for a known refusal or an unsent request.
+ * @returns Ledger details for an unknown write, or undefined for a known failure.
  */
-export function uncertainTransfer(error: unknown): { transmitted: true } | undefined {
-  if (error instanceof IncompleteAnswer && wasTransmitted(error)) return { transmitted: true };
-  return undefined;
+export function uncertainWrite(error: unknown): { transmitted: true } | undefined {
+  if (typeof error === "object" && error !== null && guardedFailures.get(error))
+    return { transmitted: true };
+}
+
+/**
+ * Keeps future steps planned when the first write of a sequential plan fails.
+ * @param error Failure from the first write, or an earlier untransmitted lookup.
+ * @param effects Sequential plan; only the first effect could have started.
+ * @returns The same error with precise staged ledger effects where applicable.
+ */
+export function firstWriteFailure(error: unknown, effects: LedgerEffect[]): unknown {
+  const [first, ...later] = effects;
+  if (
+    !first ||
+    later.length === 0 ||
+    typeof error !== "object" ||
+    error === null ||
+    !guardedFailures.has(error)
+  )
+    return error;
+  return Object.assign(error, {
+    effects: [
+      { ...first, state: "unknown", details: { ...first.details, transmitted: true } },
+      ...later,
+    ],
+  });
 }
 
 /**
@@ -214,13 +269,16 @@ export function markTransmitted<E>(error: E, init: RequestInit, reached = true):
  *
  * @param init The request the answer came from.
  * @param step Work that reads that answer.
+ * @param fetchAdapter Adapter that received the answer, when staging write classification.
  * @returns Whatever the step returns.
  */
-export function readAnswer<T>(init: RequestInit, step: () => T): T {
+export function readAnswer<T>(init: RequestInit, step: () => T, fetchAdapter?: FetchAdapter): T {
   try {
     return step();
   } catch (error) {
-    throw markTransmitted(error, init);
+    throw fetchAdapter
+      ? markWriteFailure(error, fetchAdapter, init, true)
+      : markTransmitted(error, init);
   }
 }
 /** Reports whether a request method asks the Host to change its state. */
