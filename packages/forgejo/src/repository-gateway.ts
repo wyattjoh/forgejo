@@ -5,6 +5,7 @@ import {
   request,
   responseTooLarge,
   transferFailure,
+  uncertainWriteResponse,
   type FetchAdapter,
 } from "./infrastructure";
 
@@ -99,7 +100,7 @@ export function createRepositoryGateway(fetchAdapter: FetchAdapter): RepositoryG
         responseTooLarge("repository", response),
         fetchAdapter,
         init,
-        response.status >= 200 && response.status < 300,
+        uncertainWriteResponse(response.status, true),
       );
     if (response.kind !== "response")
       throw transferFailure("repository", response, fetchAdapter, init);
@@ -108,7 +109,12 @@ export function createRepositoryGateway(fetchAdapter: FetchAdapter): RepositoryG
         throw markWriteFailure(new Error("auth.required"), fetchAdapter, init, false);
       if (response.response.status === 404)
         throw markWriteFailure(new Error("repository.not_found"), fetchAdapter, init, false);
-      throw markWriteFailure(new Error("repository.request_failed"), fetchAdapter, init, false);
+      throw markWriteFailure(
+        new Error("repository.request_failed"),
+        fetchAdapter,
+        init,
+        uncertainWriteResponse(response.response.status),
+      );
     }
     return readAnswer(
       init,

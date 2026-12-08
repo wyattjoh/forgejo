@@ -1277,6 +1277,18 @@ test.each(["application/json, text/event-stream", "application/json", "absent"])
   },
 );
 
+test("the repo_view-only tracer does not enable modern writes", async () => {
+  const f = fixture({ readOnly: false }, ":memory:", true);
+  const params = { name: "issue_create", arguments: { repo: "alice/demo", title: "not exposed" } };
+  expect((await f.modern(await mint({ scope: "forgejo:read" }), "tools/call", params)).status).toBe(
+    403,
+  );
+  const writer = await f.modern(await mint(), "tools/call", params);
+  expect(writer.body.error.code).toBe(-32602);
+  expect(f.sdkServers()).toBe(0);
+  expect(f.state.writes).toBe(0);
+});
+
 test("the standard Effect endpoint matches modern tools and their wire results", async () => {
   const sdk = fixture({ readOnly: true });
   const effect = fixture({ readOnly: true }, ":memory:", "standard");

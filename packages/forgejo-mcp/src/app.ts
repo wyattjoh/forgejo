@@ -233,7 +233,7 @@ export function createApp(
           return respond(await transport.fetchStandard(request, user, signal, admission));
       }
       // The original repo view tracer is deliberately narrower than the full replacement.
-      if (effect && !useStandard && !write)
+      if (effect && !useStandard && !(workflowDispatch && write))
         return respond(await effect.fetch(request, user, signal));
     }
     const authInfo: AuthInfo = {

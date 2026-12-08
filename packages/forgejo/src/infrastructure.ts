@@ -155,6 +155,17 @@ function interrupted(
 }
 
 /**
+ * Reports whether a received response leaves the write result unclear. A 5xx can come from an
+ * intermediary that lost the Host response after the write; a success body can be unreadable too.
+ * @param status HTTP status from the response received.
+ * @param unreadable Whether the successful response body could not be used.
+ * @returns Whether the write remains uncertain despite the response status.
+ */
+export function uncertainWriteResponse(status: number, unreadable = false): boolean {
+  return status >= 500 || (unreadable && status >= 200 && status < 300);
+}
+
+/**
  * Classifies a gateway failure without changing its public code or default ledger behavior.
  * @param error Original safe gateway failure.
  * @param fetchAdapter Adapter that handled the request.

@@ -6,6 +6,7 @@ import {
   request,
   responseTooLarge,
   transferFailure,
+  uncertainWriteResponse,
   type FetchAdapter,
 } from "./infrastructure";
 
@@ -385,7 +386,7 @@ async function send(
       responseTooLarge(domain, response),
       fetchAdapter,
       init,
-      response.status >= 200 && response.status < 300,
+      uncertainWriteResponse(response.status, true),
     );
   if (response.kind !== "response") throw transferFailure(domain, response, fetchAdapter, init);
   if (response.response.status < 200 || response.response.status >= 300) {
@@ -393,7 +394,12 @@ async function send(
       throw markWriteFailure(new Error("auth.required"), fetchAdapter, init, false);
     if (response.response.status === 404)
       throw markWriteFailure(new Error(`${domain}.not_found`), fetchAdapter, init, false);
-    throw markWriteFailure(new Error(`${domain}.request_failed`), fetchAdapter, init, false);
+    throw markWriteFailure(
+      new Error(`${domain}.request_failed`),
+      fetchAdapter,
+      init,
+      uncertainWriteResponse(response.response.status),
+    );
   }
   return response.response;
 }
