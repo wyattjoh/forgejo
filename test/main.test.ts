@@ -127,9 +127,34 @@ test("the real executable accepts repo view in Human, Agent, and strict Request 
     expect(effectHelp.stdout).toContain("GLOBAL FLAGS");
     expect(effectHelp.stdout).toContain("--label");
     const version = await run(["-V"]);
-    expect(await run(["-V"], "", "reads")).toEqual(version);
     for (const argv of [
+      ["-V"],
+      ["repo", "view", "--help", "--version"],
+      ["issue", "list", "--label", "-V"],
+      ["issue", "list", "--label", "--version"],
+      ["repo", "help", "list", "--version"],
+      ["repo", "list", "--version", "-V"],
+    ])
+      expect(await run(argv, "", "reads")).toEqual(version);
+    const repeatedHelp = await run(["repo", "list", "--help", "-h"], "", "reads");
+    expect(repeatedHelp.exitCode).toBe(0);
+    expect(repeatedHelp.stderr).toBe("");
+    expect(repeatedHelp.stdout).toContain("List repositories for an owner");
+    const unexpectedOperand = await run(["issue", "list", "--all", "false"], "", "reads");
+    expect(unexpectedOperand.exitCode).toBe(2);
+    expect(unexpectedOperand.stdout).toBe("");
+    expect(unexpectedOperand.stderr).toContain("false");
+    for (const flag of ["--no-help", "--dry-run=false", "-hV"]) {
+      const rejected = await run(["repo", "view", flag], "", "reads");
+      expect(rejected.exitCode).toBe(2);
+      expect(rejected.stdout).toBe("");
+      expect(rejected.stderr).toContain(flag);
+    }
+    for (const argv of [
+      ["--", "repo", "view", "octo/hello"],
+      ["repo", "--", "view", "octo/hello"],
       ["repo", "view", "--host", "--help"],
+      ["repo", "view", "--host", "--"],
       ["issue", "list", "--label", "-h"],
       ["repo", "view", "--dry-run", "--dry-run"],
       ["pr", "review", "7", "--approve", "--approve", "grant", "--dry-run"],
@@ -210,15 +235,17 @@ test("the real executable accepts repo view in Human, Agent, and strict Request 
   } finally {
     await rm(configDirectory, { recursive: true, force: true });
   }
-});
+}, 12_000);
 
 test("the executable read routes materialize options against one loopback Forgejo upstream", async () => {
   const root = await mkdtemp(join(tmpdir(), "forgejo-effect-main-"));
   const issueQueries: URLSearchParams[] = [];
   const server = Bun.serve({
     port: 0,
+    hostname: "127.0.0.1",
     fetch(request) {
       const url = new URL(request.url);
+      if (url.pathname === "/api/v1/users/false/repos") return Response.json([]);
       if (url.pathname === "/api/v1/repos/octo/hello/issues") {
         if (request.headers.get("authorization") !== "token loopback-token")
           return new Response("missing credential", { status: 401 });
@@ -259,7 +286,7 @@ test("the executable read routes materialize options against one loopback Forgej
     const preload = join(root, "secrets.ts");
     await writeFile(
       preload,
-      'Bun.secrets = { get: async () => "loopback-token", set: async () => {}, delete: async () => true };',
+      'Object.defineProperty(Bun, "secrets", { value: { get: async () => "loopback-token" } });',
     );
     const run = async (args: string[], mode: "legacy" | "tracer" | "reads", stdin = "") => {
       const child = Bun.spawn(
@@ -293,6 +320,10 @@ test("the executable read routes materialize options against one loopback Forgej
     expect(await run(view, "tracer")).toEqual(normal);
     expect(await run(view, "reads")).toEqual(normal);
     expect(normal.stdout).toContain("Loopback repository");
+    const booleanLikeOwner = ["repo", "list", "--dry-run", "false"];
+    const legacyList = await run(booleanLikeOwner, "legacy");
+    expect(legacyList.exitCode).toBe(0);
+    expect(await run(booleanLikeOwner, "reads")).toEqual(legacyList);
 
     const flags = [
       "--host",

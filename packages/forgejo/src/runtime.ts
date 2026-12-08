@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { Effect as Fx } from "effect";
 import { z } from "zod";
-import { defineRead, readIO, readProgram } from "./effect-read";
+import { defineRead, readIO } from "./effect-read";
 import { abandonBody, type OutputStore } from "./adapters";
 import type { HostAccess } from "./host-session";
 import type { RepositoryGateway } from "./repository-gateway";
@@ -641,10 +641,7 @@ export async function execute(
       };
   }
   try {
-    const read = mutation ? undefined : readProgram(definition);
-    const handled = read
-      ? await Fx.runPromise(read(executionInput, capabilities))
-      : await definition.handler(executionInput, capabilities);
+    const handled = await definition.handler(executionInput, capabilities);
     return {
       schema_version: 1,
       request_id: invocation.requestId,

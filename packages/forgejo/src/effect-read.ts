@@ -7,8 +7,6 @@ type ReadProgram = (
   capabilities: CapabilitySet,
 ) => Effect.Effect<Result, unknown>;
 
-const reads = new WeakMap<CommandDefinition, ReadProgram>();
-
 /**
  * Adapts an existing Promise I/O capability without changing the errors its callers see.
  *
@@ -29,18 +27,8 @@ export function defineRead(
   definition: Omit<CommandDefinition, "handler">,
   run: ReadProgram,
 ): CommandDefinition {
-  const leaf: CommandDefinition = {
+  return {
     ...definition,
     handler: (input, capabilities) => Effect.runPromise(run(input, capabilities)),
   };
-  reads.set(leaf, run);
-  return leaf;
 }
-
-/**
- * Returns a catalog leaf's native read program, if one exists.
- *
- * @param leaf The resolved catalog definition.
- * @returns The Effect program, or undefined for legacy/custom definitions.
- */
-export const readProgram = (leaf: CommandDefinition): ReadProgram | undefined => reads.get(leaf);

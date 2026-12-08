@@ -98,6 +98,36 @@ test("public Zod inputs still decode defaults for the shared read executor and r
   }
 });
 
+test("execute uses a caller's replacement for the public Promise handler of a built-in read", async () => {
+  const catalog = createCommandCatalog();
+  const definition = catalog.find((leaf) => leaf.name === "issue list")!;
+  definition.handler = async (input) => ({ result: { label: input.label, page: input.page } });
+  const capabilities: CapabilitySet = {
+    host: undefined,
+    git: undefined,
+    repositories: undefined,
+    cwd: "",
+    environment: {},
+    gateway: { smoke: async ({ value }) => ({ echoed: value }) },
+    clock: { now: () => new Date(0) },
+    cancelled: () => false,
+  };
+  const outcome = await execute(
+    {
+      command: definition.name,
+      input: {},
+      requestId: null,
+      mode: "request",
+      approval: undefined,
+      dryRun: false,
+    },
+    catalog,
+    capabilities,
+  );
+  expect(outcome.status).toBe("success");
+  expect(outcome.result).toEqual({ label: [], page: 1 });
+});
+
 test("public HostSession reads preserve Promise failures and read status never serializes credentials", async () => {
   const host = "https://forgejo.example";
   const profile = {
