@@ -1,14 +1,15 @@
+import { Effect as Fx } from "effect";
 import { z } from "zod";
+import { defineRead, readIO } from "./effect-read";
 import {
   isErrorCode,
-  requireHostSession,
   type CapabilitySet,
   type CommandDefinition,
   type CommandError,
   type Effect,
   type MutationPlan,
 } from "./runtime";
-import { resolveRepositoryContext, type RepositoryContext } from "./repository-context";
+import { authenticatedContext, type RepositoryContext } from "./repository-context";
 import type { Issue, IssueInput, IssueListInput, IssuesGateway } from "./issue-gateway";
 
 const selector = z.string().regex(/^[^/\s]+\/[^/\s]+$/);
@@ -21,28 +22,28 @@ type Resolved = { context: RepositoryContext; host: string; token: string; gatew
 /** Creates the settled v1 issue command catalog. */
 export function createIssueCatalog(): CommandDefinition[] {
   return [
-    read("issue list", "List issues in a repository", listInput(), async (input, resolved) =>
-      list(input, resolved),
-    ),
+    read("issue list", "List issues in a repository", listInput(), list),
     read(
       "issue view",
       "Show one issue, optionally with its comments",
       scoped({ index, comments: z.boolean().optional() }),
-      async (input, resolved) => {
-        const item = await issue(input, resolved);
+      Fx.fnUntraced(function* (input, resolved) {
+        const item = yield* readIO(() => issue(input, resolved));
         return input.comments
           ? {
               ...item,
-              comments: await resolved.gateway.comments(
-                resolved.host,
-                resolved.token,
-                owner(resolved),
-                repo(resolved),
-                number(input.index),
+              comments: yield* readIO(() =>
+                resolved.gateway.comments(
+                  resolved.host,
+                  resolved.token,
+                  owner(resolved),
+                  repo(resolved),
+                  number(input.index),
+                ),
               ),
             }
           : item;
-      },
+      }),
     ),
     create(),
     edit(),
@@ -71,16 +72,16 @@ export function createIssueCatalog(): CommandDefinition[] {
       "issue status",
       "Summarize open issues in a repository",
       scoped({}),
-      async (input, resolved) => {
-        const items = await resolved.gateway.list(
-          resolved.host,
-          resolved.token,
-          owner(resolved),
-          repo(resolved),
-          { ...toList(input), state: "open", assignees: [] },
+      Fx.fnUntraced(function* (input, resolved) {
+        const items = yield* readIO(() =>
+          resolved.gateway.list(resolved.host, resolved.token, owner(resolved), repo(resolved), {
+            ...toList(input),
+            state: "open",
+            assignees: [],
+          }),
         );
         return { open: items.length, items };
-      },
+      }),
     ),
   ];
 }
@@ -238,19 +239,22 @@ function read(
   name: string,
   description: string,
   input: z.ZodType<Input>,
-  handler: (input: Input, resolved: Resolved) => Promise<Record<string, unknown>>,
+  handler: (input: Input, resolved: Resolved) => Fx.Effect<Record<string, unknown>, unknown>,
 ): CommandDefinition {
-  return {
-    name,
-    description,
-    input,
-    mutation: false,
-    plan: emptyPlan(name),
-    handler: async (input, capabilities) => {
-      const resolved = await resolve(input, capabilities);
-      return { result: await handler(input, resolved), context: context(resolved.context) };
+  return defineRead(
+    {
+      name,
+      description,
+      input,
+      mutation: false,
+      plan: emptyPlan(name),
     },
-  };
+    Fx.fn(name)(function* (input, capabilities) {
+      const resolved = yield* resolveEffect(input, capabilities);
+      const result = yield* handler(input, resolved);
+      return { result, context: context(resolved.context) };
+    }),
+  );
 }
 function mutation(
   name: string,
@@ -309,17 +313,16 @@ function multi(
     },
   };
 }
-async function list(input: Input, resolved: Resolved): Promise<Record<string, unknown>> {
+const list = Fx.fn("issue.list")(function* (input: Input, resolved: Resolved) {
   const filter = toList(input);
   const items: Issue[] = [];
   let current = filter.page;
   do {
-    const next = await resolved.gateway.list(
-      resolved.host,
-      resolved.token,
-      owner(resolved),
-      repo(resolved),
-      { ...filter, page: current },
+    const next = yield* readIO(() =>
+      resolved.gateway.list(resolved.host, resolved.token, owner(resolved), repo(resolved), {
+        ...filter,
+        page: current,
+      }),
     );
     items.push(...next);
     if (!input.all || next.length < filter.limit || items.length >= 1000)
@@ -330,7 +333,7 @@ async function list(input: Input, resolved: Resolved): Promise<Record<string, un
     current += 1;
   } while (current <= 1000);
   return { items: items.slice(0, 1000), truncated: true };
-}
+});
 async function replaceLabels(
   value: Input,
   resolved: Resolved,
@@ -372,30 +375,27 @@ async function replaceLabels(
   }
 }
 async function resolve(input: Input, capabilities: CapabilitySet): Promise<Resolved> {
-  const context = await resolveRepositoryContext(
+  return Fx.runPromise(resolveEffect(input, capabilities));
+}
+const resolveEffect = Fx.fn("issue.resolve")(function* (input: Input, capabilities: CapabilitySet) {
+  const { context, authenticated } = yield* authenticatedContext(
     {
       host: stringOrUndefined(input.host),
       repo: stringOrUndefined(input.repo),
       environmentHost: capabilities.environment.FORGEJO_HOST,
-      cwd: capabilities.cwd,
       requestMode: input.__mode === "request",
       requireRepository: true,
     },
-    await requireHostSession(capabilities).profiles(),
-    capabilities.git,
+    capabilities,
   );
-  const authenticated = await requireHostSession(capabilities).authenticated(
-    context.deployment_url,
-    capabilities.keychainNoUi ?? true,
-  );
-  if (!capabilities.issues) throw new Error("issue.unavailable");
+  if (!capabilities.issues) return yield* Fx.fail(new Error("issue.unavailable"));
   return {
     context,
     host: authenticated.profile.url,
     token: authenticated.token,
     gateway: capabilities.issues,
-  };
-}
+  } satisfies Resolved;
+});
 function scoped(shape: z.ZodRawShape): z.ZodType<Input> {
   return z
     .object({ host: z.string().min(1).optional(), repo: selector.optional(), ...shape })

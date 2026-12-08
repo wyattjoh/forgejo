@@ -119,6 +119,7 @@ const exitCode = await run(
       isInteractive: process.stdin.isTTY === true && process.stdout.isTTY === true,
     }),
     catalog,
+    effectReads: process.env.FORGEJO_EFFECT_READS === "1",
     ...(effectRepoView ? { effectRepoView } : {}),
   },
 );

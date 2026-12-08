@@ -83,3 +83,30 @@ test("help and version report success and write nothing to standard error", asyn
     expect(out.length).toBeGreaterThan(0);
   }
 });
+
+test("Effect Human help exposes every catalog leaf and its existing flags", async () => {
+  for (const leaf of catalog) {
+    let out = "";
+    let err = "";
+    const exit = await run(
+      [...leaf.name.split(" "), "-h"],
+      "",
+      (text) => {
+        out += text;
+      },
+      (text) => {
+        err += text;
+      },
+      {
+        capabilities: undefined as never,
+        catalog,
+        human: undefined,
+        effectReads: true,
+      },
+    );
+    expect(exit).toBe(0);
+    expect(err).toBe("");
+    expect(out).toContain(leaf.description);
+    for (const [option] of humanSurface(leaf).options) expect(out).toContain(option.split(" ")[0]!);
+  }
+});

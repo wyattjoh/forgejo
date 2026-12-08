@@ -16,6 +16,7 @@ import {
 import { schemaVersion } from "@wyattjoh/forgejo/internal/runtime";
 import { buildStamp, cliVersion, versionLine } from "./version";
 import type { HumanInterface } from "./human-interface";
+import { parseEffectHuman } from "./effect-human";
 import { Effect } from "effect";
 import { repoView, repoViewClientLayer } from "@wyattjoh/forgejo";
 
@@ -24,6 +25,7 @@ export type CliDependencies = {
   capabilities: CapabilitySet;
   catalog: CommandDefinition[];
   human: HumanInterface | undefined;
+  effectReads?: boolean;
   /** Opt-in Effect execution seam for the existing read-only repo view leaf. */
   effectRepoView?: {
     invoke(
@@ -212,6 +214,7 @@ export async function run(
           dependencies.human,
           dependencies.catalog,
           agentMode,
+          dependencies.effectReads === true,
         );
   if (decoded === undefined) return 0;
   let outcome =
@@ -263,7 +266,7 @@ export async function run(
   }
   if (typedMode) stdout(serializeOutcome(outcome));
   else if (alreadyReported.has(outcome)) {
-    // Commander already stated this one in plain text.
+    // The parser already stated this one in plain text.
   } else if (dependencies.human) dependencies.human.render(outcome);
   else if (outcome.status === "success") stdout(`${JSON.stringify(outcome.result)}\n`);
   else stderr(`${outcome.error?.code}: ${outcome.error?.message}\n`);
@@ -377,7 +380,80 @@ async function decodeHuman(
   human: HumanInterface | undefined,
   catalog: CommandDefinition[],
   agentMode = false,
+  effectReads = false,
 ): Promise<Invocation | CommandOutcome | undefined> {
+  const parsed =
+    !agentMode && effectReads
+      ? await decodeEffectHuman(argv, stdout, stderr, catalog)
+      : await decodeCommander(argv, stdout, stderr, catalog, agentMode);
+  if (!parsed || "status" in parsed) return parsed;
+  const input = await materializeInput(parsed.input, stdin, parsed.command, agentMode);
+  if ("schema_version" in input) return input as CommandOutcome;
+  if (parsed.command === "auth login" && input.token === undefined) {
+    if (agentMode || !human?.isInteractive)
+      return invalid(
+        parsed.command,
+        "Token is required; use an interactive terminal or --token-stdin",
+      );
+    const token = await human.password("Forgejo personal access token");
+    if (token === undefined) return cancelled(parsed.command);
+    input.token = token;
+  }
+  return {
+    command: parsed.command,
+    input,
+    requestId: null,
+    approval: parsed.approval,
+    dryRun: parsed.dryRun,
+    mode: agentMode ? "request" : "human",
+  };
+}
+
+async function decodeEffectHuman(
+  argv: string[],
+  stdout: (text: string) => void,
+  stderr: (text: string) => void,
+  catalog: CommandDefinition[],
+): Promise<ParsedHumanCommand | CommandOutcome | undefined> {
+  let parsed: ParsedHumanCommand | undefined;
+  const error = await parseEffectHuman(
+    argv,
+    catalog.map((definition) => {
+      const surface = humanSurface(definition);
+      return {
+        name: definition.name,
+        description: definition.description,
+        positional: surface.positional,
+        options: [...commonOptions, ...surface.options],
+        repeated: repeatableOptions(definition.name),
+      };
+    }),
+    familyDescriptions,
+    versionLine(),
+    stdout,
+    stderr,
+    (command, positionals, options, approvals) => {
+      const input = optionInput(options);
+      assignPositionals(command, positionals, input, false);
+      if (command === "pr review" && approvals.at(-1) === true) input.approve = true;
+      parsed = {
+        command,
+        input,
+        approval: approvals.filter((value): value is string => typeof value === "string").at(-1),
+        dryRun: options.dryRun === true,
+      };
+    },
+  );
+  return error === undefined ? parsed : reportedInvalid(commandName(argv), error);
+}
+
+async function decodeCommander(
+  argv: string[],
+  stdout: (text: string) => void,
+  stderr: (text: string) => void,
+  catalog: CommandDefinition[],
+  agentMode: boolean,
+): Promise<ParsedHumanCommand | CommandOutcome | undefined> {
   let parsed: ParsedHumanCommand | undefined;
   const program = new Command()
     .name("forgejo")
@@ -414,28 +490,10 @@ async function decodeHuman(
     if (error instanceof CommanderError) return reportedInvalid(commandName(argv), error.message);
     throw error;
   }
-  if (!parsed)
-    return agentMode ? invalid("unknown", "Agent mode requires an exact command leaf") : undefined;
-  const input = await materializeInput(parsed.input, stdin, parsed.command, agentMode);
-  if ("schema_version" in input) return input as CommandOutcome;
-  if (parsed.command === "auth login" && input.token === undefined) {
-    if (agentMode || !human?.isInteractive)
-      return invalid(
-        parsed.command,
-        "Token is required; use an interactive terminal or --token-stdin",
-      );
-    const token = await human.password("Forgejo personal access token");
-    if (token === undefined) return cancelled(parsed.command);
-    input.token = token;
-  }
-  return {
-    command: parsed.command,
-    input,
-    requestId: null,
-    approval: parsed.approval,
-    dryRun: parsed.dryRun,
-    mode: agentMode ? "request" : "human",
-  };
+  return (
+    parsed ??
+    (agentMode ? invalid("unknown", "Agent mode requires an exact command leaf") : undefined)
+  );
 }
 
 function addHumanCommands(

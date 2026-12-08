@@ -1,17 +1,18 @@
+import { Effect as Fx } from "effect";
 import { z } from "zod";
+import { defineRead, readIO } from "./effect-read";
 import {
   deliver,
   isErrorCode,
-  requireHostSession,
   wasTransmitted,
-  watchUntilSettled,
+  watchUntilSettledEffect,
   type CapabilitySet,
   type CommandDefinition,
   type CommandError,
   type Effect,
   type MutationPlan,
 } from "./runtime";
-import { resolveRepositoryContext, type RepositoryContext } from "./repository-context";
+import { authenticatedContext, type RepositoryContext } from "./repository-context";
 import type { IssuesGateway } from "./issue-gateway";
 import type {
   CombinedStatus,
@@ -63,21 +64,23 @@ export function createPullRequestCatalog(): CommandDefinition[] {
       "pr view",
       "Show one pull request, optionally with its comments",
       scoped({ index, comments: z.boolean().optional() }),
-      async (input, resolved) => {
-        const item = await pull(input, resolved);
+      Fx.fnUntraced(function* (input, resolved) {
+        const item = yield* readIO(() => pull(input, resolved));
         return input.comments
           ? {
               ...item,
-              comments: await resolved.gateway.comments(
-                resolved.host,
-                resolved.token,
-                owner(resolved),
-                repo(resolved),
-                number(input.index),
+              comments: yield* readIO(() =>
+                resolved.gateway.comments(
+                  resolved.host,
+                  resolved.token,
+                  owner(resolved),
+                  repo(resolved),
+                  number(input.index),
+                ),
               ),
             }
           : item;
-      },
+      }),
     ),
     create(),
     edit(),
@@ -525,22 +528,22 @@ function read(
     input: Input,
     resolved: Resolved,
     capabilities: CapabilitySet,
-  ) => Promise<Record<string, unknown>>,
+  ) => Fx.Effect<Record<string, unknown>, unknown>,
 ): CommandDefinition {
-  return {
-    name,
-    description,
-    input,
-    mutation: false,
-    plan: emptyPlan(name),
-    handler: async (input, capabilities) => {
-      const resolved = await resolve(input, capabilities);
-      return {
-        result: await handler(input, resolved, capabilities),
-        context: context(resolved.context),
-      };
+  return defineRead(
+    {
+      name,
+      description,
+      input,
+      mutation: false,
+      plan: emptyPlan(name),
     },
-  };
+    Fx.fn(name)(function* (input, capabilities) {
+      const resolved = yield* resolveEffect(input, capabilities);
+      const result = yield* handler(input, resolved, capabilities);
+      return { result, context: context(resolved.context) };
+    }),
+  );
 }
 function mutation(
   name: string,
@@ -602,17 +605,16 @@ function multi(
     },
   };
 }
-async function list(input: Input, resolved: Resolved): Promise<Record<string, unknown>> {
+const list = Fx.fn("pull.list")(function* (input: Input, resolved: Resolved) {
   const filter = toList(input);
   const items: PullRequest[] = [];
   let current = filter.page;
   do {
-    const next = await resolved.gateway.list(
-      resolved.host,
-      resolved.token,
-      owner(resolved),
-      repo(resolved),
-      { ...filter, page: current },
+    const next = yield* readIO(() =>
+      resolved.gateway.list(resolved.host, resolved.token, owner(resolved), repo(resolved), {
+        ...filter,
+        page: current,
+      }),
     );
     items.push(
       ...next.filter((item) => labels(input).every((label) => item.labels.includes(label))),
@@ -625,20 +627,22 @@ async function list(input: Input, resolved: Resolved): Promise<Record<string, un
     current += 1;
   } while (current <= 1000);
   return { items: items.slice(0, 1000), truncated: true };
-}
-async function diff(
+});
+const diff = Fx.fn("pr.diff")(function* (
   input: Input,
   resolved: Resolved,
   capabilities: CapabilitySet,
-): Promise<Record<string, unknown>> {
-  const bytes = await resolved.gateway.diff(
-    resolved.host,
-    resolved.token,
-    owner(resolved),
-    repo(resolved),
-    number(input.index),
-    input.patch === true,
-    input.binary === true,
+) {
+  const bytes = yield* readIO(() =>
+    resolved.gateway.diff(
+      resolved.host,
+      resolved.token,
+      owner(resolved),
+      repo(resolved),
+      number(input.index),
+      input.patch === true,
+      input.binary === true,
+    ),
   );
   if (input.__mode === "human")
     return {
@@ -646,34 +650,37 @@ async function diff(
       bytes: bytes.byteLength,
       media_type: "text/plain",
     };
-  if (!capabilities.output) throw new Error("output.unavailable");
-  return deliver(capabilities.output, bytes, "text/plain", stringOrUndefined(input.output));
-}
-async function checks(
+  const output = capabilities.output;
+  if (!output) return yield* Fx.fail(new Error("output.unavailable"));
+  return yield* readIO(() => deliver(output, bytes, "text/plain", stringOrUndefined(input.output)));
+});
+const checks = Fx.fn("pr.checks")(function* (
   input: Input,
   resolved: Resolved,
   capabilities: CapabilitySet,
-): Promise<Record<string, unknown>> {
-  const { value, attempts } = await watchUntilSettled(
+) {
+  const { value, attempts } = yield* watchUntilSettledEffect(
     capabilities,
     {
       watch: input.watch === true,
       interval: number(input.interval),
       timeout: number(input.timeout),
     },
-    async () => {
-      const item = await pull(input, resolved);
+    Fx.fnUntraced(function* () {
+      const item = yield* readIO(() => pull(input, resolved));
       const combined = item.head_sha
-        ? await resolved.gateway.statuses(
-            resolved.host,
-            resolved.token,
-            owner(resolved),
-            repo(resolved),
-            item.head_sha,
+        ? yield* readIO(() =>
+            resolved.gateway.statuses(
+              resolved.host,
+              resolved.token,
+              owner(resolved),
+              repo(resolved),
+              item.head_sha!,
+            ),
           )
         : { state: null, total_count: 0, statuses: [] };
       return { item, combined };
-    },
+    }),
     settledChecks,
   );
   const statuses = value.combined.statuses;
@@ -695,7 +702,7 @@ async function checks(
     total_count: value.combined.total_count,
     attempts,
   };
-}
+});
 /**
  * Reports whether every check on a head has reached a state the Host will not revise.
  *
@@ -760,24 +767,24 @@ async function replaceLabels(
   }
 }
 async function resolve(input: Input, capabilities: CapabilitySet): Promise<Resolved> {
-  const context = await resolveRepositoryContext(
+  return Fx.runPromise(resolveEffect(input, capabilities));
+}
+const resolveEffect = Fx.fn("pull-request.resolve")(function* (
+  input: Input,
+  capabilities: CapabilitySet,
+) {
+  const { context, authenticated } = yield* authenticatedContext(
     {
       host: stringOrUndefined(input.host),
       repo: stringOrUndefined(input.repo),
       environmentHost: capabilities.environment.FORGEJO_HOST,
-      cwd: capabilities.cwd,
       requestMode: input.__mode === "request",
       requireRepository: true,
     },
-    await requireHostSession(capabilities).profiles(),
-    capabilities.git,
+    capabilities,
   );
-  const authenticated = await requireHostSession(capabilities).authenticated(
-    context.deployment_url,
-    capabilities.keychainNoUi ?? true,
-  );
-  if (!capabilities.pullRequests) throw new Error("pull_request.unavailable");
-  if (!capabilities.issues) throw new Error("issue.unavailable");
+  if (!capabilities.pullRequests) return yield* Fx.fail(new Error("pull_request.unavailable"));
+  if (!capabilities.issues) return yield* Fx.fail(new Error("issue.unavailable"));
   return {
     context,
     host: authenticated.profile.url,
@@ -786,8 +793,8 @@ async function resolve(input: Input, capabilities: CapabilitySet): Promise<Resol
     issues: capabilities.issues,
     git: capabilities.git,
     cwd: capabilities.cwd,
-  };
-}
+  } satisfies Resolved;
+});
 function scoped(shape: z.ZodRawShape): z.ZodType<Input> {
   return z
     .object({ host: z.string().min(1).optional(), repo: selector.optional(), ...shape })

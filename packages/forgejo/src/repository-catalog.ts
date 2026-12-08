@@ -1,6 +1,7 @@
+import { Effect as Fx } from "effect";
 import { z } from "zod";
+import { defineRead, readIO } from "./effect-read";
 import {
-  requireHostSession,
   type CapabilitySet,
   type CommandDefinition,
   type CommandError,
@@ -8,7 +9,7 @@ import {
   type MutationPlan,
   type NextStep,
 } from "./runtime";
-import { resolveRepositoryContext, type RepositoryContext } from "./repository-context";
+import { authenticatedContext, type RepositoryContext } from "./repository-context";
 import type { EditRepositoryInput, Repository, RepositoryGateway } from "./repository-gateway";
 
 const selector = z.string().regex(/^[^/\s]+\/[^/\s]+$/);
@@ -41,13 +42,15 @@ export function createRepositoryCatalog(): CommandDefinition[] {
         })
         .strict(),
       false,
-      async (input, resolved) => {
-        const items = await resolved.gateway.list(
-          resolved.host,
-          resolved.token,
-          stringOrUndefined(input.owner),
-          number(input.page),
-          number(input.limit),
+      Fx.fnUntraced(function* (input, resolved) {
+        const items = yield* readIO(() =>
+          resolved.gateway.list(
+            resolved.host,
+            resolved.token,
+            stringOrUndefined(input.owner),
+            number(input.page),
+            number(input.limit),
+          ),
         );
         return {
           items: items.filter(
@@ -56,14 +59,14 @@ export function createRepositoryCatalog(): CommandDefinition[] {
               (input.archived === undefined || item.archived === input.archived),
           ),
         };
-      },
+      }),
     ),
     read(
       "repo view",
       "Show a repository's metadata",
       z.object({ host: z.string().min(1).optional(), repo: selector.optional() }).strict(),
       true,
-      async (_input, resolved) => repository(resolved),
+      (_input, resolved) => readIO(() => repository(resolved)),
     ),
     clone(),
     create(),
@@ -136,19 +139,22 @@ function read(
   description: string,
   input: z.ZodObject<z.ZodRawShape>,
   requireRepository: boolean,
-  handler: (input: Input, resolved: Resolved) => Promise<Record<string, unknown>>,
+  handler: (input: Input, resolved: Resolved) => Fx.Effect<Record<string, unknown>, unknown>,
 ): CommandDefinition {
-  return {
-    name,
-    description,
-    input,
-    mutation: false,
-    plan: emptyPlan(name),
-    handler: async (input, capabilities) => {
-      const resolved = await resolve(input, capabilities, requireRepository);
-      return { result: await handler(input, resolved), context: contextRecord(resolved.context) };
+  return defineRead(
+    {
+      name,
+      description,
+      input,
+      mutation: false,
+      plan: emptyPlan(name),
     },
-  };
+    Fx.fn(name)(function* (input, capabilities) {
+      const resolved = yield* resolveEffect(input, capabilities, requireRepository);
+      const result = yield* handler(input, resolved);
+      return { result, context: contextRecord(resolved.context) };
+    }),
+  );
 }
 function mutation(
   name: string,
@@ -509,21 +515,22 @@ async function resolve(
   capabilities: CapabilitySet,
   requireRepository: boolean,
 ): Promise<Resolved> {
-  const context = await resolveRepositoryContext(
+  return Fx.runPromise(resolveEffect(input, capabilities, requireRepository));
+}
+const resolveEffect = Fx.fn("repository.resolve")(function* (
+  input: Input,
+  capabilities: CapabilitySet,
+  requireRepository: boolean,
+) {
+  const { context, authenticated } = yield* authenticatedContext(
     {
       host: stringOrUndefined(input.host),
       repo: stringOrUndefined(input.repo),
       environmentHost: capabilities.environment.FORGEJO_HOST,
-      cwd: capabilities.cwd,
       requestMode: input.__mode === "request",
-      requireRepository,
+      requireRepository: requireRepository,
     },
-    await requireHostSession(capabilities).profiles(),
-    capabilities.git,
-  );
-  const authenticated = await requireHostSession(capabilities).authenticated(
-    context.deployment_url,
-    capabilities.keychainNoUi ?? true,
+    capabilities,
   );
   return {
     context,
@@ -531,8 +538,8 @@ async function resolve(
     token: authenticated.token,
     identity: authenticated.profile.identity?.login,
     gateway: gateway(capabilities),
-  };
-}
+  } satisfies Resolved;
+});
 async function repository(resolved: Resolved): Promise<Repository> {
   return resolved.gateway.get(
     resolved.host,

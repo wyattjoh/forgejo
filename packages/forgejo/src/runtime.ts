@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
+import { Effect as Fx } from "effect";
 import { z } from "zod";
+import { defineRead, readIO, readProgram } from "./effect-read";
 import { abandonBody, type OutputStore } from "./adapters";
 import type { HostAccess } from "./host-session";
 import type { RepositoryGateway } from "./repository-gateway";
@@ -427,26 +429,27 @@ export function createAuthCatalog(): CommandDefinition[] {
         };
       },
     },
-    {
-      name: "auth status",
-      description: "Show stored credential and profile status for a host",
-      input: z.object({ host: z.string().min(1) }).strict(),
-      mutation: false,
-      plan: (input) => ({
-        command: "auth status",
-        input,
-        targets: [String(input.host)],
-        effects: [],
-      }),
-      handler: async (input, capabilities) => ({
-        result: {
-          status: await requireHostSession(capabilities).status(
+    defineRead(
+      {
+        name: "auth status",
+        description: "Show stored credential and profile status for a host",
+        input: z.object({ host: z.string().min(1) }).strict(),
+        mutation: false,
+        plan: (input) => ({
+          command: "auth status",
+          input,
+          targets: [String(input.host)],
+          effects: [],
+        }),
+      },
+      (input, capabilities) =>
+        readIO(() =>
+          requireHostSession(capabilities).status(
             String(input.host),
             capabilities.keychainNoUi ?? true,
           ),
-        },
-      }),
-    },
+        ).pipe(Fx.map((status) => ({ result: { status } }))),
+    ),
     {
       name: "auth logout",
       description: "Remove stored credentials for a host",
@@ -638,7 +641,10 @@ export async function execute(
       };
   }
   try {
-    const handled = await definition.handler(executionInput, capabilities);
+    const read = mutation ? undefined : readProgram(definition);
+    const handled = read
+      ? await Fx.runPromise(read(executionInput, capabilities))
+      : await definition.handler(executionInput, capabilities);
     return {
       schema_version: 1,
       request_id: invocation.requestId,
@@ -863,32 +869,50 @@ export async function watchUntilSettled<T>(
   poll: (attempt: number) => Promise<T>,
   settled: (value: T) => boolean,
 ): Promise<{ value: T; attempts: number }> {
-  const sleep =
-    capabilities.sleep ??
-    ((milliseconds: number) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds)));
+  return Fx.runPromise(
+    watchUntilSettledEffect(
+      capabilities,
+      options,
+      (attempt) => readIO(() => poll(attempt)),
+      settled,
+    ),
+  );
+}
+
+/**
+ * Runs the shared polling policy with an Effect poll and the invocation's injected clock/sleep.
+ * @param capabilities Environment providing time and the cancellable sleep boundary.
+ * @param options Polling and timeout bounds in seconds.
+ * @param poll A fresh read with the given attempt number.
+ * @param settled Determines whether the most recent value is terminal.
+ * @returns The final observation and number of attempts.
+ */
+export const watchUntilSettledEffect = Fx.fn("watchUntilSettled")(function* <T>(
+  capabilities: CapabilitySet,
+  options: { watch: boolean; interval: number; timeout: number },
+  poll: (attempt: number) => Fx.Effect<T, unknown>,
+  settled: (value: T) => boolean,
+) {
+  const sleep = capabilities.sleep;
   const started = capabilities.clock.now().getTime();
   const timeout = options.timeout * 1000;
   const interval = Math.max(options.interval, 1) * 1000;
   let attempts = 0;
   while (true) {
     attempts += 1;
-    let outcome: { value: T } | { error: unknown };
-    try {
-      outcome = { value: await poll(attempts) };
-    } catch (error) {
-      outcome = { error };
-    }
-    if ("error" in outcome && attempts === 1) throw outcome.error;
-    const done = "value" in outcome && settled(outcome.value);
+    const outcome = yield* Fx.result(poll(attempts));
+    if (outcome._tag === "Failure" && attempts === 1) return yield* Fx.fail(outcome.failure);
+    const done = outcome._tag === "Success" && settled(outcome.success);
     const elapsed = capabilities.clock.now().getTime() - started;
     if (options.watch && !done && elapsed < timeout) {
-      await sleep(Math.min(interval, timeout - elapsed));
+      const wait = Math.min(interval, timeout - elapsed);
+      yield* sleep ? readIO(() => sleep(wait)) : Fx.sleep(wait);
       continue;
     }
-    if ("error" in outcome) throw outcome.error;
-    return { value: outcome.value, attempts };
+    if (outcome._tag === "Failure") return yield* Fx.fail(outcome.failure);
+    return { value: outcome.success, attempts };
   }
-}
+});
 
 /** Compares selected signatures and reports whether an advertised contract remains compatible. */
 export function compareManifest(
