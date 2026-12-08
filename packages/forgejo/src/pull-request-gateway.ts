@@ -190,22 +190,27 @@ export function createPullRequestsGateway(fetchAdapter: FetchAdapter): PullReque
     method: string,
     input: PullRequestInput,
   ) {
-    const milestone = yield* resolveMilestoneEffect(
-      fetchAdapter,
-      host,
-      token,
-      owner,
-      repo,
-      input.milestone,
-    );
-    return yield* commandIO(() =>
-      pullCallNormalized(
+    // Capture the fields before lookup without copying the assignees array.
+    const body = {
+      title: input.title,
+      body: input.body,
+      base: input.base,
+      head: input.head,
+      assignees: input.assignees,
+      milestone: yield* resolveMilestoneEffect(
         fetchAdapter,
         host,
         token,
-        path,
-        jsonRequest(method, pullBody(input, milestone)),
-        (value) => normalizePullRequest(host, owner, repo, value),
+        owner,
+        repo,
+        input.milestone,
+      ),
+    };
+    // The Promise API awaited the assembled PR body before serializing it.
+    yield* Effect.promise(() => Promise.resolve());
+    return yield* commandIO(() =>
+      pullCallNormalized(fetchAdapter, host, token, path, jsonRequest(method, body), (value) =>
+        normalizePullRequest(host, owner, repo, value),
       ),
     );
   });
@@ -367,16 +372,6 @@ function pullPath(owner: string, repo: string, index: number): string {
  */
 function commentsPath(owner: string, repo: string, index: number): string {
   return `${issuePath(owner, repo, index)}/comments`;
-}
-function pullBody(input: PullRequestInput, milestone: number | undefined): Record<string, unknown> {
-  return {
-    title: input.title,
-    body: input.body,
-    base: input.base,
-    head: input.head,
-    assignees: input.assignees,
-    milestone,
-  };
 }
 function set(query: URLSearchParams, key: string, value: string | undefined): void {
   if (value) query.set(key, value);

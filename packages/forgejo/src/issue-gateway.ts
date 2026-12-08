@@ -140,21 +140,29 @@ export function createIssuesGateway(fetchAdapter: FetchAdapter): IssuesGateway {
     method: string,
     input: IssueInput,
   ) {
-    const milestone = yield* resolveMilestoneEffect(
-      fetchAdapter,
-      host,
-      token,
-      owner,
-      repo,
-      input.milestone,
-    );
+    // Preserve the Promise API's read order and keep the original assignees reference.
+    const body = {
+      title: input.title,
+      body: input.body,
+      assignees: input.assignees,
+      milestone: yield* resolveMilestoneEffect(
+        fetchAdapter,
+        host,
+        token,
+        owner,
+        repo,
+        input.milestone,
+      ),
+      due_date: input.dueDate,
+      state: input.state,
+    };
     return yield* commandIO(() =>
       callNormalized(
         fetchAdapter,
         host,
         token,
         path,
-        json(method, issueBody(input, milestone)),
+        json(method, JSON.stringify(body)),
         "issue",
         (value) => normalizeIssue(host, owner, repo, value),
       ),
@@ -356,16 +364,6 @@ export function issuePath(owner: string, repo: string, index: number): string {
 function issuesPath(owner: string, repo: string): string {
   return `${repoPath(owner, repo)}/issues`;
 }
-function issueBody(input: IssueInput, milestone: number | undefined): string {
-  return JSON.stringify({
-    title: input.title,
-    body: input.body,
-    assignees: input.assignees,
-    milestone,
-    due_date: input.dueDate,
-    state: input.state,
-  });
-}
 /** Resolves a v1 milestone selector to the integer REST identifier. */
 export async function resolveMilestone(
   fetchAdapter: FetchAdapter,
@@ -390,34 +388,38 @@ export async function resolveMilestone(
  * @param milestone Numeric identifier, exact title, or undefined.
  * @returns The resolved REST identifier.
  */
-export const resolveMilestoneEffect = Effect.fnUntraced(function* (
-  fetchAdapter: FetchAdapter,
-  host: string,
-  token: string,
-  owner: string,
-  repo: string,
-  milestone: string | undefined,
-) {
-  if (!milestone) return undefined;
-  if (/^\d+$/.test(milestone)) return Number(milestone);
-  const items = yield* commandIO(() =>
-    callArray(
-      fetchAdapter,
-      host,
-      token,
-      `${repoPath(owner, repo)}/milestones?state=all&limit=100`,
-      { method: "GET" },
-      "issue",
-    ),
-  );
-  const match = items.find((item) => record(item).title === milestone);
-  const id = record(match).id;
-  if (typeof id !== "number")
-    return yield* Effect.fail(
-      typed("issue.milestone_not_found", "Requested milestone was not found", { milestone }),
+export const resolveMilestoneEffect = Effect.fnUntraced(
+  function* (
+    fetchAdapter: FetchAdapter,
+    host: string,
+    token: string,
+    owner: string,
+    repo: string,
+    milestone: string | undefined,
+  ) {
+    if (!milestone) return undefined;
+    if (/^\d+$/.test(milestone)) return Number(milestone);
+    const items = yield* commandIO(() =>
+      callArray(
+        fetchAdapter,
+        host,
+        token,
+        `${repoPath(owner, repo)}/milestones?state=all&limit=100`,
+        { method: "GET" },
+        "issue",
+      ),
     );
-  return id;
-});
+    const match = items.find((item) => record(item).title === milestone);
+    const id = record(match).id;
+    if (typeof id !== "number")
+      return yield* Effect.fail(
+        typed("issue.milestone_not_found", "Requested milestone was not found", { milestone }),
+      );
+    return id;
+  },
+  // The Promise body builders awaited the completed resolver, even when no GET was needed.
+  Effect.flatMap((id) => Effect.promise(() => Promise.resolve(id))),
+);
 function json(method: string, body: string): RequestInit {
   return { method, body, headers: { "Content-Type": "application/json" } };
 }

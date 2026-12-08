@@ -6,7 +6,215 @@ import {
   execute,
   HostSession,
   type CapabilitySet,
+  type FetchAdapter,
 } from "@wyattjoh/forgejo";
+
+const gatewayHost = "https://forgejo.example";
+const gatewayRepoPath = "/api/v1/repos/octo/repo";
+
+function pausedMilestoneLookup() {
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const requests: { method: string | undefined; path: string; body: unknown }[] = [];
+  const fetchAdapter: FetchAdapter = async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    requests.push({
+      method: init?.method,
+      path: url.pathname,
+      body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
+    });
+    if (url.pathname === `${gatewayRepoPath}/milestones` && init?.method === "GET") {
+      started.resolve();
+      await release.promise;
+      return Response.json([
+        { id: 17, title: "original milestone" },
+        { id: 29, title: "replacement milestone" },
+      ]);
+    }
+    return Response.json({
+      number: 7,
+      title: "accepted",
+      state: "open",
+      base: { ref: "main" },
+      head: { ref: "branch" },
+    });
+  };
+  async function duringLookup(write: Promise<unknown>, changeInput: () => void) {
+    try {
+      await Promise.race([
+        started.promise,
+        write.then(() => {
+          throw new Error("write finished before the milestone lookup");
+        }),
+      ]);
+      changeInput();
+    } finally {
+      release.resolve();
+    }
+    await write;
+  }
+  return { fetchAdapter, duringLookup, requests };
+}
+
+test.each(["create", "edit"] as const)(
+  "public issue %s preserves the original reads around milestone lookup",
+  async (operation) => {
+    const { fetchAdapter, duringLookup, requests } = pausedMilestoneLookup();
+    const gateway = createIssuesGateway(fetchAdapter);
+    const assignees = ["original assignee"];
+    const input: Parameters<typeof gateway.create>[4] = {
+      title: "original title",
+      body: operation === "create" ? "original body" : undefined,
+      assignees,
+      milestone: "original milestone",
+      dueDate: "2027-01-01",
+      state: "open",
+    };
+    const write =
+      operation === "create"
+        ? gateway.create(gatewayHost, "token", "octo", "repo", input)
+        : gateway.edit(gatewayHost, "token", "octo", "repo", 7, input);
+    await duringLookup(write, () => {
+      input.title = "replacement title";
+      input.body = "replacement body";
+      input.assignees = ["replacement assignee"];
+      assignees.push("in-place addition");
+      input.milestone = "replacement milestone";
+      input.dueDate = "2027-02-01";
+      input.state = "closed";
+    });
+    expect(requests).toEqual([
+      { method: "GET", path: `${gatewayRepoPath}/milestones`, body: undefined },
+      {
+        method: operation === "create" ? "POST" : "PATCH",
+        path: `${gatewayRepoPath}/issues${operation === "create" ? "" : "/7"}`,
+        body: {
+          title: "original title",
+          ...(operation === "create" ? { body: "original body" } : {}),
+          assignees: ["original assignee", "in-place addition"],
+          milestone: 17,
+          due_date: "2027-02-01",
+          state: "closed",
+        },
+      },
+    ]);
+  },
+);
+
+test.each(["create", "edit"] as const)(
+  "public pull request %s preserves the original reads around milestone lookup",
+  async (operation) => {
+    const { fetchAdapter, duringLookup, requests } = pausedMilestoneLookup();
+    const gateway = createPullRequestsGateway(fetchAdapter);
+    const assignees = ["original assignee"];
+    const input: Parameters<typeof gateway.create>[4] = {
+      title: "original title",
+      body: operation === "create" ? "original body" : undefined,
+      base: "original base",
+      head: "original head",
+      assignees,
+      milestone: "original milestone",
+    };
+    const write =
+      operation === "create"
+        ? gateway.create(gatewayHost, "token", "octo", "repo", input)
+        : gateway.edit(gatewayHost, "token", "octo", "repo", 7, input);
+    await duringLookup(write, () => {
+      input.title = "replacement title";
+      input.body = "replacement body";
+      input.base = "replacement base";
+      input.head = "replacement head";
+      input.assignees = ["replacement assignee"];
+      assignees.push("in-place addition");
+      input.milestone = "replacement milestone";
+    });
+    expect(requests).toEqual([
+      { method: "GET", path: `${gatewayRepoPath}/milestones`, body: undefined },
+      {
+        method: operation === "create" ? "POST" : "PATCH",
+        path: `${gatewayRepoPath}/pulls${operation === "create" ? "" : "/7"}`,
+        body: {
+          title: "original title",
+          ...(operation === "create" ? { body: "original body" } : {}),
+          base: "original base",
+          head: "original head",
+          assignees: ["original assignee", "in-place addition"],
+          milestone: 17,
+        },
+      },
+    ]);
+  },
+);
+
+test.each([
+  ["create", "absent"],
+  ["edit", "absent"],
+  ["create", "numeric"],
+  ["edit", "numeric"],
+] as const)(
+  "public gateway %s keeps the Promise read boundary for %s milestone selectors",
+  async (operation, selector) => {
+    const milestone = selector === "numeric" ? "17" : undefined;
+    const { fetchAdapter, requests } = pausedMilestoneLookup();
+    const issue = createIssuesGateway(fetchAdapter);
+    const pull = createPullRequestsGateway(fetchAdapter);
+    const issueAssignees = ["original issue assignee"];
+    const pullAssignees = ["original pull assignee"];
+    const input = { title: "original title", body: undefined, milestone };
+    const issueInput: Parameters<typeof issue.create>[4] = {
+      ...input,
+      assignees: issueAssignees,
+      dueDate: undefined,
+      state: "open",
+    };
+    const pullInput = { ...input, assignees: pullAssignees, base: "main", head: "branch" };
+    const issueWrite =
+      operation === "create"
+        ? issue.create(gatewayHost, "token", "octo", "repo", issueInput)
+        : issue.edit(gatewayHost, "token", "octo", "repo", 7, issueInput);
+    const pullWrite =
+      operation === "create"
+        ? pull.create(gatewayHost, "token", "octo", "repo", pullInput)
+        : pull.edit(gatewayHost, "token", "octo", "repo", 7, pullInput);
+    issueInput.title = "replacement title";
+    issueInput.dueDate = "2027-02-01";
+    issueInput.state = "closed";
+    issueAssignees.push("in-place addition");
+    pullInput.head = "replacement branch";
+    pullAssignees.push("in-place addition");
+    await Promise.resolve();
+    issueAssignees.push("after issue serialization");
+    pullAssignees.push("before pull serialization");
+    await Promise.all([issueWrite, pullWrite]);
+
+    const method = operation === "create" ? "POST" : "PATCH";
+    const suffix = operation === "create" ? "" : "/7";
+    const resolved = milestone === undefined ? {} : { milestone: 17 };
+    expect(requests).toHaveLength(2);
+    expect(requests).toContainEqual({
+      method,
+      path: `${gatewayRepoPath}/issues${suffix}`,
+      body: {
+        ...resolved,
+        title: "original title",
+        assignees: ["original issue assignee", "in-place addition"],
+        due_date: "2027-02-01",
+        state: "closed",
+      },
+    });
+    expect(requests).toContainEqual({
+      method,
+      path: `${gatewayRepoPath}/pulls${suffix}`,
+      body: {
+        ...resolved,
+        title: "original title",
+        base: "main",
+        head: "branch",
+        assignees: ["original pull assignee", "in-place addition", "before pull serialization"],
+      },
+    });
+  },
+);
 
 test("public gateway writes reject malformed path encoding without starting a request", async () => {
   let sends = 0;
