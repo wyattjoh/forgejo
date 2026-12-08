@@ -6,6 +6,13 @@ export {
 } from "./client";
 export { createCommandCatalog } from "./catalog";
 export {
+  RepoViewClient,
+  RepoViewInput,
+  repoView,
+  repoViewClientLayer,
+  type RepoViewInput as EffectRepoViewInput,
+} from "./effect-repo-view";
+export {
   execute,
   schemaVersion,
   type CapabilitySet,

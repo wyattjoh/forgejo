@@ -30,6 +30,7 @@
     "access": "public"
   },
   "dependencies": {
+    "effect": "4.2.0",
     "zod": "4.6.7"
   },
   "engines": {
