@@ -11,9 +11,9 @@ import packageJson from "../package.json";
 import { TASKS_EXTENSION } from "./tasks";
 import type { AuthenticatedUser } from "./auth";
 import type { McpConfig } from "./config";
-import { toolResult } from "./explore";
 import {
   catalogInvocation,
+  catalogOutcome,
   connectAuthenticated,
   failedRequest,
   standardTools,
@@ -33,25 +33,29 @@ class AuthorizedRequest extends Context.Service<
 export function createEffectTransport(
   config: McpConfig,
   connect: typeof connectForgejo | undefined,
-  mode: "tracer" | "standard",
+  mode: "tracer" | "standard" | "workflow",
   hasTasks: boolean,
 ) {
   const tracer = mode === "tracer";
-  const entries = standardTools(config).filter(
-    ({ command }) => !tracer || command?.name === "repo view",
+  const dispatch = mode === "workflow";
+  const entries = standardTools(config).filter(({ command }) =>
+    dispatch
+      ? command?.name === "workflow run" && command.mutation
+      : !tracer || command?.name === "repo view",
   );
   const tools = new Map(entries.map((entry) => [entry.tool.name, entry]));
   const descriptors = entries.map(({ tool }) => new McpSchema.Tool(tool));
-  const watch = hasTasks && !tracer ? new McpSchema.Tool(watchDescriptor(config)) : undefined;
+  const watch =
+    hasTasks && mode === "standard" ? new McpSchema.Tool(watchDescriptor(config)) : undefined;
   const registrations = McpServer.toolSource({
     list: Effect.map(AuthorizedRequest, ({ declaresTasks }) =>
       declaresTasks && watch ? [...descriptors, watch] : descriptors,
     ),
-    owns: tracer ? (name) => tools.has(name) : undefined,
+    owns: mode === "standard" ? undefined : (name) => tools.has(name),
     call: Effect.fnUntraced(
       function* (name, args) {
         const entry = tools.get(name);
-        if (!entry || entry.command?.mutation)
+        if (!entry || (!dispatch && entry.command?.mutation))
           return new McpSchema.CallToolResult(toolFailure("Unknown or unauthorized tool"));
         const parsed = entry.schema.safeParse(args);
         if (!parsed.success)
@@ -62,7 +66,7 @@ export function createEffectTransport(
           entry.command?.name === "repo view"
             ? yield* runRepoView(config, user, client, parsed.data)
             : yield* Effect.tryPromise(() => entry.run(user, client, parsed.data));
-        return new McpSchema.CallToolResult(toolResult(outcome, outcome.status === "error"));
+        return new McpSchema.CallToolResult(catalogOutcome(config, user, outcome));
       },
       Effect.catch(() => Effect.succeed(new McpSchema.CallToolResult(failedRequest))),
     ),
@@ -82,7 +86,7 @@ export function createEffectTransport(
   );
   const connection = (user: AuthenticatedUser, signal: AbortSignal) => {
     let client: Promise<ForgejoClient> | undefined;
-    return () => (client ??= connectAuthenticated(config, user, signal, connect));
+    return () => (client ??= connectAuthenticated(config, user, signal, connect, dispatch));
   };
   const invoke = (
     request: Request,
@@ -93,7 +97,7 @@ export function createEffectTransport(
     const headers = new Headers(request.headers);
     headers.set("Accept", "application/json, text/event-stream");
     if (headers.get("Origin") === "") headers.delete("Origin");
-    // Standard dispatch already admitted JSON using the public endpoint's media-type rules.
+    // Standard reads and guarded workflow calls already passed the public JSON media-type rules.
     if (!tracer) headers.set("Content-Type", "application/json");
     return handler(
       new Request(request, { headers, signal }),

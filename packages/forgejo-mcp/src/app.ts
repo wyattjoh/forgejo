@@ -48,6 +48,8 @@ export type McpAppOptions = {
   effectRepoView?: boolean;
   /** Opt into Effect for standard discovery and read-only tools. */
   effectStandardTools?: boolean;
+  /** Exercise workflow_run through Effect MCP for authenticated modern single calls. */
+  effectWorkflowDispatch?: boolean;
   /** Override Effect's Forgejo connection for tests. */
   connect?: typeof connectForgejo;
 };
@@ -59,7 +61,12 @@ export function createApp(
   tasks?: TaskStore,
   serverFactory: ServerFactory = (options, user, signal, tasks, legacyTools) =>
     createMcpServer(options, user, signal, { tasks, legacyTools }),
-  { effectRepoView = false, effectStandardTools = false, connect }: McpAppOptions = {},
+  {
+    effectRepoView = false,
+    effectStandardTools = false,
+    effectWorkflowDispatch = false,
+    connect,
+  }: McpAppOptions = {},
 ) {
   const effect =
     effectStandardTools || effectRepoView
@@ -71,6 +78,10 @@ export function createApp(
         )
       : undefined;
   const mutations = mutationToolNames(config);
+  const workflowDispatch =
+    effectWorkflowDispatch && mutations.has("workflow_run")
+      ? createEffectTransport(config, connect, "workflow", false)
+      : undefined;
   // No per-peer limit on /mcp: behind the Funnel sidecar every client shares one socket peer.
   // Verification is offline and the JWKS refetch has a cooldown; the one expensive step, the
   // Forgejo token exchange, is limited per user inside ClerkAuth.
@@ -173,9 +184,10 @@ export function createApp(
     const authResponse = await auth.handle(request);
     if (authResponse) return respond(authResponse);
     if (url.pathname !== "/mcp") return respond(new Response("Not found", { status: 404 }));
+    const write = callsMutation(parsedBody, mutations);
     let user;
     try {
-      user = await auth.authenticate(request, { write: callsMutation(parsedBody, mutations) });
+      user = await auth.authenticate(request, { write });
     } catch (error) {
       return respond(
         auth.challenge(error instanceof AuthFailure ? error : new AuthFailure("server_error")),
@@ -186,7 +198,9 @@ export function createApp(
         new Response("Method not allowed", { status: 405, headers: { Allow: "POST" } }),
       );
     const isLegacy = await isLegacyRequest(request, parsedBody);
-    if (effect && !isLegacy) {
+    if (workflowDispatch && write && !isLegacy && isModernWorkflowDispatch(request, parsedBody))
+      return respond(await workflowDispatch.fetch(request, user, signal));
+    if (effect && !isLegacy && !(workflowDispatch && write)) {
       if (!effectStandardTools) return respond(await effect.fetch(request, user, signal));
       const admission = standardModernRequest(request, parsedBody, mutations, tasks !== undefined);
       if (admission) {
@@ -205,9 +219,38 @@ export function createApp(
   };
   return Object.assign(fetch, {
     dispose: async () => {
-      await Promise.all([modern.close(), effect?.dispose()]);
+      await Promise.all([modern.close(), effect?.dispose(), workflowDispatch?.dispose()]);
     },
   });
+}
+
+// Admit only the guarded modern single call; never fall back after handing it to Effect.
+function isModernWorkflowDispatch(request: Request, body: unknown): boolean {
+  const protocolVersionHeader = request.headers.get("mcp-protocol-version");
+  const mcpMethodHeader = request.headers.get("mcp-method");
+  const mcpNameHeader = request.headers.get("mcp-name");
+  if (
+    !isJsonContentType(request.headers.get("content-type") ?? undefined) ||
+    protocolVersionHeader !== "2026-07-28" ||
+    mcpMethodHeader !== "tools/call" ||
+    mcpNameHeader !== "workflow_run"
+  )
+    return false;
+  const route = classifyInboundRequest({
+    httpMethod: request.method,
+    protocolVersionHeader,
+    mcpMethodHeader,
+    mcpNameHeader,
+    body,
+  });
+  return (
+    route.kind === "modern" &&
+    route.messageKind === "request" &&
+    route.message.method === mcpMethodHeader &&
+    route.message.params?.name === mcpNameHeader &&
+    isSpecType.CallToolRequest(route.message) &&
+    !("inputResponses" in route.message.params || "requestState" in route.message.params)
+  );
 }
 
 // SEP-2243 names can be plain text or a canonical UTF-8 Base64 sentinel.

@@ -212,6 +212,7 @@ function fixture(
   settings: Partial<McpConfig> = {},
   databasePath = ":memory:",
   effectMode: boolean | "standard" = false,
+  workflowUpstream?: { origin: string; effect: boolean },
 ) {
   const settingsWithDefaults = { ...config, ...settings };
   const store = new TaskDatabase(databasePath, settingsWithDefaults.encryptionKey);
@@ -390,7 +391,16 @@ function fixture(
     throw new Error(`Unexpected fixture URL ${init?.method ?? "GET"} ${url}`);
   };
   const clerk = new ClerkAuth(settingsWithDefaults, fetchAdapter);
-  const connect: typeof connectForgejo = (args) => connectForgejo({ ...args, fetch: fetchAdapter });
+  const connect: typeof connectForgejo = (args) =>
+    connectForgejo({
+      ...args,
+      fetch: (input, init) => {
+        const url = new URL(String(input));
+        if (workflowUpstream && url.pathname.endsWith("/dispatches"))
+          return fetch(new URL(url.pathname, workflowUpstream.origin), init);
+        return fetchAdapter(input, init);
+      },
+    });
   let sdkServers = 0;
   let effectConnections = 0;
   const connectEffect: typeof connectForgejo = (args) => {
@@ -408,6 +418,7 @@ function fixture(
     {
       effectRepoView: effectMode === true,
       effectStandardTools: effectMode === "standard",
+      effectWorkflowDispatch: workflowUpstream?.effect ?? false,
       connect: connectEffect,
     },
   );
@@ -1331,6 +1342,85 @@ test.each([true, "standard"] as const)(
     expect((await aliceCall).status).toBe(499);
   },
 );
+
+test("the authenticated Effect workflow tool shares approvals, scope and outcomes with the SDK", async () => {
+  const sends: unknown[] = [];
+  let dropConnection = false;
+  const upstream = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request, server) {
+      expect(request.method).toBe("POST");
+      expect(new URL(request.url).pathname).toBe(
+        "/api/v1/repos/alice/demo/actions/workflows/ci.yml/dispatches",
+      );
+      expect(request.headers.get("authorization")).toStartWith("token forgejo-");
+      sends.push(await request.json());
+      if (dropConnection) await server.stop(true);
+      return Response.json({ id: 7, run_number: 3 }, { status: 201 });
+    },
+  });
+  try {
+    const origin = `http://127.0.0.1:${upstream.port}`;
+    const sdk = fixture({}, ":memory:", false, { origin, effect: false });
+    const effect = fixture({}, ":memory:", false, { origin, effect: true });
+    const readOnly = fixture({ readOnly: true }, ":memory:", false, { origin, effect: true });
+    const writer = await mint();
+    const call = (server: typeof sdk, token: string, extra: Record<string, unknown> = {}) =>
+      server.modern(token, "tools/call", {
+        name: "workflow_run",
+        arguments: { repo: "alice/demo", workflow: "ci.yml", ref: "main", ...extra },
+      });
+    expect((await call(effect, "invalid")).status).toBe(401);
+    expect((await call(effect, await mint({ scope: "forgejo:read" }))).status).toBe(403);
+    expect((await call(readOnly, writer)).body.result).toMatchObject({ isError: true });
+    expect(await call(effect, writer, { host: "http://127.0.0.1:1" })).toEqual(
+      await call(sdk, writer, { host: "http://127.0.0.1:1" }),
+    );
+    const dry = await call(effect, writer, { _dry_run: true });
+    expect(dry).toEqual(await call(sdk, writer, { _dry_run: true }));
+    expect(dry.body.result.structuredContent.effects).toMatchObject([{ state: "planned" }]);
+    const planned = await call(effect, writer);
+    expect(planned).toEqual(await call(sdk, writer));
+    expect(planned.body.result).toMatchObject({
+      isError: true,
+      structuredContent: { error: { code: "approval.required" }, effects: [{ state: "planned" }] },
+    });
+    const { _approval } = planned.body.result.structuredContent.error.details.approve;
+    expect(await call(effect, writer, { _approval: `${_approval}tampered` })).toEqual(planned);
+    expect(
+      (await call(effect, await mint({ sub: "user_bob" }), { _approval })).body.result
+        .structuredContent.error.code,
+    ).toBe("approval.required");
+    const mismatched = effect.modernRequest(writer, "tools/call", {
+      name: "workflow_run",
+      arguments: { repo: "alice/demo", workflow: "ci.yml", ref: "main", _approval },
+    });
+    mismatched.headers.set("Mcp-Name", "repo_view");
+    expect((await effect.app(mismatched)).status).toBe(400);
+    expect(sends).toHaveLength(0);
+    const succeeded = await call(effect, writer, { _approval });
+    expect(succeeded).toEqual(await call(sdk, writer, { _approval }));
+    expect(succeeded.body.result.structuredContent).toMatchObject({
+      status: "success",
+      result: { run: { id: 7, index_in_repo: 3 } },
+      effects: [{ state: "succeeded" }],
+    });
+    expect(sends).toEqual(Array(2).fill({ ref: "main", inputs: {}, return_run_info: true }));
+    dropConnection = true;
+    const interrupted = await call(effect, writer, { _approval });
+    expect(interrupted.status).toBe(200);
+    expect(interrupted.body.result.structuredContent).toMatchObject({
+      status: "error",
+      error: { code: "actions.network" },
+      effects: [{ state: "unknown", details: { transmitted: true } }],
+      next_steps: [],
+    });
+    expect(sends).toHaveLength(3);
+  } finally {
+    upstream.stop(true);
+  }
+});
 
 test("CORS preflight allows the 2026-07-28 routing headers", async () => {
   const f = fixture();

@@ -67,7 +67,12 @@ export function composeCapabilities(adapters: RuntimeAdapters): CapabilitySet {
     repositories: createRepositoryGateway(adapters.fetch),
     issues: createIssuesGateway(adapters.fetch),
     pullRequests: createPullRequestsGateway(adapters.fetch),
-    actions: createActionsGateway(adapters.fetch),
+    actions: createActionsGateway(
+      adapters.fetch,
+      adapters.environment.FORGEJO_EFFECT_WORKFLOW_DISPATCH === "1"
+        ? { signal: undefined }
+        : undefined,
+    ),
     rawApi: createRawApiGateway(adapters.fetch),
     workflows: createWorkflowGateway(adapters.filesystem),
     git: createGitOperations(adapters.process, adapters.filesystem, adapters.cancelled),

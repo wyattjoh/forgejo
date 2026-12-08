@@ -139,8 +139,14 @@ export async function connectAuthenticated(
   user: AuthenticatedUser,
   signal: AbortSignal,
   connect: typeof connectForgejo = connectCached,
+  effectWorkflowDispatch = false,
 ): Promise<ForgejoClient> {
-  const client = await connect({ host: config.forgejoHost, token: user.forgejoToken, signal });
+  const client = await connect({
+    host: config.forgejoHost,
+    token: user.forgejoToken,
+    signal,
+    ...(effectWorkflowDispatch ? { effectWorkflowDispatch } : {}),
+  });
   if (client.profile.identity?.id !== user.identity.id) throw new Error("Forgejo identity changed");
   return client;
 }
@@ -161,6 +167,28 @@ export function catalogInvocation(
   const invoke = (command: string, args: Record<string, unknown>) =>
     client.invoke(command, args, { approval, dryRun: _dry_run === true });
   return { input, invoke };
+}
+
+/**
+ * Render a catalog outcome, binding approval grants to the admitted user and client.
+ * @param config Deployment approval signing configuration.
+ * @param user Admitted request identity.
+ * @param outcome Shared runtime outcome.
+ * @returns The MCP tool result on either transport.
+ */
+export function catalogOutcome(
+  config: McpConfig,
+  user: AuthenticatedUser,
+  outcome: CommandOutcome,
+) {
+  for (const step of outcome.next_steps) {
+    if (step.action === "approve") {
+      step.grant = `${step.grant}.${approvalMac(step.grant, user, config.approvalKey)}`;
+      if (outcome.error?.code === "approval.required")
+        outcome.error.details.approve = { _approval: step.grant };
+    }
+  }
+  return toolResult(outcome, outcome.status === "error");
 }
 
 /** Build the shared wire descriptor and validator for one exposed catalog leaf. */
@@ -353,14 +381,7 @@ export function createMcpServer(
     if (!parsed.success) return toolFailure("Invalid tool arguments");
     try {
       const outcome = await entry.run(user, await connected(), parsed.data);
-      for (const step of outcome.next_steps) {
-        if (step.action === "approve") {
-          step.grant = `${step.grant}.${approvalMac(step.grant, user, config.approvalKey)}`;
-          if (outcome.error?.code === "approval.required")
-            outcome.error.details.approve = { _approval: step.grant };
-        }
-      }
-      return toolResult(outcome, outcome.status === "error");
+      return catalogOutcome(config, user, outcome);
     } catch {
       return failedRequest;
     }

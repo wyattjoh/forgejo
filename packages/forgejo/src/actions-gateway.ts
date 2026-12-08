@@ -1,3 +1,4 @@
+import { Effect } from "effect";
 import { abandonBody } from "./adapters";
 import {
   decodeJsonBody,
@@ -7,6 +8,7 @@ import {
   requestStream,
   responseTooLarge,
   type FetchAdapter,
+  type TransportResult,
 } from "./infrastructure";
 
 /**
@@ -152,9 +154,13 @@ export type ActionsGateway = {
  * Creates a normalized Actions gateway without depending on Forgejo web routes.
  *
  * @param fetchAdapter Authenticated HTTP transport seam.
+ * @param effectDispatch Opt in to the replacement dispatch, scoped to the caller's signal.
  * @returns Selected Actions REST operations.
  */
-export function createActionsGateway(fetchAdapter: FetchAdapter): ActionsGateway {
+export function createActionsGateway(
+  fetchAdapter: FetchAdapter,
+  effectDispatch?: { signal: AbortSignal | undefined },
+): ActionsGateway {
   return {
     list: async (host, token, owner, repo, filter) => {
       const query = new URLSearchParams({ page: String(filter.page), limit: String(filter.limit) });
@@ -224,18 +230,26 @@ export function createActionsGateway(fetchAdapter: FetchAdapter): ActionsGateway
       stream(fetchAdapter, host, token, `${repoPath(owner, repo)}/actions/artifacts/${id}/zip`),
     dispatch: async (host, token, owner, repo, workflow, ref, inputs) => {
       const init = jsonRequest("POST", { ref, inputs, return_run_info: true });
-      const dispatched = await json(
-        fetchAdapter,
-        host,
-        token,
-        `${repoPath(owner, repo)}/actions/workflows/${encodeURIComponent(workflow)}/dispatches`,
-        init,
+      const path = `${repoPath(owner, repo)}/actions/workflows/${encodeURIComponent(workflow)}/dispatches`;
+      const normalize = (dispatched: unknown) =>
+        dispatched === undefined
+          ? undefined
+          : readAnswer(init, () => run(host, owner, repo, dispatched));
+      if (!effectDispatch) return normalize(await json(fetchAdapter, host, token, path, init));
+      const result = await Effect.runPromise(
+        dispatchWorkflow(
+          fetchAdapter,
+          host,
+          token,
+          path,
+          init,
+          normalize,
+          effectDispatch.signal,
+        ).pipe(Effect.result),
       );
-      // The run is queued by the time this reads the answer, so a normalization failure here is
-      // still a dispatch that happened.
-      return dispatched === undefined
-        ? undefined
-        : readAnswer(init, () => run(host, owner, repo, dispatched));
+      // The catalog's Promise runtime owns the ledger and maps the original gateway error.
+      if (result._tag === "Failure") throw result.failure;
+      return result.success;
     },
     rerunCapability: async (host, token) => {
       try {
@@ -393,6 +407,46 @@ async function stream(
   }
   return result.body;
 }
+const dispatchWorkflow = Effect.fn("forgejo.workflowDispatch")(function* (
+  fetchAdapter: FetchAdapter,
+  host: string,
+  token: string,
+  path: string,
+  init: RequestInit,
+  normalize: (dispatched: unknown) => ActionRun | undefined,
+  signal: AbortSignal | undefined,
+) {
+  if (signal?.aborted) return yield* Effect.fail(new Error("command.cancelled"));
+  // Send exactly once. Give the signal to fetch, not runPromise: we need to finish classifying
+  // cancellation for the mutation ledger even when the caller aborts during the POST.
+  const result = yield* Effect.promise(() =>
+    actionsRequest(fetchAdapter, host, token, path, { ...init, signal: signal ?? null }),
+  );
+  return yield* Effect.try({
+    try: () => {
+      // Once fetch takes the POST, a disconnect, timeout or cancellation before response headers
+      // cannot tell us whether Forgejo queued the run. Keep the error code but mark the uncertainty.
+      const answer = answered(result, init, true);
+      return normalize(
+        readAnswer(init, () => decodeJsonBody(answer.body, "actions.invalid_response")),
+      );
+    },
+    catch: (error) => error,
+  });
+});
+
+function actionsRequest(
+  fetchAdapter: FetchAdapter,
+  host: string,
+  token: string,
+  path: string,
+  init: RequestInit,
+): Promise<TransportResult> {
+  return request(fetchAdapter, `${host}/api/v1${path}`, {
+    ...init,
+    headers: { Authorization: `token ${token}`, Accept: "application/json", ...init.headers },
+  });
+}
 async function call(
   fetchAdapter: FetchAdapter,
   host: string,
@@ -400,17 +454,24 @@ async function call(
   path: string,
   init: RequestInit,
 ): Promise<{ status: number; body: Uint8Array }> {
-  const result = await request(fetchAdapter, `${host}/api/v1${path}`, {
-    ...init,
-    headers: { Authorization: `token ${token}`, Accept: "application/json", ...init.headers },
-  });
+  return answered(await actionsRequest(fetchAdapter, host, token, path, init), init);
+}
+function answered(
+  result: TransportResult,
+  init: RequestInit,
+  mayHaveSent = false,
+): { status: number; body: Uint8Array } {
   // A dispatch whose answer was lost has still queued its run, so every failure past this point
   // reports whether the Host received the request rather than leaving the caller to re-dispatch.
   // An answer too large to read is still an answer, so it reports the same way.
   if (result.kind === "too_large")
     throw markTransmitted(responseTooLarge("actions", result), init, result.transmitted);
   if (result.kind !== "response")
-    throw markTransmitted(new Error(`actions.${result.kind}`), init, result.transmitted);
+    throw markTransmitted(
+      new Error(`actions.${result.kind}`),
+      init,
+      result.transmitted || mayHaveSent,
+    );
   assertAnswered(result.response.status, init);
   return result.response;
 }

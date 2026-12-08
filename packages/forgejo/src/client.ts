@@ -22,6 +22,8 @@ export type ForgejoClientOptions = {
   token: string;
   fetch?: FetchAdapter;
   signal?: AbortSignal;
+  /** Use the experimental Effect implementation of the guarded workflow dispatch. */
+  effectWorkflowDispatch?: boolean;
 };
 export type InvokeOptions = { approval?: string | undefined; dryRun?: boolean; requestId?: string };
 
@@ -82,7 +84,10 @@ const connect = Effect.fn("connectForgejo")(function* (options: ForgejoClientOpt
     repositories: createRepositoryGateway(fetchAdapter),
     issues: createIssuesGateway(fetchAdapter),
     pullRequests: createPullRequestsGateway(fetchAdapter),
-    actions: createActionsGateway(fetchAdapter),
+    actions: createActionsGateway(
+      fetchAdapter,
+      options.effectWorkflowDispatch ? { signal: options.signal } : undefined,
+    ),
     rawApi: createRawApiGateway(fetchAdapter),
     git: undefined,
     gateway: { smoke: async ({ value }) => ({ echoed: value }) },
