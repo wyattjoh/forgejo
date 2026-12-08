@@ -18,6 +18,7 @@ import {
   declaresTasks,
   registerTaskHandlers,
   TASKS_EXTENSION,
+  taskOperations,
   tasksRequired,
   type TaskOwner,
   type TaskProgress,
@@ -274,6 +275,72 @@ export function watchDescriptor(config: McpConfig): StandardTool["tool"] {
 const retentionMinutes = 60;
 
 /**
+ * Binds watch creation and polling to the authenticated identity and its current Forgejo connection.
+ */
+export function createWatchTasks(
+  tasks: TaskStore,
+  user: AuthenticatedUser,
+  connected: () => Promise<ForgejoClient>,
+) {
+  const owner: TaskOwner = { identityId: user.identity.id, clientId: user.clientId };
+  /** Re-evaluates a working watch with the caller's current Forgejo token. */
+  const pollWatch = async (task: TaskRecord): Promise<TaskProgress> => {
+    const payload = task.payload as WatchPayload;
+    /** A failed reading is retried on the next poll, until the deadline ends the watch. */
+    const retry = (statusMessage: string): TaskProgress =>
+      Date.now() >= task.deadline
+        ? { status: "completed", result: toolResult(unobservedTimeout(payload), false) }
+        : { status: "working", statusMessage };
+    try {
+      const observed = await observeWatch(await connected(), payload, payload.sha, {
+        createdAt: task.createdAt,
+        deadline: task.deadline,
+        now: Date.now(),
+      });
+      if ("error" in observed)
+        // Only a definitive answer ends the watch; anything else is retried on the next poll.
+        return observed.error.error?.code === "repository.not_found"
+          ? { status: "completed", result: toolResult(observed.error, true) }
+          : retry(observed.error.error?.message ?? "Forgejo request failed");
+      if (observed.evaluation.terminal)
+        return { status: "completed", result: toolResult(observed.evaluation.result, false) };
+      // Keep the latest reading so a deadline that Forgejo cannot answer still reports it.
+      tasks.update(owner, task.id, { ...payload, last: observed.evaluation.snapshot });
+      return { status: "working", statusMessage: observed.evaluation.statusMessage };
+    } catch {
+      return retry("Could not reach Forgejo; retrying");
+    }
+  };
+  const watch = async (args: Record<string, unknown>, negotiated: boolean) => {
+    if (!negotiated) throw tasksRequired();
+    const parsed = watchPrSchema.safeParse(args);
+    if (!parsed.success)
+      return { content: [{ type: "text", text: "Invalid tool arguments" }], isError: true };
+    try {
+      const now = Date.now(),
+        deadline = now + parsed.data.timeoutMinutes * minute;
+      const observed = await observeWatch(await connected(), parsed.data, undefined, {
+        createdAt: now,
+        deadline,
+        now,
+      });
+      if ("error" in observed) return toolResult(observed.error, true);
+      if (observed.evaluation.terminal) return toolResult(observed.evaluation.result, false);
+      const task = tasks.create(owner, {
+        payload: { ...parsed.data, sha: observed.sha } satisfies WatchPayload,
+        deadline,
+        ttlMs: (parsed.data.timeoutMinutes + retentionMinutes) * minute,
+        now,
+      });
+      return createTaskResult(task);
+    } catch {
+      return failedRequest;
+    }
+  };
+  return { watch, ...taskOperations(tasks, owner, pollWatch) };
+}
+
+/**
  * Standard tool handlers used behind the legacy SDK's HTTP framing.
  */
 export type LegacyToolHandlers = {
@@ -303,7 +370,7 @@ export function createMcpServer(
   );
   let client: Promise<ForgejoClient> | undefined;
   const connected = () => (client ??= connectAuthenticated(config, user, signal, connect));
-  const owner: TaskOwner = { identityId: user.identity.id, clientId: user.clientId };
+  const watches = tasks && createWatchTasks(tasks, user, connected);
   const watchTool = watchDescriptor(config);
   const tools = standardTools(config);
   server.setRequestHandler("tools/list", async (_request, ctx) => {
@@ -315,62 +382,14 @@ export function createMcpServer(
       ],
     };
   });
-  /** Re-evaluates a working watch with the caller's current Forgejo token. */
-  const pollWatch = async (task: TaskRecord): Promise<TaskProgress> => {
-    const payload = task.payload as WatchPayload;
-    /** A failed reading is retried on the next poll, until the deadline ends the watch. */
-    const retry = (statusMessage: string): TaskProgress =>
-      Date.now() >= task.deadline
-        ? { status: "completed", result: toolResult(unobservedTimeout(payload), false) }
-        : { status: "working", statusMessage };
-    try {
-      const observed = await observeWatch(await connected(), payload, payload.sha, {
-        createdAt: task.createdAt,
-        deadline: task.deadline,
-        now: Date.now(),
-      });
-      if ("error" in observed)
-        // Only a definitive answer ends the watch; anything else is retried on the next poll.
-        return observed.error.error?.code === "repository.not_found"
-          ? { status: "completed", result: toolResult(observed.error, true) }
-          : retry(observed.error.error?.message ?? "Forgejo request failed");
-      if (observed.evaluation.terminal)
-        return { status: "completed", result: toolResult(observed.evaluation.result, false) };
-      // Keep the latest reading so a deadline that Forgejo cannot answer still reports it.
-      tasks?.update(owner, task.id, { ...payload, last: observed.evaluation.snapshot });
-      return { status: "working", statusMessage: observed.evaluation.statusMessage };
-    } catch {
-      return retry("Could not reach Forgejo; retrying");
-    }
-  };
-  if (tasks) registerTaskHandlers(server, tasks, owner, pollWatch);
+  if (watches) registerTaskHandlers(server, watches);
   server.setRequestHandler("tools/call", async (request, ctx) => {
-    if (tasks && request.params.name === watchPrName) {
-      if (!declaresTasks(ctx)) throw tasksRequired();
-      const parsed = watchPrSchema.safeParse(request.params.arguments ?? {});
-      if (!parsed.success)
-        return { content: [{ type: "text", text: "Invalid tool arguments" }], isError: true };
-      try {
-        const now = Date.now(),
-          deadline = now + parsed.data.timeoutMinutes * minute;
-        const observed = await observeWatch(await connected(), parsed.data, undefined, {
-          createdAt: now,
-          deadline,
-          now,
-        });
-        if ("error" in observed) return toolResult(observed.error, true);
-        if (observed.evaluation.terminal) return toolResult(observed.evaluation.result, false);
-        const task = tasks.create(owner, {
-          payload: { ...parsed.data, sha: observed.sha } satisfies WatchPayload,
-          deadline,
-          ttlMs: (parsed.data.timeoutMinutes + retentionMinutes) * minute,
-          now,
-        });
-        // The SDK passes a handler's non-complete resultType through on tools/call.
-        return createTaskResult(task) as unknown as CallToolResult;
-      } catch {
-        return failedRequest;
-      }
+    if (watches && request.params.name === watchPrName) {
+      // The SDK passes a handler's non-complete resultType through on tools/call.
+      return (await watches.watch(
+        request.params.arguments ?? {},
+        declaresTasks(ctx),
+      )) as unknown as CallToolResult;
     }
     const entry = tools.find(({ tool }) => tool.name === request.params.name);
     if (legacyTools && !entry?.command?.mutation)

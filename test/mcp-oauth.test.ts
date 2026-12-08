@@ -1644,8 +1644,69 @@ test("configuration requires Clerk settings, Forgejo exchange credentials and a 
 
 const tasksCapability = { extensions: { "io.modelcontextprotocol/tasks": {} } };
 
-test("watch_pr is offered only to requests that declare the tasks extension", async () => {
-  const f = fixture({ readOnly: true });
+test("the standard Effect route answers a completed watch with the existing modern result", async () => {
+  const sdk = fixture({ readOnly: true });
+  const effect = fixture({ readOnly: true }, ":memory:", "standard");
+  sdk.ci.statuses.c0ffee1 = effect.ci.statuses.c0ffee1 = [{ context: "build", status: "success" }];
+  const token = await mint({ scope: "forgejo:read" });
+  const params = { name: "watch_pr", arguments: { repo: "alice/demo", pr: 7 } };
+  const denied = await effect.modern("invalid", "tools/call", params, tasksCapability);
+  expect(denied.status).toBe(401);
+  expect(effect.effectConnections()).toBe(0);
+  const request = sdk.modernRequest(token, "tools/call", params, tasksCapability);
+  const [old, replacement] = await Promise.all([sdk.app(request.clone()), effect.app(request)]);
+  expect(replacement.status).toBe(200);
+  expect([...replacement.headers]).toEqual([...old.headers]);
+  expect(await replacement.json()).toEqual(await old.json());
+  expect(effect.sdkServers()).toBe(0);
+  expect(effect.effectConnections()).toBe(1);
+});
+
+test("the Effect Tasks adapter preserves SDK admission and negotiation errors", async () => {
+  const sdk = fixture({ readOnly: true });
+  const effect = fixture({ readOnly: true }, ":memory:", "standard");
+  const token = await mint({ scope: "forgejo:read" });
+  const watch = { name: "watch_pr", arguments: { repo: "alice/demo", pr: 7 } };
+  const get = { taskId: "unknown-task" };
+  const compare = async (request: Request) => {
+    const [old, next] = await Promise.all([sdk.app(request.clone()), effect.app(request)]);
+    expect(next.status).toBe(old.status);
+    expect([...next.headers]).toEqual([...old.headers]);
+    const result = await next.json();
+    expect(result).toEqual(await old.json());
+    return result.error.code;
+  };
+
+  for (const [method, params] of [
+    ["tools/call", watch],
+    ["tasks/get", get],
+    ["tasks/cancel", get],
+  ] as const) {
+    expect(await compare(effect.modernRequest(token, method, params))).toBe(-32021);
+  }
+  expect(effect.sdkServers()).toBe(0);
+
+  const mismatched = effect.modernRequest(token, "tasks/get", get, tasksCapability);
+  mismatched.headers.set("Mcp-Name", "different-task");
+  expect(await compare(mismatched)).toBe(-32020);
+  expect(
+    await compare(effect.modernRequest(token, "tasks/cancel", { taskId: 12 }, tasksCapability)),
+  ).toBe(-32602);
+  expect(
+    await compare(
+      effect.modernRequest(token, "tools/call", { ...watch, requestState: 12 }, tasksCapability),
+    ),
+  ).toBe(-32602);
+  expect(effect.effectConnections()).toBe(0);
+});
+
+const taskModes = [
+  ["SDK", false],
+  ["Effect", "standard"],
+] as const;
+
+test.each(taskModes)("watch_pr requires the Tasks extension (%s)", async (_label, mode) => {
+  const f = fixture({ readOnly: true }, ":memory:", mode);
   const token = await mint({ scope: "forgejo:read" });
   const discovered = await f.modern(token, "server/discover");
   expect(discovered.body.result.capabilities.extensions).toEqual({
@@ -1657,8 +1718,6 @@ test("watch_pr is offered only to requests that declare the tasks extension", as
     );
   expect(await names({})).not.toContain("watch_pr");
   expect(await names(tasksCapability)).toContain("watch_pr");
-  const legacy = await f.rpc(token, "tools/list");
-  expect(legacy.tools.map((tool: { name: string }) => tool.name)).not.toContain("watch_pr");
   const tool = (await f.modern(token, "tools/list", {}, tasksCapability)).body.result.tools.find(
     (item: { name: string }) => item.name === "watch_pr",
   );
@@ -1680,10 +1739,13 @@ test("watch_pr is offered only to requests that declare the tasks extension", as
     const denied = await f.modern(token, method, { taskId: "anything" });
     expect(denied.body.error).toMatchObject({ code: -32021, data: required });
   }
+  if (mode === "standard") expect(f.sdkServers()).toBe(0);
+  const legacy = await f.rpc(token, "tools/list");
+  expect(legacy.tools.map((tool: { name: string }) => tool.name)).not.toContain("watch_pr");
 });
 
-test("watch_pr returns a durable task for running CI and completes it on tasks/get", async () => {
-  const f = fixture({ readOnly: true });
+test.each(taskModes)("watch_pr returns a pollable durable task (%s)", async (_label, mode) => {
+  const f = fixture({ readOnly: true }, ":memory:", mode);
   const token = await mint({ scope: "forgejo:read" });
   f.ci.statuses.c0ffee1 = [
     { context: "build", status: "success", target_url: "https://forgejo.example/run/1" },
@@ -1708,7 +1770,9 @@ test("watch_pr returns a durable task for running CI and completes it on tasks/g
   expect(Number.isNaN(Date.parse(task.lastUpdatedAt))).toBe(false);
 
   const get = () => f.modern(token, "tasks/get", { taskId: task.taskId }, tasksCapability);
-  const working = (await get()).body.result;
+  const encoded = f.modernRequest(token, "tasks/get", { taskId: task.taskId }, tasksCapability);
+  encoded.headers.set("Mcp-Name", `=?base64?${Buffer.from(task.taskId).toString("base64")}?=`);
+  const working = (await (await f.app(encoded)).json()).result;
   expect(working).toMatchObject({ taskId: task.taskId, status: "working", ttlMs: 90 * 60_000 });
   expect(working.statusMessage).toBe("1 of 2 checks finished on c0ffee1; pending: test");
   expect(working.result).toBeUndefined();
@@ -1741,6 +1805,7 @@ test("watch_pr returns a durable task for running CI and completes it on tasks/g
   // The completed result is kept: later CI changes do not rewrite it.
   f.ci.statuses.c0ffee1 = [{ context: "build", status: "success" }];
   expect((await get()).body.result.result.structuredContent.outcome).toBe("failure");
+  if (mode === "standard") expect(f.sdkServers()).toBe(0);
 });
 
 test("watch_pr answers directly when CI has already finished, and reports tool errors", async () => {
@@ -1780,11 +1845,11 @@ test("watch_pr answers directly when CI has already finished, and reports tool e
   expect(accepted.structuredContent).toMatchObject({ failFast: true, requiredOnly: true });
 });
 
-test("tasks are private to their owner, cancellable, and survive reopening and token rotation", async () => {
+test.each(taskModes)("tasks keep their owner across restart (%s)", async (_label, mode) => {
   const directory = await mkdtemp(join(tmpdir(), "forgejo-tasks-test-"));
   directories.push(directory);
   const path = join(directory, "oauth.sqlite");
-  const first = fixture({ readOnly: true }, path),
+  const first = fixture({ readOnly: true }, path, mode),
     alice = await mint({ scope: "forgejo:read" });
   first.ci.statuses.c0ffee1 = [{ context: "build", status: "pending" }];
   const watch = async () =>
@@ -1800,16 +1865,28 @@ test("tasks are private to their owner, cancellable, and survive reopening and t
     cancelled = await watch();
 
   const bob = await mint({ scope: "forgejo:read", sub: "user_bob" });
+  const otherClient = await mint({ scope: "forgejo:read", clientId: "other-client" });
   for (const method of ["tasks/get", "tasks/cancel"]) {
-    for (const taskId of [kept, "unknown-task"]) {
-      const foreign = await first.modern(bob, method, { taskId }, tasksCapability);
+    expect((await first.modern("invalid", method, { taskId: kept }, tasksCapability)).status).toBe(
+      401,
+    );
+    for (const caller of [bob, otherClient]) {
+      const foreign = await first.modern(caller, method, { taskId: kept }, tasksCapability);
+      const unknown = await first.modern(
+        caller,
+        method,
+        { taskId: "unknown-task" },
+        tasksCapability,
+      );
       expect(foreign.body.error.code).toBe(-32602);
+      expect(foreign).toEqual(unknown);
     }
   }
 
   const cancel = await first.modern(alice, "tasks/cancel", { taskId: cancelled }, tasksCapability);
   expect(cancel.body.error).toBeUndefined();
   expect(cancel.body.result.resultType).toBe("complete");
+  if (mode === "standard") expect(first.sdkServers()).toBe(0);
   await first.app.dispose();
   apps.delete(first.app);
   first.store.close();
@@ -1834,6 +1911,7 @@ test("tasks are private to their owner, cancellable, and survive reopening and t
   });
   const again = await second.modern(token, "tasks/cancel", { taskId: kept }, tasksCapability);
   expect(again.body.error.code).toBe(-32602);
+  expect(second.sdkServers()).toBe(0);
 });
 
 test("a push to the pull request supersedes a running watch", async () => {
@@ -1909,8 +1987,8 @@ test("watches end with a timeout at their deadline, even while Forgejo reads kee
   }
 });
 
-test("tasks stop resolving once their ttl passes and the maintenance prune deletes them", async () => {
-  const f = fixture({ readOnly: true }),
+test.each(taskModes)("tasks expire and maintenance prunes them (%s)", async (_label, mode) => {
+  const f = fixture({ readOnly: true }, ":memory:", mode),
     alice = await mint({ scope: "forgejo:read" });
   f.ci.statuses.c0ffee1 = [{ context: "build", status: "pending" }];
   const watch = async (timeoutMinutes: number) =>
@@ -1940,6 +2018,7 @@ test("tasks stop resolving once their ttl passes and the maintenance prune delet
   // Back before the expiry, only a deleted row can still be unknown.
   expect((await get(token, short)).body.error.code).toBe(-32602);
   expect((await get(token, long)).body.result.status).toBe("working");
+  if (mode === "standard") expect(f.sdkServers()).toBe(0);
 });
 
 test("watch_pr failFast ends a task on the first failing check", async () => {

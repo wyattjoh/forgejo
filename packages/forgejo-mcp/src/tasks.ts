@@ -62,7 +62,12 @@ export type TaskProgress =
 export function declaresTasks(ctx: ServerContext): boolean {
   // The SDK types the envelope as an empty object; its keys are the reserved `_meta` names.
   const envelope = ctx.mcpReq.envelope as Record<string, unknown> | undefined;
-  const capabilities = envelope?.[CLIENT_CAPABILITIES_META_KEY] as
+  return declaresTasksInMeta(envelope);
+}
+
+/** Reads Tasks negotiation from the validated 2026 per-request metadata envelope. */
+export function declaresTasksInMeta(meta: Record<string, unknown> | undefined): boolean {
+  const capabilities = meta?.[CLIENT_CAPABILITIES_META_KEY] as
     | { extensions?: Record<string, unknown> }
     | undefined;
   return capabilities?.extensions?.[TASKS_EXTENSION] !== undefined;
@@ -79,29 +84,42 @@ export function createTaskResult(task: TaskRecord) {
   return { resultType: "task", ...taskFields(task) };
 }
 
-const taskParams = z.object({ taskId: z.string().min(1).max(1024) });
+/** Shared request validation for Tasks methods that take an existing task ID. */
+export const taskParams = z.object({ taskId: z.string().min(1).max(1024) });
 
-/** Serves tasks/get and tasks/cancel for the signed-in owner. */
+/** Registers the existing Tasks protocol on the SDK path. */
 export function registerTaskHandlers(
   server: Server,
+  { get, cancel }: ReturnType<typeof taskOperations>,
+): void {
+  server.setRequestHandler("tasks/get", { params: taskParams }, ({ taskId }, ctx) =>
+    get(taskId, declaresTasks(ctx)),
+  );
+  server.setRequestHandler("tasks/cancel", { params: taskParams }, ({ taskId }, ctx) =>
+    cancel(taskId, declaresTasks(ctx)),
+  );
+}
+
+/** Bound Tasks operations shared by both protocol adapters. */
+export function taskOperations(
   store: TaskStore,
   owner: TaskOwner,
   poll: (task: TaskRecord) => Promise<TaskProgress>,
-): void {
-  const find = (ctx: ServerContext, taskId: string) => {
-    if (!declaresTasks(ctx)) throw tasksRequired();
+) {
+  const find = (taskId: string) => {
     const task = store.get(owner, taskId);
     if (!task) throw unknownTask();
     return task;
   };
-  server.setRequestHandler("tasks/get", { params: taskParams }, async ({ taskId }, ctx) => {
-    let task = find(ctx, taskId);
+  const get = async (taskId: string, negotiated: boolean) => {
+    if (!negotiated) throw tasksRequired();
+    let task = find(taskId);
     let statusMessage: string | undefined;
     if (task.status === "working") {
       const progress = await poll(task);
       // A concurrent cancel wins; report whatever the store now holds.
       if (progress.status === "working") {
-        task = find(ctx, taskId);
+        task = find(taskId);
         if (task.status === "working") statusMessage = progress.statusMessage;
       } else
         task =
@@ -109,7 +127,7 @@ export function registerTaskHandlers(
             status: "completed",
             result: progress.result,
             now: Date.now(),
-          }) ?? find(ctx, taskId);
+          }) ?? find(taskId);
     }
     return {
       resultType: "complete",
@@ -117,13 +135,15 @@ export function registerTaskHandlers(
       ...(statusMessage ? { statusMessage } : {}),
       ...(task.status === "completed" && task.result ? { result: task.result } : {}),
     };
-  });
-  server.setRequestHandler("tasks/cancel", { params: taskParams }, async ({ taskId }, ctx) => {
-    const task = find(ctx, taskId);
+  };
+  const cancel = async (taskId: string, negotiated: boolean) => {
+    if (!negotiated) throw tasksRequired();
+    const task = find(taskId);
     if (!store.finish(owner, task.id, { status: "cancelled", now: Date.now() }))
       throw new ProtocolError(ProtocolErrorCode.InvalidParams, `Task is already ${task.status}`);
     return { resultType: "complete" };
-  });
+  };
+  return { get, cancel };
 }
 
 function taskFields(task: TaskRecord) {

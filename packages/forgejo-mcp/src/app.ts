@@ -1,6 +1,5 @@
 import {
   classifyInboundRequest,
-  CLIENT_CAPABILITIES_META_KEY,
   createMcpHandler,
   isJsonContentType,
   isLegacyRequest,
@@ -14,7 +13,8 @@ import { McpServer } from "effect/ai";
 import type { McpConfig } from "./config";
 import { createEffectTransport } from "./effect-transport";
 import { AuthFailure, type AuthenticatedUser, type McpAuth } from "./auth";
-import { TASKS_EXTENSION, type TaskStore } from "./tasks";
+import { declaresTasksInMeta, taskParams, type TaskStore } from "./tasks";
+import { serveTaskRequest } from "./task-transport";
 import { watchPrName } from "./watch";
 import { createMcpServer, mutationToolNames, type LegacyToolHandlers } from "./tools";
 
@@ -203,7 +203,10 @@ export function createApp(
     if (effect && !isLegacy && !(workflowDispatch && write)) {
       if (!effectStandardTools) return respond(await effect.fetch(request, user, signal));
       const admission = standardModernRequest(request, parsedBody, mutations, tasks !== undefined);
-      if (admission) {
+      if (tasks && admission?.kind === "task") {
+        return respond(await serveTaskRequest(config, connect, user, signal, tasks, admission));
+      }
+      if (admission?.kind === "standard") {
         return respond(await effect.fetchStandard(request, user, signal, admission));
       }
     }
@@ -291,7 +294,13 @@ function standardModernRequest(
     mcpMethodHeader !== route.message.method
   )
     return;
-  const { method, params } = route.message;
+  const { id, method, params } = route.message;
+  const declaresTasks = declaresTasksInMeta(params?._meta);
+  if (hasTasks && (method === "tasks/get" || method === "tasks/cancel")) {
+    const parsed = taskParams.safeParse(params);
+    if (!parsed.success || parsed.data.taskId !== decodeRoutingName(mcpNameHeader)) return;
+    return { kind: "task", id, method, declaresTasks, taskId: parsed.data.taskId } as const;
+  }
   let normalizedNameHeader: string | undefined;
   if (method === "tools/call") {
     const name = params?.name;
@@ -300,12 +309,15 @@ function standardModernRequest(
       mcpNameHeader === undefined ||
       name !== decodeRoutingName(mcpNameHeader) ||
       mutations.has(name) ||
-      (hasTasks && name === watchPrName) ||
       !isSpecType.CallToolRequest(route.message)
     )
       return;
     // Preserve the SDK's continuation error rather than treating a retry as a new call.
     if (params?.requestState !== undefined || params?.inputResponses !== undefined) return;
+    if (hasTasks && name === watchPrName) {
+      const args = route.message.params.arguments ?? {};
+      return { kind: "task", id, method, declaresTasks, args } as const;
+    }
     if (McpServer.decodeNameHeader(mcpNameHeader) !== name) {
       // Re-encode the SDK-validated name for the internal hop (e.g. UTF-8 BOM or Latin-1).
       normalizedNameHeader = `=?base64?${Buffer.from(name, "utf8").toString("base64")}?=`;
@@ -315,12 +327,5 @@ function standardModernRequest(
     // The SDK currently ignores cursors; Effect rejects them.
     if (params?.cursor !== undefined) return;
   } else if (method !== "server/discover") return;
-  const capabilities = params?._meta?.[CLIENT_CAPABILITIES_META_KEY] as
-    | { extensions?: Record<string, unknown> }
-    | undefined;
-  return {
-    method,
-    normalizedNameHeader,
-    declaresTasks: capabilities?.extensions?.[TASKS_EXTENSION] !== undefined,
-  };
+  return { kind: "standard" as const, method, normalizedNameHeader, declaresTasks };
 }

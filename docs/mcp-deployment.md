@@ -119,12 +119,20 @@ and database handling.
   standard listings and reads to Effect, so it does not maintain a separate tool implementation.
 - The modern SDK retains its routing, envelope, and continuation errors. It also handles
   `tools/list` with a cursor: the existing handler ignores cursors, but Effect rejects them.
-  Mutations, the Tasks protocol and `watch_pr`, and other non-migrated methods keep their existing
-  handlers. Effect still advertises the same tool and extension discovery surface.
+  Mutations and other non-migrated methods keep their existing handlers.
+- Effect advertises the Tasks extension and lists `watch_pr` only when the request declares it.
+  Effect 4.2.0 has no `tasks/get` or `tasks/cancel` handler, and its tool result schema requires
+  `content` rather than supporting `resultType: "task"`. A first-party adapter serves those three
+  operations after the same HTTP admission and OAuth checks. It uses the SDK path's watch logic,
+  identity and OAuth-client ownership, and SQLite store. Out-of-shape requests still go through
+  SDK validation to preserve exact wire errors, including `-32020` for a mismatched Task
+  `Mcp-Name` and `-32602` for malformed Task parameters or watch continuation state. An admitted
+  request without the Tasks capability gets `-32021` directly from the adapter.
 
 `bun test test/mcp-oauth.test.ts` checks both eras at the authenticated `/mcp` endpoint, including
-legacy negotiation and stateless batches, modern validation errors, and reopening an existing
-SQLite database with Effect opted in.
+legacy negotiation and stateless batches, modern validation errors, and watch creation, polling,
+results, cancellation, ownership, restart and token rotation, and expiry and pruning with Effect
+opted in.
 
 ## Native Nix packaging
 
