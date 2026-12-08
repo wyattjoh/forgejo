@@ -269,6 +269,18 @@ export function uncertainWrite(error: unknown): { transmitted: true } | undefine
 }
 
 /**
+ * Settles a planned effect as a known failure or a write that may have landed.
+ * @param effect The planned ledger effect.
+ * @param state The recorded certainty of the write.
+ * @returns The effect with that state, marked transmitted when unknown.
+ */
+export function settleEffect(effect: LedgerEffect, state: "failed" | "unknown"): LedgerEffect {
+  return state === "unknown"
+    ? { ...effect, state, details: { ...effect.details, transmitted: true } }
+    : { ...effect, state };
+}
+
+/**
  * Keeps future steps planned when the first write of a sequential plan fails.
  * @param error Failure from the first write, or an earlier untransmitted lookup.
  * @param effects Sequential plan; only the first effect could have started.
@@ -280,12 +292,7 @@ export function firstWriteFailure(error: unknown, effects: LedgerEffect[]): unkn
   const state = guardedWriteState(error);
   if (state === undefined) return error;
   return Object.assign(error, {
-    effects: [
-      state === "unknown"
-        ? { ...first, state, details: { ...first.details, transmitted: true } }
-        : { ...first, state },
-      ...later,
-    ],
+    effects: [settleEffect(first, state), ...later],
   });
 }
 

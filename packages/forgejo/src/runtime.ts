@@ -12,7 +12,7 @@ import {
   readIO,
 } from "./effect-read";
 import { abandonBody, type OutputStore } from "./adapters";
-import { guardedWriteState } from "./infrastructure";
+import { guardedWriteState, settleEffect } from "./infrastructure";
 import type { HostAccess } from "./host-session";
 import type { RepositoryGateway } from "./repository-gateway";
 import type { GitOperations } from "./git-operations";
@@ -251,12 +251,7 @@ export function wasTransmitted(error: unknown): boolean {
 function ledger(effects: Effect[], error: unknown): Effect[] {
   const state = guardedWriteState(error) ?? (wasTransmitted(error) ? "unknown" : undefined);
   if (state === undefined) return effects;
-  return effects.map((item) => {
-    if (item.state !== "planned") return item;
-    return state === "unknown"
-      ? { ...item, state, details: { ...item.details, transmitted: true } }
-      : { ...item, state };
-  });
+  return effects.map((item) => (item.state === "planned" ? settleEffect(item, state) : item));
 }
 /**
  * Reports the code and message a schema asked one of its own refusals to carry.

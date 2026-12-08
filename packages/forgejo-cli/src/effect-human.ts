@@ -81,10 +81,8 @@ export function makeEffectHuman(
       const key = spelling!.slice(2);
       const camel = key.replace(/-([a-z])/g, (_, char: string) => char.toUpperCase());
       if (metavar === undefined) {
-        flags[camel] = Flag.Boolean(key).pipe(
-          Flag.withoutNegation,
-          Flag.atLeast(0),
-          Flag.map((values) => (values.length > 0 ? true : undefined)),
+        flags[camel] = presenceFlag(Flag.Boolean(key)).pipe(
+          Flag.map((present) => present || undefined),
           Flag.withDescription(description ?? ""),
         );
       } else {
@@ -97,13 +95,7 @@ export function makeEffectHuman(
             ? flag.pipe(Flag.withOptionalValue(bareApproval), Flag.atLeast(0))
             : flag.pipe(
                 Flag.atLeast(0),
-                Flag.map((values) =>
-                  leaf.repeated.includes(spec)
-                    ? values.length
-                      ? values
-                      : undefined
-                    : values.at(-1),
-                ),
+                Flag.map((values) => lastOrAll(values, leaf.repeated.includes(spec))),
               );
       }
     }
@@ -159,17 +151,10 @@ export async function parseEffectHuman(
   const formatter = CliOutput.defaultFormatter({ colors: false });
   const helpFlag = {
     ...GlobalFlag.Help,
-    flag: GlobalFlag.Help.flag.pipe(
-      Flag.withoutNegation,
-      Flag.atLeast(0),
-      Flag.map((flags) => flags.length > 0),
-    ),
+    flag: presenceFlag(GlobalFlag.Help.flag),
   };
   const versionFlag = GlobalFlag.Action({
-    flag: Flag.Boolean("version").pipe(
-      Flag.withoutNegation,
-      Flag.atLeast(0),
-      Flag.map((flags) => flags.length > 0),
+    flag: presenceFlag(Flag.Boolean("version")).pipe(
       Flag.withAlias("V"),
       Flag.withDescription("Show the version and the commit it was built on"),
     ),
@@ -179,11 +164,9 @@ export async function parseEffectHuman(
   // but suppresses option parsing in that command. Effect needs the delimiter after the selector.
   const rootDelimited = argv[0] === "--";
   const familyDelimited = !rootDelimited && families.has(argv[0] ?? "") && argv[1] === "--";
-  const selected = rootDelimited
-    ? argv.slice(1)
-    : familyDelimited
-      ? [argv[0]!, ...argv.slice(2)]
-      : argv;
+  let selected = argv;
+  if (rootDelimited) selected = argv.slice(1);
+  else if (familyDelimited) selected = [argv[0]!, ...argv.slice(2)];
   const selectorLength =
     selectLeaf(selected, leaves)?.name.split(" ").length ??
     (families.has(selected[0] ?? "") ? 1 : 0);
@@ -192,8 +175,7 @@ export async function parseEffectHuman(
       ? [...selected.slice(0, selectorLength), "--", ...selected.slice(selectorLength)]
       : selected;
   // Commander recognizes the implicit `help [command]` alias, with a help-error exit code.
-  const helpIndex =
-    selected[0] === "help" ? 0 : families.has(selected[0] ?? "") && selected[1] === "help" ? 1 : -1;
+  const helpIndex = helpPosition(selected, families);
   const helpTarget =
     helpIndex < 0
       ? []
@@ -203,7 +185,8 @@ export async function parseEffectHuman(
     helpPath.length === 0 ||
     families.has(helpPath.join(" ")) ||
     leaves.some((leaf) => leaf.name === helpPath.join(" "));
-  const arguments_ = helpIndex < 0 ? operands : validHelpPath ? [...helpPath, "--help"] : helpPath;
+  let arguments_ = operands;
+  if (helpIndex >= 0) arguments_ = validHelpPath ? [...helpPath, "--help"] : helpPath;
   // Commander sees its root version option before leaf options and the synthetic help alias.
   // Attached values and operands after the delimiter are not version requests.
   const delimiter = argv.indexOf("--");
@@ -235,6 +218,31 @@ export async function parseEffectHuman(
   );
   if (result._tag === "Failure") return result.failure.message;
   return helpIndex >= 0 && !versionRequested ? "Help requested" : undefined;
+}
+
+/** Counts a boolean switch by presence, so a repeated or valueless spelling means true. */
+function presenceFlag(flag: Flag.Flag<boolean>): Flag.Flag<boolean> {
+  return flag.pipe(
+    Flag.withoutNegation,
+    Flag.atLeast(0),
+    Flag.map((values) => values.length > 0),
+  );
+}
+
+/** Keeps every value of a repeatable flag, or only the last of a single-value flag. */
+function lastOrAll(
+  values: readonly string[],
+  repeated: boolean,
+): string | readonly string[] | undefined {
+  if (!repeated) return values.at(-1);
+  return values.length ? values : undefined;
+}
+
+/** Finds the implicit `help` alias position, or -1 when the argv does not request it. */
+function helpPosition(selected: string[], families: Map<string, unknown>): number {
+  if (selected[0] === "help") return 0;
+  if (families.has(selected[0] ?? "") && selected[1] === "help") return 1;
+  return -1;
 }
 
 function selectLeaf(argv: string[], leaves: HumanLeaf[]): HumanLeaf | undefined {
