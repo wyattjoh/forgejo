@@ -8,6 +8,7 @@ import {
   type HostCredentialStore,
 } from "../packages/forgejo/src/host-session";
 import { guardWrites, request, type FetchAdapter } from "../packages/forgejo/src/infrastructure";
+import { createIssueCatalog } from "../packages/forgejo/src/issue-catalog";
 import { createIssuesGateway } from "../packages/forgejo/src/issue-gateway";
 import { createPullRequestCatalog } from "../packages/forgejo/src/pull-request-catalog";
 import { createPullRequestsGateway } from "../packages/forgejo/src/pull-request-gateway";
@@ -124,6 +125,37 @@ function pullResponse(merged: boolean): Response {
 const unreachable: FetchAdapter = async () => {
   throw new TypeError("connection refused");
 };
+
+test.each([
+  ["workflow run", 403, "auth.required", "failed"],
+  ["workflow run", 502, "actions.request_failed", "unknown"],
+  ["issue create", 403, "auth.required", "failed"],
+  ["issue create", 502, "issue.request_failed", "unknown"],
+] as const)("%s classifies HTTP %i once after approval", async (command, status, code, state) => {
+  const sends: string[] = [];
+  const fetchAdapter = guardWrites(async (input, init) => {
+    sends.push(`${init?.method} ${new URL(String(input)).pathname}`);
+    return Response.json({}, { status });
+  });
+  const isWorkflow = command === "workflow run";
+  const outcome = await approved(
+    command,
+    isWorkflow ? { workflow: "ci.yml", ref: "main" } : { title: "Fixture" },
+    isWorkflow ? createApiActionsCatalog() : createIssueCatalog(),
+    isWorkflow
+      ? actionsCapabilities(fetchAdapter)
+      : capabilities({ issues: createIssuesGateway(fetchAdapter) }),
+  );
+  expect(outcome.error?.code).toBe(code);
+  expect(outcome.effects[0]?.state).toBe(state);
+  expect(outcome.effects[0]?.details.transmitted).toBe(state === "unknown" ? true : undefined);
+  expect(outcome.next_steps).toEqual([]);
+  expect(sends).toEqual([
+    isWorkflow
+      ? "POST /api/v1/repos/octo/demo/actions/workflows/ci.yml/dispatches"
+      : "POST /api/v1/repos/octo/demo/issues",
+  ]);
+});
 
 test("a dispatch whose answer cannot be read is not reported as never attempted", async () => {
   // The run is queued the moment the Host takes the POST. Reporting `planned` here reads as

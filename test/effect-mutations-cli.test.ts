@@ -313,6 +313,50 @@ test("Agent pr review distinguishes the review action from the write grant", asy
   });
 }, 15_000);
 
+test.each([
+  ["workflow run", 403, "auth.required", "failed"],
+  ["workflow run", 502, "actions.request_failed", "unknown"],
+  ["issue create", 403, "auth.required", "failed"],
+  ["issue create", 502, "issue.request_failed", "unknown"],
+] as const)(
+  "Request %s classifies HTTP %i without sending twice",
+  async (command, status, code, state) => {
+    await withCli(Response.json({}, { status }), async ({ host, sends, run }) => {
+      const isWorkflow = command === "workflow run";
+      const action = isWorkflow ? "workflow.dispatch" : "issue.create";
+      const args = [...command.split(" "), "--input-output", "json"];
+      const body = JSON.stringify({
+        schema_version: 1,
+        request_id: "status",
+        input: {
+          host,
+          repo: repository,
+          ...(isWorkflow ? { workflow: "ci.yml", ref: "main" } : { title: "Fixture" }),
+        },
+      });
+      const grant = approval(await run(args, body), action);
+      approval(await run([...args, "--approve", "invalid"], body), action);
+      expect(sends).toEqual([]);
+      const result = outcome(await run([...args, "--approve", grant], body), 1);
+      expect(result).toMatchObject({
+        error: { code },
+        effects: [{ action, state }],
+        next_steps: [],
+      });
+      expect(result.effects[0]?.details.transmitted).toBe(state === "unknown" ? true : undefined);
+      expect(sends.map(({ method, path }) => [method, path])).toEqual([
+        [
+          "POST",
+          isWorkflow
+            ? `${repositoryPath}/actions/workflows/ci.yml/dispatches`
+            : `${repositoryPath}/issues`,
+        ],
+      ]);
+    });
+  },
+  15_000,
+);
+
 test("Request issue comment refuses stray inputs and reports a lost answer without replaying the POST", async () => {
   await withCli(null, async ({ host, sends, run }) => {
     const args = ["issue", "comment", "--input-output", "json"];

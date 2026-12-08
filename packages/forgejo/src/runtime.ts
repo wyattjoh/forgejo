@@ -10,6 +10,7 @@ import {
   readIO,
 } from "./effect-read";
 import { abandonBody, type OutputStore } from "./adapters";
+import { guardedWriteState } from "./infrastructure";
 import type { HostAccess } from "./host-session";
 import type { RepositoryGateway } from "./repository-gateway";
 import type { GitOperations } from "./git-operations";
@@ -242,21 +243,18 @@ export function wasTransmitted(error: unknown): boolean {
   );
 }
 /**
- * Reports the effects of a failed command, separating work that may have landed from work that
- * never started.
- *
- * `planned` is the pre-execution state, so a caller reconciling the ledger reads it as never
- * attempted and retries. That reading holds only while nothing has been sent. Once the request has
- * reached the Host, `unknown` is the honest state, the same one a scheduled merge already uses:
- * the Host may have done the work. `details.transmitted` says which of the two an `unknown` is.
+ * Reports whether a planned write was rejected, may have landed, or never started.
+ * Injected compatibility gateways may only supply the legacy transmission marker.
  */
-function ledger(effects: Effect[], transmitted: boolean): Effect[] {
-  if (!transmitted) return effects;
-  return effects.map((item) =>
-    item.state === "planned"
-      ? { ...item, state: "unknown" as const, details: { ...item.details, transmitted: true } }
-      : item,
-  );
+function ledger(effects: Effect[], error: unknown): Effect[] {
+  const state = guardedWriteState(error) ?? (wasTransmitted(error) ? "unknown" : undefined);
+  if (state === undefined) return effects;
+  return effects.map((item) => {
+    if (item.state !== "planned") return item;
+    return state === "unknown"
+      ? { ...item, state, details: { ...item.details, transmitted: true } }
+      : { ...item, state };
+  });
 }
 /**
  * Reports the code and message a schema asked one of its own refusals to carry.
@@ -314,9 +312,7 @@ function failureFromError(
       : {},
     // A handler that reports its own effects has already said what happened, so only the plan's
     // own effects are reinterpreted here.
-    Array.isArray(typed.effects)
-      ? (typed.effects as Effect[])
-      : ledger(effects, wasTransmitted(error)),
+    Array.isArray(typed.effects) ? (typed.effects as Effect[]) : ledger(effects, error),
   );
   return {
     ...outcome,

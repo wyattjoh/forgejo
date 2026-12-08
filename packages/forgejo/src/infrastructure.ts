@@ -53,7 +53,7 @@ export type StreamResult =
 /** Minimal fetch seam for deterministic transport tests. */
 export type FetchAdapter = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 const guardedAdapters = new WeakSet<FetchAdapter>();
-const guardedFailures = new WeakMap<object, boolean>();
+const guardedFailures = new WeakMap<object, "failed" | "unknown">();
 
 class WriteInterrupted extends Error {
   constructor(readonly reason: unknown) {
@@ -192,7 +192,7 @@ export function markWriteFailure<E>(
     typeof error === "object" &&
     error !== null
   )
-    guardedFailures.set(error, uncertain);
+    guardedFailures.set(error, uncertain ? "unknown" : "failed");
   return markTransmitted(error, init, reached);
 }
 
@@ -239,13 +239,22 @@ export function transferFailure(
 }
 
 /**
+ * Returns the recorded certainty of a guarded write, if it attempted to send.
+ * @param error Gateway failure.
+ * @returns "failed" for definitive rejection, "unknown" for a write that may have landed,
+ * or undefined when no guarded transport classification was recorded.
+ */
+export function guardedWriteState(error: unknown): "failed" | "unknown" | undefined {
+  if (typeof error === "object" && error !== null) return guardedFailures.get(error);
+}
+
+/**
  * Reports when a guarded write may have landed but its answer cannot establish the result.
  * @param error A gateway failure.
  * @returns Ledger details for an unknown write, or undefined for a known failure.
  */
 export function uncertainWrite(error: unknown): { transmitted: true } | undefined {
-  if (typeof error === "object" && error !== null && guardedFailures.get(error))
-    return { transmitted: true };
+  if (guardedWriteState(error) === "unknown") return { transmitted: true };
 }
 
 /**
@@ -257,13 +266,13 @@ export function uncertainWrite(error: unknown): { transmitted: true } | undefine
 export function firstWriteFailure(error: unknown, effects: LedgerEffect[]): unknown {
   const [first, ...later] = effects;
   if (!first || later.length === 0 || typeof error !== "object" || error === null) return error;
-  const uncertain = guardedFailures.get(error);
-  if (uncertain === undefined) return error;
+  const state = guardedWriteState(error);
+  if (state === undefined) return error;
   return Object.assign(error, {
     effects: [
-      uncertain
-        ? { ...first, state: "unknown", details: { ...first.details, transmitted: true } }
-        : { ...first, state: "failed" },
+      state === "unknown"
+        ? { ...first, state, details: { ...first.details, transmitted: true } }
+        : { ...first, state },
       ...later,
     ],
   });

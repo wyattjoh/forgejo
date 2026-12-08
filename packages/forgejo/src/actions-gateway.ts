@@ -1,12 +1,14 @@
 import { abandonBody } from "./adapters";
 import {
   decodeJsonBody,
-  markTransmitted,
+  gatewayResponseFailure,
+  markWriteFailure,
   readAnswer,
   request,
   requestStream,
   responseTooLarge,
   transferFailure,
+  uncertainWriteResponse,
   type FetchAdapter,
 } from "./infrastructure";
 
@@ -229,7 +231,7 @@ export function createActionsGateway(fetchAdapter: FetchAdapter): ActionsGateway
       const dispatched = await json(fetchAdapter, host, token, path, init);
       return dispatched === undefined
         ? undefined
-        : readAnswer(init, () => run(host, owner, repo, dispatched));
+        : readAnswer(init, () => run(host, owner, repo, dispatched), fetchAdapter);
     },
     rerunCapability: async (host, token) => {
       try {
@@ -257,10 +259,14 @@ export function createActionsGateway(fetchAdapter: FetchAdapter): ActionsGateway
           : `${runs(owner, repo)}/${id}/jobs/${jobId}/rerun`;
       const init = { method: "POST" };
       const value = await jsonObject(fetchAdapter, host, token, path, init);
-      return readAnswer(init, () => ({
-        run: run(host, owner, repo, value.run),
-        jobs: jobList(value.jobs),
-      }));
+      return readAnswer(
+        init,
+        () => ({
+          run: run(host, owner, repo, value.run),
+          jobs: jobList(value.jobs),
+        }),
+        fetchAdapter,
+      );
     },
   };
 }
@@ -300,13 +306,11 @@ async function json(
   init: RequestInit,
 ): Promise<unknown> {
   const response = await call(fetchAdapter, host, token, path, init);
-  try {
-    return decodeJsonBody(response.body, "actions.invalid_response");
-  } catch (error) {
-    // The Host answered, so a body this client cannot read says nothing about whether the request
-    // took effect.
-    throw markTransmitted(error, init);
-  }
+  return readAnswer(
+    init,
+    () => decodeJsonBody(response.body, "actions.invalid_response"),
+    fetchAdapter,
+  );
 }
 /**
  * Decodes one response whose contract requires an object body.
@@ -322,7 +326,8 @@ async function jsonObject(
   init: RequestInit,
 ): Promise<Record<string, unknown>> {
   const value = await json(fetchAdapter, host, token, path, init);
-  if (value === undefined) throw markTransmitted(new Error("actions.invalid_response"), init);
+  if (value === undefined)
+    throw markWriteFailure(new Error("actions.invalid_response"), fetchAdapter, init, true);
   return record(value);
 }
 /**
@@ -339,7 +344,8 @@ async function jsonArray(
   init: RequestInit,
 ): Promise<unknown[]> {
   const value = await json(fetchAdapter, host, token, path, init);
-  if (!Array.isArray(value)) throw markTransmitted(new Error("actions.invalid_response"), init);
+  if (!Array.isArray(value))
+    throw markWriteFailure(new Error("actions.invalid_response"), fetchAdapter, init, true);
   return value;
 }
 async function empty(
@@ -375,10 +381,9 @@ async function stream(
     },
   };
   const result = await requestStream(fetchAdapter, `${host}/api/v1${path}`, init);
-  if (result.kind !== "stream")
-    throw markTransmitted(new Error(`actions.${result.kind}`), init, result.transmitted);
+  if (result.kind !== "stream") throw transferFailure("actions", result, fetchAdapter, init);
   try {
-    assertAnswered(result.status, init);
+    assertAnswered(result.status, init, fetchAdapter);
   } catch (error) {
     // The classified status is what the caller needs, so dropping the error page's body must not
     // be able to replace it with whatever cancelling failed with.
@@ -399,22 +404,25 @@ async function call(
     headers: { Authorization: `token ${token}`, Accept: "application/json", ...init.headers },
   });
   if (result.kind === "too_large")
-    throw markTransmitted(responseTooLarge("actions", result), init, result.transmitted);
+    throw markWriteFailure(
+      responseTooLarge("actions", result),
+      fetchAdapter,
+      init,
+      uncertainWriteResponse(result.status, true),
+      result.transmitted,
+    );
   if (result.kind !== "response") throw transferFailure("actions", result, fetchAdapter, init);
-  assertAnswered(result.response.status, init);
+  assertAnswered(result.response.status, init, fetchAdapter);
   return result.response;
 }
-/**
- * Throws the failure a response status reports, and returns when the Host answered normally.
- *
- * The Host answered, so every failure it raises is transmitted by definition and marks itself
- * accordingly: a mutation behind an unhappy status may still have landed.
- */
-function assertAnswered(status: number, init: RequestInit): void {
-  if (status === 401 || status === 403) throw markTransmitted(new Error("auth.required"), init);
-  if (status === 404) throw markTransmitted(new Error("actions.not_found"), init);
+function assertAnswered(status: number, init: RequestInit, fetchAdapter: FetchAdapter): void {
   if (status < 200 || status >= 300)
-    throw markTransmitted(new Error("actions.request_failed"), init);
+    throw gatewayResponseFailure(
+      status,
+      fetchAdapter,
+      init,
+      (notFound) => new Error(notFound ? "actions.not_found" : "actions.request_failed"),
+    );
 }
 function jsonRequest(method: string, body: unknown): RequestInit {
   return { method, body: JSON.stringify(body), headers: { "Content-Type": "application/json" } };

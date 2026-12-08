@@ -1888,6 +1888,64 @@ test("the authenticated Effect workflow tool shares approvals and scope across m
   }
 });
 
+test.each([
+  ["workflow_run", 403, "auth.required", "failed"],
+  ["workflow_run", 502, "actions.request_failed", "unknown"],
+  ["issue_create", 403, "auth.required", "failed"],
+  ["issue_create", 502, "issue.request_failed", "unknown"],
+] as const)(
+  "authenticated %s classifies HTTP %i without a fallback send",
+  async (name, upstreamStatus, code, state) => {
+    const sends: string[] = [];
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        sends.push(`${request.method} ${new URL(request.url).pathname}`);
+        await request.text();
+        return Response.json({}, { status: upstreamStatus });
+      },
+    });
+    try {
+      const origin = `http://127.0.0.1:${upstream.port}`;
+      const f = fixture({}, ":memory:", { issues: origin, workflow: origin });
+      const writer = await mint();
+      const isWorkflow = name === "workflow_run";
+      const args = {
+        repo: "alice/demo",
+        ...(isWorkflow ? { workflow: "ci.yml", ref: "main" } : { title: "Fixture" }),
+      };
+      const call = (token: string, extra = {}) =>
+        f.modern(token, "tools/call", { name, arguments: { ...args, ...extra } });
+      expect((await call(await mint({ scope: "forgejo:read" }))).status).toBe(403);
+      const plan = (await call(writer)).body.result.structuredContent;
+      expect(plan.error?.code).toBe("approval.required");
+      expect(
+        (await call(writer, { _approval: "invalid" })).body.result.structuredContent.error.code,
+      ).toBe("approval.required");
+      expect(sends).toEqual([]);
+      const response = await call(writer, plan.error.details.approve);
+      expect(response.status).toBe(200);
+      const result = response.body.result;
+      expect(result).toMatchObject({
+        isError: true,
+        structuredContent: { error: { code }, effects: [{ state }], next_steps: [] },
+      });
+      expect(result.structuredContent.effects[0]?.details.transmitted).toBe(
+        state === "unknown" ? true : undefined,
+      );
+      expect(f.sdkServers()).toBe(0);
+      expect(sends).toEqual([
+        isWorkflow
+          ? "POST /api/v1/repos/alice/demo/actions/workflows/ci.yml/dispatches"
+          : "POST /api/v1/repos/alice/demo/issues",
+      ]);
+    } finally {
+      upstream.stop(true);
+    }
+  },
+);
+
 test("CORS preflight allows the 2026-07-28 routing headers", async () => {
   const f = fixture();
   const preflight = await f.app(
