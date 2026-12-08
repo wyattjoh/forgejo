@@ -1761,6 +1761,7 @@ test.each(taskModes)("watch_pr returns a pollable durable task (%s)", async (_la
   const task = created.body.result;
   expect(task).toMatchObject({
     resultType: "task",
+    content: [],
     status: "working",
     ttlMs: 90 * 60_000,
     pollIntervalMs: 10_000,

@@ -314,8 +314,7 @@ export function createWatchTasks(
   const watch = async (args: Record<string, unknown>, negotiated: boolean) => {
     if (!negotiated) throw tasksRequired();
     const parsed = watchPrSchema.safeParse(args);
-    if (!parsed.success)
-      return { content: [{ type: "text", text: "Invalid tool arguments" }], isError: true };
+    if (!parsed.success) return toolFailure("Invalid tool arguments");
     try {
       const now = Date.now(),
         deadline = now + parsed.data.timeoutMinutes * minute;
@@ -385,11 +384,7 @@ export function createMcpServer(
   if (watches) registerTaskHandlers(server, watches);
   server.setRequestHandler("tools/call", async (request, ctx) => {
     if (watches && request.params.name === watchPrName) {
-      // The SDK passes a handler's non-complete resultType through on tools/call.
-      return (await watches.watch(
-        request.params.arguments ?? {},
-        declaresTasks(ctx),
-      )) as unknown as CallToolResult;
+      return watches.watch(request.params.arguments ?? {}, declaresTasks(ctx));
     }
     const entry = tools.find(({ tool }) => tool.name === request.params.name);
     if (legacyTools && !entry?.command?.mutation)

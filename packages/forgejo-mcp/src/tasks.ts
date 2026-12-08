@@ -79,9 +79,9 @@ export function tasksRequired(): MissingRequiredClientCapabilityError {
     "This request requires the io.modelcontextprotocol/tasks extension",
   );
 }
-/** The CreateTaskResult a tools/call answers with instead of a CallToolResult. */
+/** The CreateTaskResult for tools/call; existing clients receive empty tool content. */
 export function createTaskResult(task: TaskRecord) {
-  return { resultType: "task", ...taskFields(task) };
+  return { resultType: "task", content: [], ...taskFields(task) };
 }
 
 /** Shared request validation for Tasks methods that take an existing task ID. */
