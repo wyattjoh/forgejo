@@ -88,6 +88,7 @@ bun run typecheck
 bun run lint
 bun run format:check
 bun run check:generated
+bun run check:nix
 bun run check:paired-skill
 bun run check:completions
 bun run build:release
@@ -96,8 +97,18 @@ bun run build:mcp
 
 Run `bunx lefthook install` once after `bun install` to check formatting and lint on staged files before each commit.
 
-Tests cover the CLI behavior and the OAuth/MCP HTTP flow with fake Clerk and Forgejo transports.
-A live deployment requires the linked Clerk accounts, Forgejo exchange application, and policy
-described above.
+### Compatibility checks
+
+The test suite uses fake Clerk and Forgejo upstreams. A live deployment still requires the linked
+Clerk accounts, Forgejo exchange application, and policy described above.
+
+| Surface                                         | Compatibility checked                                                                                                                                                                                                                                                                                                       |
+| ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Human CLI                                       | The [executable tests](test/main.test.ts) cover Effect help, version, flags, positionals, input materialization, and exit codes.                                                                                                                                                                                            |
+| Agent and Request CLI                           | The [executable tests](test/main.test.ts) and [runtime tests](test/runtime.test.ts) cover strict argv and request validation, one JSON outcome on stdout, correlation IDs, and exit codes.                                                                                                                                  |
+| Bash, Zsh, and Fish completions                 | The [completion tests](test/completions.test.ts) compare shipped scripts with generated output, check syntax for installed shells, and exercise Bash and Fish suggestions.                                                                                                                                                  |
+| Public Promise and Zod APIs                     | The [public API tests](test/public-api.test.ts) cover Promise execution and existing Zod validation, defaults, and error details.                                                                                                                                                                                           |
+| Modern and legacy MCP HTTP, OAuth, SQLite Tasks | The [HTTP tests](test/mcp-oauth.test.ts) cover both protocol versions, token exchange and scope step-up, read-only policy, and Task negotiation, ownership, restart, expiry, and cancellation. See [MCP protocol compatibility](docs/mcp-deployment.md#mcp-protocol-compatibility) for the retained SDK and Tasks adapters. |
+| Approval, dry-run, and uncertain writes         | The [CLI](test/effect-mutations-cli.test.ts), [Promise client](test/effect-workflow-dispatch.test.ts), and [HTTP](test/mcp-oauth.test.ts) tests cover plan-bound approval, no write on dry-run, and an `unknown` outcome without retry when a write may have reached Forgejo.                                               |
 
 Releases are cut by release-please from Conventional Commits; see [Releasing](docs/releasing.md).
