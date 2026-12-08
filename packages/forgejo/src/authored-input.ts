@@ -42,9 +42,11 @@ function project<F extends FieldMap>(fields: F): ZodShape<F> {
 }
 
 function struct<F extends FieldMap>(fields: F) {
-  const schema = Schema.Struct(
-    Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, field.schema])),
-  );
+  const entries = Object.entries(fields);
+  // Effect's Struct({}) means any non-nullish value, not a strict empty object.
+  const schema = entries.length
+    ? Schema.Struct(Object.fromEntries(entries.map(([key, field]) => [key, field.schema])))
+    : Schema.Record(Schema.String, Schema.Never);
   return view(schema, z.strictObject(project(fields)));
 }
 
