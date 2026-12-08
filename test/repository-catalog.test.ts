@@ -367,6 +367,75 @@ test.each([
   },
 );
 
+test.each(["fetch failure", "cancelled fetch", "switch failure"] as const)(
+  "Git checkout preserves the process order and diagnostics on %s",
+  async (scenario) => {
+    const calls: string[][] = [];
+    let cancelled = false;
+    const operations = createGitOperations(
+      {
+        run: async (argv, options) => {
+          calls.push(argv);
+          expect(options).toEqual({
+            cwd: "/work",
+            timeout_ms: 30_000,
+            stdin: undefined,
+            environment: { GIT_TERMINAL_PROMPT: "0" },
+          });
+          if (argv[1] === "fetch") {
+            cancelled = scenario === "cancelled fetch";
+            return {
+              exit_code: scenario === "fetch failure" ? 1 : 0,
+              stdout: "fetched",
+              stderr: "",
+            };
+          }
+          return { exit_code: 1, stdout: "", stderr: "switch failed" };
+        },
+      },
+      {
+        read: async () => new Uint8Array(),
+        write: async () => {},
+        directoryStatus: async () => "empty",
+        list: undefined,
+      },
+      () => cancelled,
+    );
+    const checkout = operations.checkoutPull("/work", "origin", 7, "pr-7", true);
+    if (scenario === "cancelled fetch") {
+      await expect(checkout).rejects.toThrow("command.cancelled");
+    } else {
+      expect(await checkout).toEqual({
+        ok: false,
+        diagnostics: [
+          {
+            source: "git fetch --force origin pull/7/head:pr-7",
+            stream: "stdout",
+            content: "fetched",
+            original_bytes: 7,
+            truncated: false,
+          },
+          ...(scenario === "switch failure"
+            ? [
+                {
+                  source: "git switch --force pr-7",
+                  stream: "stderr" as const,
+                  content: "switch failed",
+                  original_bytes: 13,
+                  truncated: false,
+                },
+              ]
+            : []),
+        ],
+      });
+    }
+    expect(calls).toEqual([
+      ["git", "fetch", "--force", "origin", "pull/7/head:pr-7"],
+      ...(scenario === "switch failure" ? [["git", "switch", "--force", "pr-7"]] : []),
+    ]);
+  },
+);
+
 function git(): GitOperations {
   return createGitOperations(
     {

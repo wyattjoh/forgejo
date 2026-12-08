@@ -1333,7 +1333,7 @@ const unclassifiedMessageReads = [
   'actions-gateway.ts: if (error instanceof Error && error.message === "actions.not_found") return undefined;',
   'api-actions-catalog.ts: if (error instanceof Error && error.message === "api.operation_not_advertised") throw error;',
   "cli.ts: return invalid(commandName(argv), error.message);",
-  'host-contract-cache.ts: if (error instanceof Error && error.message.startsWith("cache.")) throw error;',
+  'host-contract-cache.ts: if (error instanceof Error && error.message.startsWith("cache.")) return Effect.fail(error);',
 ];
 /**
  * Collects every read of a caught failure's message across src/, as `file: statement`.
@@ -1392,9 +1392,9 @@ test("every caught failure is bound as `error`, which is the name the read scan 
       names.add(bound);
     }
   }
-  // A floor below the remaining Promise boundaries (15) now that catalog recovery uses Effects.
-  // Keep it high enough that a scan that stops matching cannot report an empty set of names.
-  expect(bindings).toBeGreaterThan(10);
+  // The remaining adapter catches and Effect recoveries use this same binding. Keep a floor
+  // below the current count (9) so a scan that stops matching cannot pass vacuously.
+  expect(bindings).toBeGreaterThan(5);
   expect([...names]).toEqual(["error"]);
 });
 

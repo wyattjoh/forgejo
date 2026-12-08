@@ -100,6 +100,66 @@ test("a failed profile write restores the preceding credential", async () => {
   expect(await credentialStore.get("dev.wyattjoh.forgejo-cli.token", account, true)).toBe(previous);
 });
 
+test("login rolls back credentials and cache in order without configuring Git", async () => {
+  const calls: string[] = [];
+  const diskFailure = new Error("disk full");
+  const previous = {
+    url: account,
+    swagger: '{"paths":{}}',
+    cache: {
+      fingerprint: "old",
+      compatible: true,
+      quarantined: false,
+      missing_operations: [],
+      observed_at: "2025-01-01T00:00:00.000Z",
+    },
+  };
+  const target = new HostSession(
+    {
+      load: async () => emptyHostConfig(),
+      save: async () => {
+        calls.push("profile save");
+        throw diskFailure;
+      },
+    },
+    {
+      get: async () => "old",
+      put: async (_service, _account, token, noUi) => {
+        expect(noUi).toBe(true);
+        calls.push(`credential save ${token}`);
+      },
+      remove: async () => {
+        throw new Error("unexpected remove");
+      },
+    },
+    inspector,
+    [],
+    () => new Date("2025-01-01T00:00:00.000Z"),
+    {
+      load: async () => previous,
+      save: async (entry) => {
+        calls.push(entry === previous ? "cache restore" : "cache save");
+      },
+      remove: async () => {
+        throw new Error("unexpected remove");
+      },
+    },
+    {
+      configure: async () => {
+        calls.push("configure");
+      },
+    },
+  );
+  await expect(target.login(account, "new", true)).rejects.toBe(diskFailure);
+  expect(calls).toEqual([
+    "cache save",
+    "credential save new",
+    "profile save",
+    "credential save old",
+    "cache restore",
+  ]);
+});
+
 test("auth catalog keeps login tokens out of dry-run effects", async () => {
   const target = session();
   const outcome = await execute(

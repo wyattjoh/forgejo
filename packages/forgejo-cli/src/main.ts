@@ -12,6 +12,8 @@ import {
 } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
+import { Effect } from "effect";
+import { readIO } from "@wyattjoh/forgejo/internal/effect-read";
 import { createFileOutputFileSystem, createOutputStore } from "@wyattjoh/forgejo/internal/adapters";
 import { run } from "./cli";
 import { composeCapabilities } from "./composition";
@@ -37,21 +39,26 @@ async function readProcessOutput(stream: ReadableStream<Uint8Array>, signal: Abo
   return chunks.join("") + decoder.decode();
 }
 
+const directoryStatus = Effect.fnUntraced(
+  function* (path: string): Effect.fn.Return<"missing" | "empty" | "nonempty", unknown> {
+    const info = yield* readIO(() => stat(path));
+    if (!info.isDirectory()) return "nonempty";
+    const entries = yield* readIO(() => readdir(path));
+    return entries.length === 0 ? "empty" : "nonempty";
+  },
+  Effect.catch((error) =>
+    (error as { code?: string }).code === "ENOENT"
+      ? Effect.succeed("missing" as const)
+      : Effect.fail(error),
+  ),
+);
+
 const capabilities = composeCapabilities({
   fetch,
   filesystem: {
     read: async (path) => new Uint8Array(await readFile(path)),
     write: writeFile,
-    directoryStatus: async (path) => {
-      try {
-        const info = await stat(path);
-        if (!info.isDirectory()) return "nonempty";
-        return (await readdir(path)).length === 0 ? "empty" : "nonempty";
-      } catch (error) {
-        if ((error as { code?: string }).code === "ENOENT") return "missing";
-        throw error;
-      }
-    },
+    directoryStatus: (path) => Effect.runPromise(directoryStatus(path)),
     list: readdir,
   },
   process: {

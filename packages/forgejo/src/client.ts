@@ -1,12 +1,11 @@
 import { Effect } from "effect";
 import { createCommandCatalog } from "./catalog";
-import { readIO } from "./effect-read";
 import { createActionsGateway } from "./actions-gateway";
 import { createRepositoryGateway } from "./repository-gateway";
 import { createIssuesGateway } from "./issue-gateway";
 import { createPullRequestsGateway } from "./pull-request-gateway";
 import { createRawApiGateway } from "./raw-api-gateway";
-import { createHttpHostInspector } from "./host-inspector";
+import { inspectHost } from "./host-inspector";
 import {
   normalizeDeploymentUrl,
   selectHost,
@@ -41,9 +40,7 @@ const connect = Effect.fn("connectForgejo")(function* (options: ForgejoClientOpt
         AbortSignal.timeout(30_000),
       ]),
     });
-  const inspection = yield* readIO(() =>
-    createHttpHostInspector(fetchAdapter).inspect(host, options.token),
-  );
+  const inspection = yield* inspectHost(fetchAdapter, host, options.token);
   const now = () => new Date();
   const contract = validateAdvertisedContract(inspection.swagger, [...selectedOperations], now());
   if (!contract.compatible) return yield* Effect.fail(new Error("host.contract_incompatible"));

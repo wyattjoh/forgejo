@@ -5,7 +5,7 @@ import {
   createAuthCatalog,
   createSmokeCatalog,
   decodeRequest,
-  execute,
+  executeCommand,
   recoverRequestId,
   serializeOutcome,
   type CapabilitySet,
@@ -17,6 +17,8 @@ import { schemaVersion } from "@wyattjoh/forgejo/internal/runtime";
 import { buildStamp, cliVersion, versionLine } from "./version";
 import type { HumanInterface } from "./human-interface";
 import { parseEffectHuman, type HumanLeaf } from "./effect-human";
+import { Effect } from "effect";
+import { commandIO } from "@wyattjoh/forgejo/internal/effect-read";
 
 /** Dependencies injected at the Human and Request CLI boundary. */
 export type CliDependencies = {
@@ -175,6 +177,16 @@ export async function run(
   stderr: (text: string) => void,
   dependencies: CliDependencies = smokeDependencies(),
 ): Promise<number> {
+  return Effect.runPromise(runCli(argv, stdin, stdout, stderr, dependencies));
+}
+
+const runCli = Effect.fn("forgejo.cli.run")(function* (
+  argv: string[],
+  stdin: string,
+  stdout: (text: string) => void,
+  stderr: (text: string) => void,
+  dependencies: CliDependencies,
+) {
   const requestMode = argv.includes("--input-output") && argv.includes("json");
   const agentMode = argv.includes("--agent");
   const typedMode = requestMode || agentMode;
@@ -195,7 +207,7 @@ export async function run(
     ? decodeRequestArgv(argv, stdin)
     : agentMode && (argv.includes("--help") || argv.includes("-h"))
       ? invalid(commandName(argv), "Help cannot be combined with --agent")
-      : await decodeHuman(
+      : yield* decodeHuman(
           argv,
           stdin,
           stdout,
@@ -208,36 +220,45 @@ export async function run(
   let outcome =
     "status" in decoded
       ? decoded
-      : await execute(decoded, dependencies.catalog, dependencies.capabilities);
+      : yield* executeCommand(decoded, dependencies.catalog, dependencies.capabilities);
   if (!typedMode && !("status" in decoded) && outcome.error?.code === "host.required") {
-    const profiles = await dependencies.capabilities.host?.profiles();
+    const host = dependencies.capabilities.host;
+    const profiles = host ? yield* commandIO(() => host.profiles()) : undefined;
+    const human = dependencies.human;
     const selectedHost =
       profiles?.length === 1
         ? profiles[0]!.url
-        : profiles && profiles.length > 1 && dependencies.human?.isInteractive
-          ? await dependencies.human.select(
-              "Select a Forgejo Host",
-              profiles.map((profile) => profile.url),
+        : profiles && profiles.length > 1 && human?.isInteractive
+          ? yield* commandIO(() =>
+              human.select(
+                "Select a Forgejo Host",
+                profiles.map((profile) => profile.url),
+              ),
             )
           : undefined;
     if (selectedHost) {
       decoded.input.host = selectedHost;
-      outcome = await execute(decoded, dependencies.catalog, dependencies.capabilities);
-    } else if (profiles && profiles.length > 1 && dependencies.human?.isInteractive) {
+      outcome = yield* executeCommand(decoded, dependencies.catalog, dependencies.capabilities);
+    } else if (profiles && profiles.length > 1 && human?.isInteractive) {
       outcome = cancelled(decoded.command);
     }
   }
+  const human = dependencies.human;
   if (
     !typedMode &&
     !("status" in decoded) &&
     outcome.error?.code === "approval.required" &&
-    dependencies.human?.isInteractive
+    human?.isInteractive
   ) {
-    const approved = await dependencies.human.confirm(approvalMessage(outcome));
+    const approved = yield* commandIO(() => human.confirm(approvalMessage(outcome)));
     if (approved === true) {
       const approval = approvalFrom(outcome);
       outcome = approval
-        ? await execute({ ...decoded, approval }, dependencies.catalog, dependencies.capabilities)
+        ? yield* executeCommand(
+            { ...decoded, approval },
+            dependencies.catalog,
+            dependencies.capabilities,
+          )
         : outcome;
     } else outcome = cancelled(decoded.command);
   }
@@ -248,7 +269,7 @@ export async function run(
   else if (outcome.status === "success") stdout(`${JSON.stringify(outcome.result)}\n`);
   else stderr(`${outcome.error?.code}: ${outcome.error?.message}\n`);
   return outcome.status === "success" ? 0 : invalidExit(outcome);
-}
+});
 
 /**
  * Reads the four things Request mode takes from argv, and refuses every token beyond them.
@@ -349,7 +370,7 @@ function reportedInvalid(command: string, message: string): CommandOutcome {
   return outcome;
 }
 
-async function decodeHuman(
+const decodeHuman = Effect.fnUntraced(function* (
   argv: string[],
   stdin: string,
   stdout: (text: string) => void,
@@ -357,12 +378,12 @@ async function decodeHuman(
   human: HumanInterface | undefined,
   catalog: CommandDefinition[],
   agentMode: boolean,
-): Promise<Invocation | CommandOutcome | undefined> {
+): Effect.fn.Return<Invocation | CommandOutcome | undefined, unknown> {
   const parsed = agentMode
-    ? await decodeAgent(argv, catalog)
-    : await decodeEffectHuman(argv, stdout, stderr, catalog);
+    ? yield* commandIO(() => decodeAgent(argv, catalog))
+    : yield* commandIO(() => decodeEffectHuman(argv, stdout, stderr, catalog));
   if (!parsed || "status" in parsed) return parsed;
-  const input = await materializeInput(parsed.input, stdin, parsed.command, agentMode);
+  const input = yield* materializeInput(parsed.input, stdin, parsed.command, agentMode);
   if ("schema_version" in input) return input as CommandOutcome;
   if (parsed.command === "auth login" && input.token === undefined) {
     if (agentMode || !human?.isInteractive)
@@ -370,7 +391,7 @@ async function decodeHuman(
         parsed.command,
         "Token is required; use an interactive terminal or --token-stdin",
       );
-    const token = await human.password("Forgejo personal access token");
+    const token = yield* commandIO(() => human.password("Forgejo personal access token"));
     if (token === undefined) return cancelled(parsed.command);
     input.token = token;
   }
@@ -382,7 +403,7 @@ async function decodeHuman(
     dryRun: parsed.dryRun,
     mode: agentMode ? "request" : "human",
   };
-}
+});
 
 async function decodeEffectHuman(
   argv: string[],
@@ -659,12 +680,12 @@ function assignPositionals(
     input.run = parseRunSelector(name, positionals[0] ?? "", input, agentMode);
 }
 
-async function materializeInput(
+const materializeInput = Effect.fnUntraced(function* (
   input: Record<string, unknown>,
   stdin: string,
   command: string,
   agentMode = false,
-): Promise<Record<string, unknown> | CommandOutcome> {
+): Effect.fn.Return<Record<string, unknown> | CommandOutcome> {
   if (input.token_stdin === true) {
     input.token = stdin.trimEnd();
     delete input.token_stdin;
@@ -672,21 +693,20 @@ async function materializeInput(
   if (input.body !== undefined && input.body_file !== undefined)
     return invalid(command, "--body and --body-file are mutually exclusive");
   if (typeof input.body_file === "string") {
-    try {
-      input.body = await readFile(input.body_file, "utf8");
-    } catch {
-      return invalid(command, "Could not read --body-file");
-    }
+    const path = input.body_file;
+    const body = yield* Effect.result(commandIO(() => readFile(path, "utf8")));
+    if (body._tag === "Failure") return invalid(command, "Could not read --body-file");
+    input.body = body.success;
     delete input.body_file;
   }
   if (typeof input.input === "string") {
     if (input.input === "-") input.input = stdin;
-    else
-      try {
-        input.input = new Uint8Array(await readFile(input.input));
-      } catch {
-        return invalid("api", "Could not read --input");
-      }
+    else {
+      const path = input.input;
+      const body = yield* Effect.result(commandIO(() => readFile(path)));
+      if (body._tag === "Failure") return invalid("api", "Could not read --input");
+      input.input = new Uint8Array(body.success);
+    }
   }
   const job = foldJobSelector(input, command);
   if (job) return job;
@@ -695,7 +715,7 @@ async function materializeInput(
   if (agentMode && input.run && typeof input.run === "object" && "schema_version" in input.run)
     return input.run as CommandOutcome;
   return input;
-}
+});
 
 /**
  * Folds `--clear-labels` into the empty label set Request mode sends to clear every label.

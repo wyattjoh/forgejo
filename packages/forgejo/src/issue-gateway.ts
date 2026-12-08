@@ -1,3 +1,5 @@
+import { Effect } from "effect";
+import { commandIO } from "./effect-read";
 import {
   decodeJsonBody,
   markTransmitted,
@@ -129,6 +131,90 @@ export type IssuesGateway = {
  * @returns The selected issue REST operations.
  */
 export function createIssuesGateway(fetchAdapter: FetchAdapter): IssuesGateway {
+  const writeIssue = Effect.fn("issue.write")(function* (
+    host: string,
+    token: string,
+    owner: string,
+    repo: string,
+    path: string,
+    method: string,
+    input: IssueInput,
+  ) {
+    const milestone = yield* resolveMilestoneEffect(
+      fetchAdapter,
+      host,
+      token,
+      owner,
+      repo,
+      input.milestone,
+    );
+    return yield* commandIO(() =>
+      callNormalized(
+        fetchAdapter,
+        host,
+        token,
+        path,
+        json(method, issueBody(input, milestone)),
+        "issue",
+        (value) => normalizeIssue(host, owner, repo, value),
+      ),
+    );
+  });
+  const replaceLabels = Effect.fn("issue.replaceLabels")(function* (
+    host: string,
+    token: string,
+    owner: string,
+    repo: string,
+    index: number,
+    labels: string[],
+  ) {
+    // The contract's dedicated clear operation needs no label lookup, and states the intent
+    // rather than relying on how the Host reads an empty replacement set.
+    if (labels.length === 0) {
+      yield* commandIO(() =>
+        call<void>(
+          fetchAdapter,
+          host,
+          token,
+          `${issuePath(owner, repo, index)}/labels`,
+          { method: "DELETE" },
+          "issue",
+        ),
+      );
+      return;
+    }
+    const available = yield* commandIO(() =>
+      callArray(
+        fetchAdapter,
+        host,
+        token,
+        `${repoPath(owner, repo)}/labels?limit=100`,
+        { method: "GET" },
+        "issue",
+      ),
+    );
+    const ids = yield* Effect.try({
+      try: () =>
+        labels.map((label) => {
+          const match = available.find((item) => record(item).name === label);
+          const id = record(match).id;
+          if (typeof id !== "number")
+            throw typed("issue.label_not_found", "Requested label was not found", { label });
+          return id;
+        }),
+      catch: (error) => error,
+    });
+    yield* commandIO(() =>
+      call<void>(
+        fetchAdapter,
+        host,
+        token,
+        `${issuePath(owner, repo, index)}/labels`,
+        json("PUT", JSON.stringify({ labels: ids })),
+        "issue",
+      ),
+    );
+  });
   return {
     list: async (host, token, owner, repo, input) => {
       const query = new URLSearchParams({
@@ -168,25 +254,13 @@ export function createIssuesGateway(fetchAdapter: FetchAdapter): IssuesGateway {
           "issue",
         ),
       ),
-    create: async (host, token, owner, repo, input) =>
-      callNormalized(
-        fetchAdapter,
-        host,
-        token,
-        issuesPath(owner, repo),
-        json("POST", await issueBody(fetchAdapter, host, token, owner, repo, input)),
-        "issue",
-        (value) => normalizeIssue(host, owner, repo, value),
+    create: (host, token, owner, repo, input) =>
+      Effect.runPromise(
+        writeIssue(host, token, owner, repo, issuesPath(owner, repo), "POST", input),
       ),
-    edit: async (host, token, owner, repo, index, input) =>
-      callNormalized(
-        fetchAdapter,
-        host,
-        token,
-        issuePath(owner, repo, index),
-        json("PATCH", await issueBody(fetchAdapter, host, token, owner, repo, input)),
-        "issue",
-        (value) => normalizeIssue(host, owner, repo, value),
+    edit: (host, token, owner, repo, index, input) =>
+      Effect.runPromise(
+        writeIssue(host, token, owner, repo, issuePath(owner, repo, index), "PATCH", input),
       ),
     remove: (host, token, owner, repo, index) =>
       call<void>(
@@ -206,44 +280,8 @@ export function createIssuesGateway(fetchAdapter: FetchAdapter): IssuesGateway {
         { method: pinned ? "POST" : "DELETE" },
         "issue",
       ),
-    replaceLabels: async (host, token, owner, repo, index, labels) => {
-      // The contract's dedicated clear operation needs no label lookup, and states the intent
-      // rather than relying on how the Host reads an empty replacement set.
-      if (labels.length === 0) {
-        await call<void>(
-          fetchAdapter,
-          host,
-          token,
-          `${issuePath(owner, repo, index)}/labels`,
-          { method: "DELETE" },
-          "issue",
-        );
-        return;
-      }
-      const available = await callArray(
-        fetchAdapter,
-        host,
-        token,
-        `${repoPath(owner, repo)}/labels?limit=100`,
-        { method: "GET" },
-        "issue",
-      );
-      const ids = labels.map((label) => {
-        const match = available.find((item) => record(item).name === label);
-        const id = record(match).id;
-        if (typeof id !== "number")
-          throw typed("issue.label_not_found", "Requested label was not found", { label });
-        return id;
-      });
-      await call<void>(
-        fetchAdapter,
-        host,
-        token,
-        `${issuePath(owner, repo, index)}/labels`,
-        json("PUT", JSON.stringify({ labels: ids })),
-        "issue",
-      );
-    },
+    replaceLabels: (host, token, owner, repo, index, labels) =>
+      Effect.runPromise(replaceLabels(host, token, owner, repo, index, labels)),
     comments: async (host, token, owner, repo, index) => {
       const value = await callArray(
         fetchAdapter,
@@ -318,19 +356,12 @@ export function issuePath(owner: string, repo: string, index: number): string {
 function issuesPath(owner: string, repo: string): string {
   return `${repoPath(owner, repo)}/issues`;
 }
-async function issueBody(
-  fetchAdapter: FetchAdapter,
-  host: string,
-  token: string,
-  owner: string,
-  repo: string,
-  input: IssueInput,
-): Promise<string> {
+function issueBody(input: IssueInput, milestone: number | undefined): string {
   return JSON.stringify({
     title: input.title,
     body: input.body,
     assignees: input.assignees,
-    milestone: await resolveMilestone(fetchAdapter, host, token, owner, repo, input.milestone),
+    milestone,
     due_date: input.dueDate,
     state: input.state,
   });
@@ -344,22 +375,49 @@ export async function resolveMilestone(
   repo: string,
   milestone: string | undefined,
 ): Promise<number | undefined> {
+  return Effect.runPromise(
+    resolveMilestoneEffect(fetchAdapter, host, token, owner, repo, milestone),
+  );
+}
+
+/**
+ * Resolves a named issue or pull request milestone with one lookup; numeric selectors need no lookup.
+ * @param fetchAdapter Forgejo transport.
+ * @param host Deployment URL.
+ * @param token Authenticated credential.
+ * @param owner Repository owner.
+ * @param repo Repository name.
+ * @param milestone Numeric identifier, exact title, or undefined.
+ * @returns The resolved REST identifier.
+ */
+export const resolveMilestoneEffect = Effect.fnUntraced(function* (
+  fetchAdapter: FetchAdapter,
+  host: string,
+  token: string,
+  owner: string,
+  repo: string,
+  milestone: string | undefined,
+) {
   if (!milestone) return undefined;
   if (/^\d+$/.test(milestone)) return Number(milestone);
-  const items = await callArray(
-    fetchAdapter,
-    host,
-    token,
-    `${repoPath(owner, repo)}/milestones?state=all&limit=100`,
-    { method: "GET" },
-    "issue",
+  const items = yield* commandIO(() =>
+    callArray(
+      fetchAdapter,
+      host,
+      token,
+      `${repoPath(owner, repo)}/milestones?state=all&limit=100`,
+      { method: "GET" },
+      "issue",
+    ),
   );
   const match = items.find((item) => record(item).title === milestone);
   const id = record(match).id;
   if (typeof id !== "number")
-    throw typed("issue.milestone_not_found", "Requested milestone was not found", { milestone });
+    return yield* Effect.fail(
+      typed("issue.milestone_not_found", "Requested milestone was not found", { milestone }),
+    );
   return id;
-}
+});
 function json(method: string, body: string): RequestInit {
   return { method, body, headers: { "Content-Type": "application/json" } };
 }

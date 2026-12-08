@@ -8,6 +8,7 @@ import {
   decodeCommandInput,
   defineCommand,
   defineRead,
+  preflightProgram,
   readIO,
 } from "./effect-read";
 import { abandonBody, type OutputStore } from "./adapters";
@@ -575,7 +576,14 @@ export async function execute(
   return Fx.runPromise(executeCommand(invocation, catalog, capabilities));
 }
 
-const executeCommand = Fx.fn("forgejo.execute")(function* (
+/**
+ * Executes a normalized invocation in the command runtime without an intermediate Promise.
+ * @param invocation Parsed command input and approval controls.
+ * @param catalog Supported command definitions.
+ * @param capabilities Injected command services.
+ * @returns The shared command outcome and ledger.
+ */
+export const executeCommand = Fx.fn("forgejo.execute")(function* (
   invocation: Invocation,
   catalog: CommandDefinition[],
   capabilities: CapabilitySet,
@@ -615,9 +623,9 @@ const executeCommand = Fx.fn("forgejo.execute")(function* (
     const preflight = definition.preflight;
     const checked =
       preflight && (preview || definition.preflightBeforeApproval)
-        ? yield* Fx.result(
-            commandIO(() => preflight.call(definition, executionInput, capabilities)),
-          )
+        ? yield* Fx.suspend(() =>
+            preflightProgram(definition, preflight)(executionInput, capabilities),
+          ).pipe(Fx.catchDefect(Fx.fail), Fx.result)
         : undefined;
     if (checked?._tag === "Failure")
       return failureFromError(invocation.command, invocation.requestId, checked.failure, planned);
@@ -841,6 +849,23 @@ export async function deliverStream(
   mediaType: string,
   destination: string | undefined = undefined,
 ): Promise<Record<string, unknown>> {
+  return Fx.runPromise(deliverStreamEffect(output, body, mediaType, destination));
+}
+
+/**
+ * Places streamed content without buffering and cancels an unread body on placement failure.
+ * @param output Placement capability.
+ * @param body Source stream.
+ * @param mediaType Reported media type.
+ * @param destination Optional requested path.
+ * @returns The complete file's path, byte count and checksum.
+ */
+export const deliverStreamEffect = Fx.fn("output.deliverStream")(function* (
+  output: OutputStore,
+  body: ReadableStream<Uint8Array>,
+  mediaType: string,
+  destination: string | undefined = undefined,
+) {
   const checksum = createHash("sha256");
   let bytes = 0;
   const measured = body.pipeThrough(
@@ -854,12 +879,11 @@ export async function deliverStream(
   );
   // A store that fails before it reads anything, such as one that cannot create the directory it
   // was pointed at, would otherwise leave the Host's connection open with nobody reading it.
-  const path = await output.stream(measured, destination).catch(async (error: unknown) => {
-    await abandonBody(measured);
-    throw error;
-  });
+  const path = yield* commandIO(() => output.stream(measured, destination)).pipe(
+    Fx.tapError(() => Fx.promise(() => abandonBody(measured))),
+  );
   return { path, bytes, media_type: mediaType, sha256: checksum.digest("hex") };
-}
+});
 
 /**
  * Polls a subject until it settles or the supplied budget elapses, whichever comes first.

@@ -1,7 +1,7 @@
 import { Effect as Fx } from "effect";
 import type { z } from "zod";
 import { authored as a, repositoryFields } from "./authored-input";
-import { commandIO, defineCommand, defineRead, readIO } from "./effect-read";
+import { commandIO, defineCommand, definePreflight, defineRead, readIO } from "./effect-read";
 import { firstWriteFailure } from "./infrastructure";
 import {
   type CapabilitySet,
@@ -197,19 +197,23 @@ function clone(): CommandDefinition {
             remote: value.remote ?? "origin",
           }),
         ]),
-      preflight: async (value, capabilities) => {
-        const resolved = await resolve(value, capabilities, true);
-        const repo = await repository(resolved);
-        const destination = stringOrUndefined(value.directory) ?? repo.name;
-        const state = await requireGit(capabilities).destination(capabilities.cwd, destination);
-        if (state === "nonempty")
-          throw commandFailure(
-            "git.destination_exists",
-            "Clone destination already exists and is not empty",
-            { destination },
+      preflight: definePreflight(
+        Fx.fnUntraced(function* (value: Input, capabilities: CapabilitySet) {
+          const resolved = yield* resolveEffect(value, capabilities, true);
+          const repo = yield* commandIO(() => repository(resolved));
+          const destination = stringOrUndefined(value.directory) ?? repo.name;
+          const state = yield* commandIO(() =>
+            requireGit(capabilities).destination(capabilities.cwd, destination),
           );
-        return { result: repo, context: contextRecord(resolved.context) };
-      },
+          if (state === "nonempty")
+            throw commandFailure(
+              "git.destination_exists",
+              "Clone destination already exists and is not empty",
+              { destination },
+            );
+          return { result: repo, context: contextRecord(resolved.context) };
+        }),
+      ),
     },
     Fx.fn("repository.clone")(function* (value, capabilities) {
       const resolved = yield* resolveEffect(value, capabilities, true);
@@ -297,19 +301,23 @@ function create(): CommandDefinition {
       input,
       mutation: true,
       plan: (value) => plan("repo create", value, planned(value)),
-      preflight: async (value, capabilities) => {
-        const resolved = await resolve(value, capabilities, false);
-        if (!value.source) return { context: contextRecord(resolved.context) };
-        const remote = stringOrUndefined(value.remote) ?? "origin";
-        const observed = await requireGit(capabilities).remoteNames(String(value.source));
-        if (observed.names.includes(remote))
-          throw commandFailure("git.remote_exists", "Requested Git remote already exists", {
-            source: value.source,
-            remote,
-            diagnostics: observed.diagnostics,
-          });
-        return { context: contextRecord(resolved.context), diagnostics: observed.diagnostics };
-      },
+      preflight: definePreflight(
+        Fx.fnUntraced(function* (value: Input, capabilities: CapabilitySet) {
+          const resolved = yield* resolveEffect(value, capabilities, false);
+          if (!value.source) return { context: contextRecord(resolved.context) };
+          const remote = stringOrUndefined(value.remote) ?? "origin";
+          const observed = yield* commandIO(() =>
+            requireGit(capabilities).remoteNames(String(value.source)),
+          );
+          if (observed.names.includes(remote))
+            throw commandFailure("git.remote_exists", "Requested Git remote already exists", {
+              source: value.source,
+              remote,
+              diagnostics: observed.diagnostics,
+            });
+          return { context: contextRecord(resolved.context), diagnostics: observed.diagnostics };
+        }),
+      ),
     },
     Fx.fn("repository.create")(function* (value, capabilities) {
       const resolved = yield* resolveEffect(value, capabilities, false);
@@ -447,22 +455,26 @@ function fork(): CommandDefinition {
       input,
       mutation: true,
       plan: (value) => plan("repo fork", value, planned(value)),
-      preflight: async (value, capabilities) => {
-        const resolved = await resolve(value, capabilities, true);
-        if (!value.clone) return { context: contextRecord(resolved.context) };
-        const source = await repository(resolved);
-        const destination = stringOrUndefined(value.name) ?? source.name;
-        const state = await requireGit(capabilities).destination(capabilities.cwd, destination);
-        if (state === "nonempty")
-          throw commandFailure(
-            "git.destination_exists",
-            "Clone destination already exists and is not empty",
-            {
-              destination,
-            },
+      preflight: definePreflight(
+        Fx.fnUntraced(function* (value: Input, capabilities: CapabilitySet) {
+          const resolved = yield* resolveEffect(value, capabilities, true);
+          if (!value.clone) return { context: contextRecord(resolved.context) };
+          const source = yield* commandIO(() => repository(resolved));
+          const destination = stringOrUndefined(value.name) ?? source.name;
+          const state = yield* commandIO(() =>
+            requireGit(capabilities).destination(capabilities.cwd, destination),
           );
-        return { result: source, context: contextRecord(resolved.context) };
-      },
+          if (state === "nonempty")
+            throw commandFailure(
+              "git.destination_exists",
+              "Clone destination already exists and is not empty",
+              {
+                destination,
+              },
+            );
+          return { result: source, context: contextRecord(resolved.context) };
+        }),
+      ),
     },
     Fx.fn("repository.fork")(function* (value, capabilities) {
       const resolved = yield* resolveEffect(value, capabilities, true);
@@ -531,13 +543,6 @@ function fork(): CommandDefinition {
       };
     }),
   );
-}
-async function resolve(
-  input: Input,
-  capabilities: CapabilitySet,
-  requireRepository: boolean,
-): Promise<Resolved> {
-  return Fx.runPromise(resolveEffect(input, capabilities, requireRepository));
 }
 const resolveEffect = Fx.fn("repository.resolve")(function* (
   input: Input,

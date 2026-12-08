@@ -1,4 +1,6 @@
 import { chmod, lstat, mkdir, open, rename, unlink } from "node:fs/promises";
+import { Effect } from "effect";
+import { closeAfterIO, commandIO } from "./effect-read";
 import { createHash } from "node:crypto";
 import { isAbsolute, join } from "node:path";
 import { responseReadLimit, type ContractCache } from "./infrastructure";
@@ -44,55 +46,66 @@ export function forgejoCacheRoot(
 export function createHostContractCacheStore(root: string): HostContractCacheStore {
   const pathFor = (url: string) =>
     join(root, `${createHash("sha256").update(url).digest("hex")}.json`);
-  return {
-    load: async (url) => {
+  const load = Effect.fn("hostCache.load")(
+    function* (url: string) {
       const path = pathFor(url);
-      try {
-        const metadata = await lstat(path);
-        assertSafeMetadata(metadata, "cache.unsafe_file");
-        const parsed = JSON.parse(await Bun.file(path).text()) as HostContractCache;
-        if (
-          parsed.url !== url ||
-          typeof parsed.swagger !== "string" ||
-          !parsed.cache ||
-          typeof parsed.cache.fingerprint !== "string"
-        )
-          throw new Error("cache.corrupt");
-        return parsed;
-      } catch (error) {
-        if (isMissing(error)) return undefined;
-        if (error instanceof Error && error.message.startsWith("cache.")) throw error;
-        throw new Error("cache.corrupt");
-      }
+      const metadata = yield* commandIO(() => lstat(path));
+      yield* Effect.try({
+        try: () => assertSafeMetadata(metadata, "cache.unsafe_file"),
+        catch: (error) => error,
+      });
+      const source = yield* commandIO(() => Bun.file(path).text());
+      const parsed = yield* Effect.try({
+        try: () => JSON.parse(source) as HostContractCache | null,
+        catch: () => new Error("cache.corrupt"),
+      });
+      if (
+        !parsed ||
+        parsed.url !== url ||
+        typeof parsed.swagger !== "string" ||
+        !parsed.cache ||
+        typeof parsed.cache.fingerprint !== "string"
+      )
+        return yield* Effect.fail(new Error("cache.corrupt"));
+      return parsed;
     },
-    save: async (entry) => {
-      if (Buffer.byteLength(entry.swagger) > responseReadLimit) throw new Error("cache.too_large");
-      await mkdir(root, { recursive: true, mode: 0o700 });
-      const directory = await lstat(root);
-      assertSafeMetadata(directory, "cache.unsafe_directory");
-      if (!directory.isDirectory()) throw new Error("cache.unsafe_directory");
-      await chmod(root, 0o700);
-      const path = pathFor(entry.url);
-      const temporary = join(
-        root,
-        `.${createHash("sha256").update(path).digest("hex")}.${crypto.randomUUID()}.tmp`,
-      );
-      const handle = await open(temporary, "wx", 0o600);
-      try {
-        await handle.writeFile(`${JSON.stringify(entry)}\n`);
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
-      await rename(temporary, path);
-      await chmod(path, 0o600);
-      const directoryHandle = await open(root, "r");
-      try {
-        await directoryHandle.sync();
-      } finally {
-        await directoryHandle.close();
-      }
-    },
+    Effect.catch((error) => {
+      if (isMissing(error)) return Effect.succeed(undefined);
+      if (error instanceof Error && error.message.startsWith("cache.")) return Effect.fail(error);
+      return Effect.fail(new Error("cache.corrupt"));
+    }),
+  );
+  const save = Effect.fn("hostCache.save")(function* (entry: HostContractCache) {
+    if (Buffer.byteLength(entry.swagger) > responseReadLimit)
+      return yield* Effect.fail(new Error("cache.too_large"));
+    yield* commandIO(() => mkdir(root, { recursive: true, mode: 0o700 }));
+    const directory = yield* commandIO(() => lstat(root));
+    assertSafeMetadata(directory, "cache.unsafe_directory");
+    if (!directory.isDirectory()) return yield* Effect.fail(new Error("cache.unsafe_directory"));
+    yield* commandIO(() => chmod(root, 0o700));
+    const path = pathFor(entry.url);
+    const temporary = join(
+      root,
+      `.${createHash("sha256").update(path).digest("hex")}.${crypto.randomUUID()}.tmp`,
+    );
+    const handle = yield* commandIO(() => open(temporary, "wx", 0o600));
+    yield* closeAfterIO(
+      handle,
+      commandIO(() => handle.writeFile(`${JSON.stringify(entry)}\n`)).pipe(
+        Effect.andThen(commandIO(() => handle.sync())),
+      ),
+    );
+    yield* commandIO(() => rename(temporary, path));
+    yield* commandIO(() => chmod(path, 0o600));
+    const directoryHandle = yield* commandIO(() => open(root, "r"));
+    yield* closeAfterIO(
+      directoryHandle,
+      commandIO(() => directoryHandle.sync()),
+    );
+  });
+  return {
+    load: (url) => Effect.runPromise(load(url)),
+    save: (entry) => Effect.runPromise(save(entry)),
     remove: async (url) => {
       try {
         await unlink(pathFor(url));

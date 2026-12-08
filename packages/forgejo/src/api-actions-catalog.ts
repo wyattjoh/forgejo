@@ -1,13 +1,13 @@
-import { Cause, Effect as Fx } from "effect";
+import { Cause, Effect as Fx, Fiber } from "effect";
 import type { z } from "zod";
 import { authored as a, repositoryFields } from "./authored-input";
-import { commandIO, defineCommand, defineRead, readIO } from "./effect-read";
+import { commandIO, defineCommand, definePreflight, defineRead, readIO } from "./effect-read";
 import type { ActionArtifact, ActionJob, ActionRun, ActionsGateway } from "./actions-gateway";
 import { isRawRejection, isRawRejectionStatus, type RawApiGateway } from "./raw-api-gateway";
 import type { WorkflowGateway } from "./workflow-gateway";
 import {
   deliver,
-  deliverStream,
+  deliverStreamEffect,
   isErrorCode,
   requireHostSession,
   watchUntilSettledEffect,
@@ -407,30 +407,39 @@ function runView(): CommandDefinition {
             selected.id,
           ),
         );
-        return yield* readIO(() =>
-          streamedDelivery(capabilities, response, "application/zip", string(value.output)),
+        return yield* streamedDelivery(
+          capabilities,
+          response,
+          "application/zip",
+          string(value.output),
         );
       }
       // Each started download must still deliver or abandon its body if a sibling fails.
-      const logs = yield* readIO(() =>
-        Promise.all(
-          logJobs.map(async (item) => ({
-            job: item,
-            log: await streamedDelivery(
-              capabilities,
-              await resolved.actions.jobLogs(
+      // Join concurrently but do not interrupt the downloads when one join fails.
+      const downloads = yield* Fx.forEach(logJobs, (item) =>
+        Fx.forkDetach(
+          Fx.gen(function* () {
+            const body = yield* readIO(() =>
+              resolved.actions.jobLogs(
                 resolved.host,
                 resolved.token,
                 owner(resolved),
                 repo(resolved),
                 item.id,
               ),
+            );
+            const log = yield* streamedDelivery(
+              capabilities,
+              body,
               "text/plain",
               string(value.output),
-            ),
-          })),
+            );
+            return { job: item, log };
+          }),
+          { startImmediately: true },
         ),
       );
+      const logs = yield* Fx.forEach(downloads, Fiber.join, { concurrency: "unbounded" });
       return { run: selected, logs };
     }),
   );
@@ -513,13 +522,11 @@ function runDownload(): CommandDefinition {
             item.id,
           ),
         );
-        const delivery = yield* commandIO(() =>
-          streamedDelivery(
-            capabilities,
-            response,
-            "application/zip",
-            `${String(value.dir).replace(/\/$/, "")}/${safeName(item.name)}.zip`,
-          ),
+        const delivery = yield* streamedDelivery(
+          capabilities,
+          response,
+          "application/zip",
+          `${String(value.dir).replace(/\/$/, "")}/${safeName(item.name)}.zip`,
         );
         result.push({ artifact: item, ...delivery });
       }
@@ -564,15 +571,17 @@ function runRerun(): CommandDefinition {
         targets: planned(value).map((item) => item.target),
         effects: planned(value),
       }),
-      preflight: async (value, capabilities) => {
-        const resolved = await resolve(value, capabilities);
-        const target = await rerunTarget(value, resolved);
-        return { result: target, context: context(resolved.context) };
-      },
+      preflight: definePreflight(
+        Fx.fnUntraced(function* (value: Input, capabilities: CapabilitySet) {
+          const resolved = yield* resolveEffect(value, capabilities);
+          const target = yield* rerunTarget(value, resolved);
+          return { result: target, context: context(resolved.context) };
+        }),
+      ),
     },
     Fx.fn("run rerun")(function* (value, capabilities) {
       const resolved = yield* resolveEffect(value, capabilities);
-      const target = yield* commandIO(() => rerunTarget(value, resolved));
+      const target = yield* rerunTarget(value, resolved);
       const result = yield* commandIO(() =>
         resolved.actions.rerun(
           resolved.host,
@@ -591,20 +600,18 @@ function runRerun(): CommandDefinition {
     }),
   );
 }
-async function rerunTarget(
+const rerunTarget = Fx.fnUntraced(function* (
   value: Input,
   resolved: Resolved,
-): Promise<{ run: ActionRun; job: ActionJob | null }> {
-  const run = await resolveRun(value, resolved);
-  const jobs = await resolved.actions.jobs(
-    resolved.host,
-    resolved.token,
-    owner(resolved),
-    repo(resolved),
-    run.id,
+): Fx.fn.Return<{ run: ActionRun; job: ActionJob | null }, unknown> {
+  const run = yield* resolveRunEffect(value, resolved);
+  const jobs = yield* readIO(() =>
+    resolved.actions.jobs(resolved.host, resolved.token, owner(resolved), repo(resolved), run.id),
   );
   const selected = value.job ? selectJob(value.job, jobs) : undefined;
-  const capability = await resolved.actions.rerunCapability(resolved.host, resolved.token);
+  const capability = yield* readIO(() =>
+    resolved.actions.rerunCapability(resolved.host, resolved.token),
+  );
   if (
     !capability ||
     capability.name !== "actions-rerun" ||
@@ -621,7 +628,7 @@ async function rerunTarget(
       { details: { required: "actions-rerun@1", next: "workflow run" }, next_steps: [] },
     );
   return { run, job: selected ?? null };
-}
+});
 function runMutation(
   name: string,
   description: string,
@@ -731,9 +738,6 @@ function scoped<F extends Parameters<typeof a.object>[0]>(
   ...rules: NonNullable<Parameters<typeof a.object>[1]>
 ) {
   return a.object({ ...repositoryFields, ...shape }, rules);
-}
-async function resolve(value: Input, capabilities: CapabilitySet): Promise<Resolved> {
-  return Fx.runPromise(resolveEffect(value, capabilities));
 }
 const resolveEffect = Fx.fn("actions.resolve")(function* (
   value: Input,
@@ -924,15 +928,15 @@ async function delivery(
  * buffered and handed over: their size is bounded by that destination, not by what this client
  * will hold, and an artifact larger than the read bound is written out instead of refused.
  */
-async function streamedDelivery(
+const streamedDelivery = Fx.fnUntraced(function* (
   capabilities: CapabilitySet,
   body: ReadableStream<Uint8Array>,
   media: string,
   output: string | undefined,
-): Promise<Record<string, unknown>> {
-  if (!capabilities.output) throw new Error("output.unavailable");
-  return deliverStream(capabilities.output, body, media, output);
-}
+) {
+  if (!capabilities.output) return yield* Fx.fail(new Error("output.unavailable"));
+  return yield* deliverStreamEffect(capabilities.output, body, media, output);
+});
 function owner(resolved: Resolved): string {
   if (!resolved.context.owner) throw new Error("repo.required");
   return resolved.context.owner;

@@ -36,6 +36,18 @@ test("HTTP host inspection fetches version, identity, and Swagger without exposi
   ]);
 });
 
+test("cancelled identity lookup stops inspection before reading Swagger", async () => {
+  const seen: string[] = [];
+  const inspector = createHttpHostInspector(async (input) => {
+    const path = new URL(String(input)).pathname;
+    seen.push(path);
+    if (path.endsWith("/version")) return Response.json({ version: "16.0.2" });
+    throw new DOMException("opaque cancellation reason", "AbortError");
+  });
+  await expect(inspector.inspect(host, "synthetic-secret")).rejects.toThrow("command.cancelled");
+  expect(seen).toEqual(["/prefix/api/v1/version", "/prefix/api/v1/user"]);
+});
+
 test("contract cache honors XDG root and persists a bounded contract", async () => {
   const root = await mkdtemp(join(tmpdir(), "forgejo-cache-"));
   try {

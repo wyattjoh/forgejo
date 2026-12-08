@@ -2306,6 +2306,87 @@ test("watch_pr returns a pollable durable task", async () => {
   expect(f.sdkServers()).toBe(0);
 });
 
+test.each(["standalone SDK", "native HTTP"] as const)(
+  "%s sanitizes malformed watch replies and retries only on the next poll",
+  async (transport) => {
+    let malformed: "pull" | "status" | undefined = "pull";
+    const reads: string[] = [];
+    const wrapClient = (client: Awaited<ReturnType<typeof connectForgejo>>) => ({
+      ...client,
+      async invoke(...args: Parameters<typeof client.invoke>) {
+        const path = String(args[1].endpoint);
+        reads.push(path);
+        const outcome = await client.invoke(...args);
+        const step = path.includes("/commits/") ? "status" : "pull";
+        if (malformed !== step) return outcome;
+        return {
+          ...outcome,
+          result: { ...outcome.result, status: { toString: null, valueOf: null } },
+        };
+      },
+    });
+    const f = fixture({ readOnly: true }, ":memory:", {
+      wrapClient,
+      sdkConnect: async (options) =>
+        wrapClient(await connectForgejo({ ...options, fetch: f.fetchAdapter })),
+    });
+    const token = await mint({ scope: "forgejo:read" });
+    const send = async (method: string, params: Record<string, unknown>) => {
+      const request = f.modernRequest(token, method, params, tasksCapability);
+      const response = await (transport === "standalone SDK" ? f.sdkRead(request) : f.app(request));
+      expect(response.status).toBe(200);
+      const body = await response.json();
+      expect(body.error).toBeUndefined();
+      return body.result;
+    };
+    const create = () =>
+      send("tools/call", { name: "watch_pr", arguments: { repo: "alice/demo", pr: 7 } });
+    expect(await create()).toMatchObject({
+      resultType: "complete",
+      isError: true,
+      content: [
+        {
+          type: "text",
+          text: "Forgejo request failed; reconnect if your authorization has expired.",
+        },
+      ],
+    });
+    expect(reads).toEqual(["/repos/alice/demo/pulls/7"]);
+
+    malformed = undefined;
+    const task = await create();
+    const poll = () => send("tasks/get", { taskId: task.taskId });
+    expect(task.status).toBe("working");
+    f.ci.statuses.c0ffee1 = [{ context: "build", status: "success" }];
+    reads.length = 0;
+    malformed = "status";
+    expect(await poll()).toMatchObject({
+      taskId: task.taskId,
+      status: "working",
+      statusMessage: "Could not reach Forgejo; retrying",
+    });
+    const pullPath = "/repos/alice/demo/pulls/7";
+    const firstStatus = "/repos/alice/demo/commits/c0ffee1/status?page=1&limit=50";
+    expect(reads).toEqual([pullPath, firstStatus]);
+
+    malformed = undefined;
+    expect(await poll()).toMatchObject({
+      taskId: task.taskId,
+      status: "completed",
+      result: { structuredContent: { outcome: "success" } },
+    });
+    expect(reads).toEqual([
+      pullPath,
+      firstStatus,
+      pullPath,
+      firstStatus,
+      firstStatus.replace("page=1", "page=2"),
+    ]);
+    await poll();
+    expect(reads).toHaveLength(5);
+  },
+);
+
 test("an interrupted poll does not commit a late terminal Forgejo result", async () => {
   const controller = new AbortController();
   const reading = Promise.withResolvers<void>();

@@ -178,43 +178,66 @@ export class HostSession {
    * @param noUi Whether Keychain UI is forbidden.
    * @returns The persisted state and optional Git configuration outcome.
    */
-  async login(url: string, token: string, noUi: boolean): Promise<HostLoginResult> {
-    if (!token) throw new Error("auth.token_empty");
-    const normalized = normalizeDeploymentUrl(url);
-    const inspection = await this.inspector.inspect(normalized, token);
+  login(url: string, token: string, noUi: boolean): Promise<HostLoginResult> {
+    return Effect.runPromise(this.#login(url, token, noUi));
+  }
+
+  #login = Effect.fn("HostSession.login")(function* (
+    this: HostSession,
+    url: string,
+    token: string,
+    noUi: boolean,
+  ): Effect.fn.Return<HostLoginResult, unknown> {
+    if (!token) return yield* Effect.fail(new Error("auth.token_empty"));
+    const normalized = yield* Effect.try({
+      try: () => normalizeDeploymentUrl(url),
+      catch: (error) => error,
+    });
+    const inspection = yield* readIO(() => this.inspector.inspect(normalized, token));
     const cache = validateAdvertisedContract(
       inspection.swagger,
       this.expectedOperations,
       this.now(),
     );
-    if (!cache.compatible) throw new Error("host.contract_incompatible");
-    const previous = await this.store.load();
-    const previousToken = await this.credentials.get(tokenService, normalized, noUi);
-    const previousCache = this.cache ? await this.cache.load(normalized) : undefined;
+    if (!cache.compatible) return yield* Effect.fail(new Error("host.contract_incompatible"));
+    const previous = yield* readIO(() => this.store.load());
+    const previousToken = yield* readIO(() => this.credentials.get(tokenService, normalized, noUi));
+    const store = this.cache;
+    const previousCache = store ? yield* readIO(() => store.load(normalized)) : undefined;
     const profile: HostProfile = {
       url: normalized,
       identity: inspection.identity,
       server_version: inspection.version,
       swagger_sha256: cache.fingerprint,
     };
-    try {
-      if (this.cache)
-        await this.cache.save({ url: normalized, swagger: inspection.swagger, cache });
-      await this.credentials.put(tokenService, normalized, token, noUi);
-      await this.store.save(upsert(previous, profile));
-    } catch (error) {
-      await rollbackCredential(this.credentials, normalized, previousToken, noUi);
-      await rollbackCache(this.cache, normalized, previousCache);
-      throw error;
-    }
-    if (!this.git) return { profile, git_config: "not_configured" };
-    try {
-      await this.git.configure(normalized);
-      return { profile, git_config: "configured" };
-    } catch {
-      return { profile, git_config: "failed" };
-    }
-  }
+    // Once persistence begins, finish it or restore the previous state before returning.
+    yield* Effect.gen({ self: this }, function* () {
+      if (store)
+        yield* readIO(() => store.save({ url: normalized, swagger: inspection.swagger, cache }));
+      yield* readIO(() => this.credentials.put(tokenService, normalized, token, noUi));
+      yield* readIO(() => this.store.save(upsert(previous, profile)));
+    }).pipe(
+      Effect.catch((error) =>
+        Effect.gen({ self: this }, function* () {
+          yield* readIO(() =>
+            previousToken === undefined
+              ? this.credentials.remove(tokenService, normalized, noUi)
+              : this.credentials.put(tokenService, normalized, previousToken, noUi),
+          );
+          if (store)
+            yield* readIO(() =>
+              previousCache === undefined ? store.remove(normalized) : store.save(previousCache),
+            );
+          return yield* Effect.fail(error);
+        }),
+      ),
+      Effect.uninterruptible,
+    );
+    const git = this.git;
+    if (!git) return { profile, git_config: "not_configured" };
+    const configured = yield* Effect.result(readIO(() => git.configure(normalized)));
+    return { profile, git_config: configured._tag === "Success" ? "configured" : "failed" };
+  });
 
   /**
    * Reports Host state without exposing credential material and refreshes no persistent data.
@@ -345,14 +368,22 @@ export class HostSession {
    * @param noUi Whether Keychain UI is forbidden.
    * @returns The profile left configured after logout.
    */
-  async logout(selector: string, noUi: boolean): Promise<HostProfile> {
-    const current = await this.store.load();
-    const profile = selectHost(current.hosts, selector);
-    await this.credentials.remove(tokenService, profile.url, noUi);
-    const loggedOut = { ...profile, identity: null };
-    await this.store.save(upsert(current, loggedOut));
-    return loggedOut;
+  logout(selector: string, noUi: boolean): Promise<HostProfile> {
+    return Effect.runPromise(this.#logout(selector, noUi));
   }
+
+  #logout = Effect.fn("HostSession.logout")(function* (
+    this: HostSession,
+    selector: string,
+    noUi: boolean,
+  ) {
+    const current = yield* readIO(() => this.store.load());
+    const profile = yield* selectHostEffect(current.hosts, selector);
+    yield* readIO(() => this.credentials.remove(tokenService, profile.url, noUi));
+    const loggedOut = { ...profile, identity: null };
+    yield* readIO(() => this.store.save(upsert(current, loggedOut)));
+    return loggedOut;
+  });
 }
 
 const selectHostEffect = (profiles: HostProfile[], selector: string) =>
@@ -451,22 +482,4 @@ function upsert(config: HostConfig, profile: HostProfile): HostConfig {
     schema_version: 1,
     hosts: sortProfiles([...config.hosts.filter((item) => item.url !== profile.url), profile]),
   };
-}
-async function rollbackCredential(
-  credentials: HostCredentialStore,
-  account: string,
-  previous: string | undefined,
-  noUi: boolean,
-): Promise<void> {
-  if (previous === undefined) await credentials.remove(tokenService, account, noUi);
-  else await credentials.put(tokenService, account, previous, noUi);
-}
-async function rollbackCache(
-  cache: HostContractCacheStore | undefined,
-  url: string,
-  previous: Awaited<ReturnType<HostContractCacheStore["load"]>>,
-): Promise<void> {
-  if (!cache) return;
-  if (previous === undefined) await cache.remove(url);
-  else await cache.save(previous);
 }

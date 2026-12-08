@@ -8,7 +8,13 @@ type CommandProgram = (
   capabilities: CapabilitySet,
 ) => Effect.Effect<Result, unknown>;
 
+type Preflight = NonNullable<CommandDefinition["preflight"]>;
+type PreflightProgram = (
+  ...args: Parameters<Preflight>
+) => Effect.Effect<Awaited<ReturnType<Preflight>>, unknown>;
+
 const programs = new WeakMap<CommandDefinition["handler"], CommandProgram>();
+const preflights = new WeakMap<Preflight, PreflightProgram>();
 const inputDecoders = new WeakMap<
   CommandDefinition["input"],
   (input: unknown) => Result.Result<Record<string, unknown>, Schema.SchemaError>
@@ -88,6 +94,22 @@ export const commandIO = <A>(call: () => Promise<A>): Effect.Effect<A, unknown> 
   Effect.tryPromise({ try: call, catch: (error) => error });
 
 /**
+ * Closes a file after its I/O finishes, preserving the rejection precedence of try/finally.
+ * @param file Open handle owned by this operation.
+ * @param work Deferred file I/O.
+ * @returns The result of the work, unless closing the handle failed.
+ */
+export const closeAfterIO = Effect.fnUntraced(function* <A, E, R>(
+  file: { close(): Promise<void> },
+  work: Effect.Effect<A, E, R>,
+) {
+  const exit = yield* Effect.exit(work);
+  yield* commandIO(() => file.close());
+  if (exit._tag === "Failure") return yield* Effect.failCause(exit.cause);
+  return exit.value;
+}, Effect.uninterruptible);
+
+/**
  * Attaches a native command program without changing the public catalog's Promise/Zod shape.
  * @param definition Shared catalog metadata and validation.
  * @param run Effect program using the same injected capabilities as the Promise surface.
@@ -101,6 +123,33 @@ export function defineCommand(
     Effect.runPromise(run(input, capabilities));
   programs.set(handler, run);
   return { ...definition, handler };
+}
+
+/**
+ * Exposes a native preflight as a public Promise callback while retaining its internal program.
+ * @param run Preflight program.
+ * @returns A compatible callback that can also be composed by the command runtime.
+ */
+export function definePreflight(run: PreflightProgram): Preflight {
+  const preflight: Preflight = (...args) => Effect.runPromise(run(...args));
+  preflights.set(preflight, run);
+  return preflight;
+}
+
+/**
+ * Retrieves a native preflight or adapts a caller-supplied Promise callback with its receiver.
+ * @param definition Public command definition.
+ * @param preflight Selected callback.
+ * @returns The program to execute for preview or before approval.
+ */
+export function preflightProgram(
+  definition: CommandDefinition,
+  preflight: Preflight,
+): PreflightProgram {
+  return (
+    preflights.get(preflight) ??
+    ((input, capabilities) => commandIO(() => preflight.call(definition, input, capabilities)))
+  );
 }
 
 /**

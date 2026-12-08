@@ -15,7 +15,7 @@ import type { McpConfig } from "./config";
 import { createEffectTransport } from "./effect-transport";
 import { AuthFailure, type AuthenticatedUser, type McpAuth } from "./auth";
 import { declaresTasksInMeta, taskParams, type TaskStore } from "./tasks";
-import { decodeCommandInput } from "@wyattjoh/forgejo/internal/effect-read";
+import { commandIO, decodeCommandInput } from "@wyattjoh/forgejo/internal/effect-read";
 import { serveTaskRequest } from "./task-transport";
 import { watchPrName } from "./watch";
 import { createMcpServer, mutationToolNames, type LegacyToolHandlers } from "./tools";
@@ -111,7 +111,8 @@ export function createApp(
       await server.close();
     }
   };
-  const fetch = async (request: Request): Promise<Response> => {
+  // The admitted transport owns the request signal and its wire cancellation response.
+  const serve = Effect.fn("mcp.serve")(function* (request: Request) {
     const signal = request.signal;
     const url = new URL(request.url);
     if (
@@ -154,11 +155,11 @@ export function createApp(
       const chunks: Uint8Array[] = [];
       if (reader) {
         while (true) {
-          const next = await reader.read();
+          const next = yield* commandIO(() => reader.read());
           if (next.done) break;
           size += next.value.byteLength;
           if (size > 1024 * 1024) {
-            await reader.cancel();
+            yield* commandIO(() => reader.cancel());
             return respond(new Response("Request too large", { status: 413 }));
           }
           chunks.push(next.value);
@@ -177,29 +178,35 @@ export function createApp(
         // The protocol handler still owns the parse error response.
       }
     }
-    const authResponse = await auth.handle(request);
+    const authResponse = yield* commandIO(() => auth.handle(request));
     if (authResponse) return respond(authResponse);
     if (url.pathname !== "/mcp") return respond(new Response("Not found", { status: 404 }));
     const write = callsMutation(parsedBody, mutations);
-    let user;
-    try {
-      user = await auth.authenticate(request, { write });
-    } catch (error) {
+    const authenticated = yield* Effect.result(
+      commandIO(() => auth.authenticate(request, { write })),
+    );
+    if (authenticated._tag === "Failure") {
+      const error = authenticated.failure;
       return respond(
         auth.challenge(error instanceof AuthFailure ? error : new AuthFailure("server_error")),
       );
     }
+    const user = authenticated.success;
     if (request.method !== "POST")
       return respond(
         new Response("Method not allowed", { status: 405, headers: { Allow: "POST" } }),
       );
-    const isLegacy = await isLegacyRequest(request, parsedBody);
+    const isLegacy = yield* commandIO(() => isLegacyRequest(request, parsedBody));
     if (!isLegacy) {
       const admission = standardModernRequest(request, parsedBody, tasks !== undefined);
       if (tasks && admission?.kind === "task")
-        return respond(await serveTaskRequest(config, connect, user, signal, tasks, admission));
+        return respond(
+          yield* commandIO(() => serveTaskRequest(config, connect, user, signal, tasks, admission)),
+        );
       if (admission?.kind === "standard")
-        return respond(await effect.fetchStandard(request, user, signal, admission));
+        return respond(
+          yield* commandIO(() => effect.fetchStandard(request, user, signal, admission)),
+        );
     }
     const authInfo: AuthInfo = {
       token: request.headers.get("authorization")!.replace(/^Bearer /i, ""),
@@ -208,13 +215,19 @@ export function createApp(
       extra: { user },
     };
     return respond(
-      isLegacy ? await legacy(request, user, authInfo) : await modern.fetch(request, { authInfo }),
+      yield* commandIO(() =>
+        isLegacy ? legacy(request, user, authInfo) : modern.fetch(request, { authInfo }),
+      ),
     );
-  };
-  return Object.assign(fetch, {
-    dispose: async () => {
-      await Promise.all([modern.close(), effect.dispose()]);
-    },
+  });
+  return Object.assign((request: Request) => Effect.runPromise(serve(request)), {
+    dispose: () =>
+      Effect.runPromise(
+        Effect.all([commandIO(() => modern.close()), commandIO(effect.dispose)], {
+          concurrency: "unbounded",
+          discard: true,
+        }),
+      ),
   });
 }
 

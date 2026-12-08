@@ -223,7 +223,7 @@ type StandardTool = {
     user: AuthenticatedUser,
     client: ForgejoClient,
     args: Record<string, unknown>,
-  ): Promise<CommandOutcome>;
+  ): Effect.Effect<CommandOutcome, unknown>;
 };
 
 /**
@@ -247,7 +247,7 @@ export const callStandardTool = Effect.fnUntraced(
     const parsed = decodeCommandInput(entry.schema, args);
     if (!parsed.success) return toolFailure("Invalid tool arguments");
     const client = yield* Effect.tryPromise(connected);
-    const outcome = yield* Effect.tryPromise(() => entry.run(user, client, parsed.data));
+    const outcome = yield* entry.run(user, client, parsed.data);
     return yield* Effect.try(() => catalogOutcome(config, user, outcome));
   },
   Effect.catch(() => Effect.succeed(failedRequest)),
@@ -260,10 +260,11 @@ export function standardTools(config: McpConfig): StandardTool[] {
   return [
     ...mcpCatalog(config).map((definition): StandardTool => ({
       ...catalogTool(config, definition),
-      run: (user, client, args) => {
-        const { input, invoke } = catalogInvocation(config, user, client, args);
-        return invoke(definition.name, input);
-      },
+      run: (user, client, args) =>
+        Effect.tryPromise(() => {
+          const { input, invoke } = catalogInvocation(config, user, client, args);
+          return invoke(definition.name, input);
+        }),
     })),
     ...exploreTools().map((explore): StandardTool => ({
       schema: explore.schema,
