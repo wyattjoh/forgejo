@@ -2369,6 +2369,22 @@ test("an interrupted poll does not commit a late terminal Forgejo result", async
   );
 });
 
+test("watch sanitizes a Forgejo head that cannot be encoded in a status URL", async () => {
+  const f = fixture({ readOnly: true });
+  f.ci.head = "\ud800";
+  const response = await f.modern(
+    await mint({ scope: "forgejo:read" }),
+    "tools/call",
+    { name: "watch_pr", arguments: { repo: "alice/demo", pr: 7 } },
+    tasksCapability,
+  );
+  expect(response.status).toBe(200);
+  expect(response.body.result).toMatchObject({
+    isError: true,
+    content: [{ text: "Forgejo request failed; reconnect if your authorization has expired." }],
+  });
+});
+
 test("watch_pr answers directly when CI has already finished, and reports tool errors", async () => {
   const f = fixture({ readOnly: true });
   const token = await mint({ scope: "forgejo:read" });

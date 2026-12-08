@@ -39,7 +39,8 @@ export const observeWatch = Effect.fn("watch.observe")(function* (
   pinned: string | undefined,
   times: WatchTimes,
 ): Effect.fn.Return<Observation, unknown> {
-  const pull = yield* getEffect(client, command, `${repoPath(input.repo)}/pulls/${input.pr}`);
+  const repo = yield* Effect.try(() => repoPath(input.repo));
+  const pull = yield* getEffect(client, command, `${repo}/pulls/${input.pr}`);
   if (pull.outcome.status === "error") return { error: pull.outcome };
   const headSha = field(field(pull.body, "head"), "sha");
   if (typeof headSha !== "string" || !headSha)
@@ -55,9 +56,10 @@ export const observeWatch = Effect.fn("watch.observe")(function* (
       ),
     };
   const sha = pinned ?? headSha;
-  const required = input.requiredOnly ? yield* requiredContexts(client, input, pull.body) : [];
+  const required = input.requiredOnly ? yield* requiredContexts(client, repo, pull.body) : [];
   if (!Array.isArray(required) && required !== "all") return { error: required };
-  const statuses = yield* combinedStatuses(client, input, sha);
+  const encodedSha = yield* Effect.try(() => encodeURIComponent(sha));
+  const statuses = yield* combinedStatuses(client, repo, encodedSha);
   if (!Array.isArray(statuses)) return { error: statuses };
   // Forgejo holds a merge on every status when checks are enforced without listed contexts.
   const everyStatus = required === "all";
@@ -122,12 +124,12 @@ const collectStatusPages = Effect.fnUntraced(function* <T, E>(
 });
 
 /** Every status of the commit, paged until a short page or a page that adds no new context. */
-const combinedStatuses = (client: ForgejoClient, input: WatchInput, sha: string) =>
+const combinedStatuses = (client: ForgejoClient, repo: string, encodedSha: string) =>
   collectStatusPages((page) =>
     getEffect(
       client,
       command,
-      `${repoPath(input.repo)}/commits/${encodeURIComponent(sha)}/status?page=${page}&limit=${statusPageSize}`,
+      `${repo}/commits/${encodedSha}/status?page=${page}&limit=${statusPageSize}`,
     ).pipe(
       Effect.map((combined) =>
         combined.outcome.status === "error"
@@ -160,16 +162,13 @@ export function unobservedTimeout(payload: WatchPayload): CiResult {
  */
 const requiredContexts = Effect.fnUntraced(function* (
   client: ForgejoClient,
-  input: WatchInput,
+  repo: string,
   pull: unknown,
 ): Effect.fn.Return<string[] | "all" | CommandOutcome, unknown> {
   const base = field(field(pull, "base"), "ref");
   if (typeof base !== "string" || !base) return [];
-  const branch = yield* getEffect(
-    client,
-    command,
-    `${repoPath(input.repo)}/branches/${base.split("/").map(encodeURIComponent).join("/")}`,
-  );
+  const encodedBase = yield* Effect.try(() => base.split("/").map(encodeURIComponent).join("/"));
+  const branch = yield* getEffect(client, command, `${repo}/branches/${encodedBase}`);
   if (branch.outcome.status === "error") return branch.outcome;
   if (field(branch.body, "enable_status_check") !== true) return [];
   const contexts = array(field(branch.body, "status_check_contexts")).filter(
