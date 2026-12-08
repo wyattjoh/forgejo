@@ -4,6 +4,7 @@ import {
   createCommandCatalog,
   type ForgejoClient,
   type CommandDefinition,
+  type CommandOutcome,
 } from "@wyattjoh/forgejo";
 import { Server, type CallToolResult, type Tool } from "@modelcontextprotocol/server";
 import { z } from "zod";
@@ -191,11 +192,70 @@ export function catalogTool(config: McpConfig, definition: CommandDefinition) {
     },
   };
 }
+type StandardTool = {
+  tool: ReturnType<typeof catalogTool>["tool"];
+  schema: z.ZodType<Record<string, unknown>>;
+  command: CommandDefinition | undefined;
+  run(
+    user: AuthenticatedUser,
+    client: ForgejoClient,
+    args: Record<string, unknown>,
+  ): Promise<CommandOutcome>;
+};
+
+/**
+ * Derives the shared, non-Tasks tool registrations for either MCP server.
+ */
+export function standardTools(config: McpConfig): StandardTool[] {
+  return [
+    ...mcpCatalog(config).map((definition): StandardTool => ({
+      ...catalogTool(config, definition),
+      command: definition,
+      run: (user, client, args) => {
+        const { input, invoke } = catalogInvocation(config, user, client, args);
+        return invoke(definition.name, input);
+      },
+    })),
+    ...exploreTools().map((explore): StandardTool => ({
+      command: undefined,
+      schema: explore.schema,
+      run: (_user, client, args) => explore.run(client, args),
+      tool: {
+        name: explore.name,
+        description: `${explore.description}. Operates on ${config.forgejoHost} as the signed-in Forgejo user.`,
+        inputSchema: inputSchema(explore.schema),
+        annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+      },
+    })),
+  ];
+}
+
+/**
+ * Describes the Tasks-only watch without registering its protocol handlers.
+ */
+export function watchDescriptor(config: McpConfig): StandardTool["tool"] {
+  return {
+    name: watchPrName,
+    description: `${watchPrDescription}. Operates on ${config.forgejoHost} as the signed-in Forgejo user.`,
+    inputSchema: inputSchema(watchPrSchema),
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+  };
+}
+
 /** Finished watches stay readable for an hour past their deadline. */
 const retentionMinutes = 60;
 
+/**
+ * Standard tool handlers used behind the legacy SDK's HTTP framing.
+ */
+export type LegacyToolHandlers = {
+  list(): Promise<{ tools: Tool[] }>;
+  call(name: string, args: Record<string, unknown>): Promise<CallToolResult>;
+};
+
 export type McpServerOptions = {
   connect?: typeof connectForgejo;
+  legacyTools?: LegacyToolHandlers | undefined;
   /** Enables the tasks extension and watch_pr; without it neither is offered. */
   tasks?: TaskStore | undefined;
 };
@@ -205,7 +265,7 @@ export function createMcpServer(
   config: McpConfig,
   user: AuthenticatedUser,
   signal: AbortSignal,
-  { connect, tasks }: McpServerOptions = {},
+  { connect, tasks, legacyTools }: McpServerOptions = {},
 ): Server {
   const server = new Server(
     { name: "forgejo", version: packageJson.version },
@@ -216,35 +276,17 @@ export function createMcpServer(
   let client: Promise<ForgejoClient> | undefined;
   const connected = () => (client ??= connectAuthenticated(config, user, signal, connect));
   const owner: TaskOwner = { identityId: user.identity.id, clientId: user.clientId };
-  const watchTool: Tool = {
-    name: watchPrName,
-    description: `${watchPrDescription}. Operates on ${config.forgejoHost} as the signed-in Forgejo user.`,
-    inputSchema: inputSchema(watchPrSchema),
-    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
-  };
-  const catalogTools = mcpCatalog(config).map((definition) => ({
-    ...catalogTool(config, definition),
-    run: (client: ForgejoClient, args: Record<string, unknown>) => {
-      const { input, invoke } = catalogInvocation(config, user, client, args);
-      return invoke(definition.name, input);
-    },
-  }));
-  const tools = [
-    ...catalogTools,
-    ...exploreTools().map((explore) => ({
-      schema: explore.schema,
-      run: explore.run,
-      tool: {
-        name: explore.name,
-        description: `${explore.description}. Operates on ${config.forgejoHost} as the signed-in Forgejo user.`,
-        inputSchema: inputSchema(explore.schema),
-        annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
-      },
-    })),
-  ];
-  server.setRequestHandler("tools/list", async (_request, ctx) => ({
-    tools: [...tools.map(({ tool }) => tool), ...(tasks && declaresTasks(ctx) ? [watchTool] : [])],
-  }));
+  const watchTool = watchDescriptor(config);
+  const tools = standardTools(config);
+  server.setRequestHandler("tools/list", async (_request, ctx) => {
+    if (legacyTools) return legacyTools.list();
+    return {
+      tools: [
+        ...tools.map(({ tool }) => tool),
+        ...(tasks && declaresTasks(ctx) ? [watchTool] : []),
+      ],
+    };
+  });
   /** Re-evaluates a working watch with the caller's current Forgejo token. */
   const pollWatch = async (task: TaskRecord): Promise<TaskProgress> => {
     const payload = task.payload as WatchPayload;
@@ -303,12 +345,14 @@ export function createMcpServer(
       }
     }
     const entry = tools.find(({ tool }) => tool.name === request.params.name);
+    if (legacyTools && !entry?.command?.mutation)
+      return legacyTools.call(request.params.name, request.params.arguments ?? {});
     if (!entry)
       return { content: [{ type: "text", text: "Unknown or unauthorized tool" }], isError: true };
     const parsed = entry.schema.safeParse(request.params.arguments ?? {});
     if (!parsed.success) return toolFailure("Invalid tool arguments");
     try {
-      const outcome = await entry.run(await connected(), parsed.data);
+      const outcome = await entry.run(user, await connected(), parsed.data);
       for (const step of outcome.next_steps) {
         if (step.action === "approve") {
           step.grant = `${step.grant}.${approvalMac(step.grant, user, config.approvalKey)}`;

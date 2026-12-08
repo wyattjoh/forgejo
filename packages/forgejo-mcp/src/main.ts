@@ -37,7 +37,11 @@ const stop = async () => {
   stopping = true;
   clearInterval(cleanup);
   await server.stop();
-  store.close();
+  try {
+    await handler.dispose();
+  } finally {
+    store.close();
+  }
 };
 process.on("SIGTERM", stop);
 process.on("SIGINT", stop);

@@ -106,6 +106,26 @@ that checks the exchange wire contract. Before wider
 use, connect your target MCP client, confirm the step-up to `forgejo:write` works, and verify the
 intended read/write policy.
 
+## Effect MCP compatibility testing
+
+The Bun service still selects the SDK path by default. The authenticated HTTP application can
+exercise the replacement via `createApp(..., { effectStandardTools: true })` (the fifth argument).
+Effect serves `server/discover`, `tools/list`, and read-only `tools/call`, using the same tool
+schemas and Forgejo core as the SDK path. Both paths share the existing HTTP admission, OAuth,
+and database handling.
+
+- Legacy clients keep the SDK's stateless HTTP framing for initialization, notifications, batches,
+  and JSON replies. Effect 4.2's 2025 HTTP adapters are sessionful. The legacy framing delegates
+  standard listings and reads to Effect, so it does not maintain a separate tool implementation.
+- The modern SDK remains responsible for its routing and envelope errors, and for `tools/list`
+  when a cursor is supplied (the existing handler ignores cursors, but Effect rejects them).
+  Mutations, the Tasks protocol and `watch_pr`, and other non-migrated methods keep their existing
+  handlers. Effect still advertises the same tool and extension discovery surface.
+
+`bun test test/mcp-oauth.test.ts` checks both eras at the authenticated `/mcp` endpoint, including
+legacy negotiation and stateless batches, modern validation errors, and reopening an existing
+SQLite database with Effect opted in.
+
 ## Native Nix packaging
 
 `default.nix` builds the CLI and MCP adapters from the same core library. Pass the deployment's

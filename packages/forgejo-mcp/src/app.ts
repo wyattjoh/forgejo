@@ -1,5 +1,8 @@
 import {
+  classifyInboundRequest,
+  CLIENT_CAPABILITIES_META_KEY,
   createMcpHandler,
+  isJsonContentType,
   isLegacyRequest,
   WebStandardStreamableHTTPServerTransport,
   type AuthInfo,
@@ -9,20 +12,15 @@ import type { connectForgejo } from "@wyattjoh/forgejo";
 import type { McpConfig } from "./config";
 import { createEffectTransport } from "./effect-transport";
 import { AuthFailure, type AuthenticatedUser, type McpAuth } from "./auth";
-import type { TaskStore } from "./tasks";
-import { createMcpServer, mutationToolNames } from "./tools";
+import { TASKS_EXTENSION, type TaskStore } from "./tasks";
+import { watchPrName } from "./watch";
+import { createMcpServer, mutationToolNames, type LegacyToolHandlers } from "./tools";
 
 /**
  * Whether a JSON-RPC body (single message or batch) calls one of the mutation tools.
  */
-function callsMutation(body: Uint8Array, mutations: Set<string>): boolean {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(new TextDecoder().decode(body));
-  } catch {
-    return false;
-  }
-  return (Array.isArray(parsed) ? parsed : [parsed]).some((message) => {
+function callsMutation(body: unknown, mutations: Set<string>): boolean {
+  return (Array.isArray(body) ? body : [body]).some((message) => {
     const call = message as { method?: unknown; params?: { name?: unknown } } | null;
     return (
       call?.method === "tools/call" &&
@@ -37,13 +35,18 @@ export type ServerFactory = (
   user: AuthenticatedUser,
   signal: AbortSignal,
   tasks: TaskStore | undefined,
+  legacyTools?: LegacyToolHandlers,
 ) => Server;
 
-/** Opt-in options for exercising the authenticated Effect MCP tracer alongside the SDK. */
+/**
+ * Opt-in options for exercising authenticated Effect MCP alongside the shipping SDK path.
+ */
 export type McpAppOptions = {
   /** Serve only the repo_view tracer for modern requests. Legacy clients still use the SDK. */
   effectRepoView?: boolean;
-  /** Override the tracer's Forgejo connection for tests. */
+  /** Opt into Effect for standard discovery and read-only tools. */
+  effectStandardTools?: boolean;
+  /** Override Effect's Forgejo connection for tests. */
   connect?: typeof connectForgejo;
 };
 
@@ -52,18 +55,25 @@ export function createApp(
   config: McpConfig,
   auth: McpAuth,
   tasks?: TaskStore,
-  serverFactory: ServerFactory = (options, user, signal, tasks) =>
-    createMcpServer(options, user, signal, { tasks }),
-  { effectRepoView = false, connect }: McpAppOptions = {},
+  serverFactory: ServerFactory = (options, user, signal, tasks, legacyTools) =>
+    createMcpServer(options, user, signal, { tasks, legacyTools }),
+  { effectRepoView = false, effectStandardTools = false, connect }: McpAppOptions = {},
 ) {
-  const effect = effectRepoView ? createEffectTransport(config, connect) : undefined;
+  const effect =
+    effectStandardTools || effectRepoView
+      ? createEffectTransport(
+          config,
+          connect,
+          effectStandardTools ? "standard" : "tracer",
+          tasks !== undefined,
+        )
+      : undefined;
   const mutations = mutationToolNames(config);
   // No per-peer limit on /mcp: behind the Funnel sidecar every client shares one socket peer.
   // Verification is offline and the JWKS refetch has a cooldown; the one expensive step, the
   // Forgejo token exchange, is limited per user inside ClerkAuth.
-  // 2026-07-28 traffic goes through the SDK entry, which builds a fresh server per request and
-  // owns discovery, envelope and routing-header validation. JSON responses keep each call a
-  // single exchange.
+  // The SDK owns modern exchanges by default, and compatible replies for requests outside
+  // the opt-in Effect path. Keep its JSON mode for a single exchange per call.
   const modern = createMcpHandler(
     ({ authInfo, requestInfo }) =>
       serverFactory(
@@ -77,7 +87,13 @@ export function createApp(
   // 2025-era clients keep the stateless JSON wiring they had before; the SDK's own legacy
   // fallback would answer them over SSE.
   const legacy = async (request: Request, user: AuthenticatedUser, authInfo: AuthInfo) => {
-    const server = serverFactory(config, user, request.signal, tasks);
+    const server = serverFactory(
+      config,
+      user,
+      request.signal,
+      tasks,
+      effectStandardTools ? effect?.legacyTools(user, request.signal) : undefined,
+    );
     const transport = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true });
     try {
       await server.connect(transport);
@@ -86,7 +102,7 @@ export function createApp(
       await server.close();
     }
   };
-  return async (request: Request): Promise<Response> => {
+  const fetch = async (request: Request): Promise<Response> => {
     const signal = request.signal;
     const url = new URL(request.url);
     if (
@@ -121,7 +137,7 @@ export function createApp(
         }),
       );
     if (url.pathname === "/healthz") return respond(Response.json({ status: "ok" }));
-    let write = false;
+    let parsedBody: unknown;
     if (request.method === "POST") {
       // Reading the bounded body here also protects the SDK's JSON parser.
       const reader = request.body?.getReader();
@@ -146,14 +162,18 @@ export function createApp(
         offset += chunk.byteLength;
       }
       request = new Request(request, { method: "POST", body, signal: request.signal });
-      write = callsMutation(body, mutations);
+      try {
+        parsedBody = JSON.parse(new TextDecoder().decode(body));
+      } catch {
+        // The protocol handler still owns the parse error response.
+      }
     }
     const authResponse = await auth.handle(request);
     if (authResponse) return respond(authResponse);
     if (url.pathname !== "/mcp") return respond(new Response("Not found", { status: 404 }));
     let user;
     try {
-      user = await auth.authenticate(request, { write });
+      user = await auth.authenticate(request, { write: callsMutation(parsedBody, mutations) });
     } catch (error) {
       return respond(
         auth.challenge(error instanceof AuthFailure ? error : new AuthFailure("server_error")),
@@ -163,8 +183,14 @@ export function createApp(
       return respond(
         new Response("Method not allowed", { status: 405, headers: { Allow: "POST" } }),
       );
-    const isLegacy = await isLegacyRequest(request);
-    if (effect && !isLegacy) return respond(await effect(request, user, signal));
+    const isLegacy = await isLegacyRequest(request, parsedBody);
+    if (effect && !isLegacy) {
+      if (!effectStandardTools) return respond(await effect.fetch(request, user, signal));
+      const admission = standardModernRequest(request, parsedBody, mutations, tasks !== undefined);
+      if (admission) {
+        return respond(await effect.fetchStandard(request, user, signal, admission));
+      }
+    }
     const authInfo: AuthInfo = {
       token: request.headers.get("authorization")!.replace(/^Bearer /i, ""),
       clientId: user.clientId,
@@ -175,4 +201,57 @@ export function createApp(
       isLegacy ? await legacy(request, user, authInfo) : await modern.fetch(request, { authInfo }),
     );
   };
+  return Object.assign(fetch, {
+    dispose: async () => {
+      await Promise.all([modern.close(), effect?.dispose()]);
+    },
+  });
+}
+
+/** Leave rejected modern envelopes with the SDK so its exact HTTP and RPC errors survive. */
+function standardModernRequest(
+  request: Request,
+  body: unknown,
+  mutations: Set<string>,
+  hasTasks: boolean,
+) {
+  if (!isJsonContentType(request.headers.get("content-type") ?? undefined)) return;
+  const protocolVersionHeader = request.headers.get("mcp-protocol-version") ?? undefined;
+  const mcpMethodHeader = request.headers.get("mcp-method") ?? undefined;
+  const mcpNameHeader = request.headers.get("mcp-name") ?? undefined;
+  if (protocolVersionHeader !== "2026-07-28" || !mcpMethodHeader) return;
+  const route = classifyInboundRequest({
+    httpMethod: request.method,
+    protocolVersionHeader,
+    mcpMethodHeader,
+    ...(mcpNameHeader === undefined ? {} : { mcpNameHeader }),
+    body,
+  });
+  if (
+    route.kind !== "modern" ||
+    route.messageKind !== "request" ||
+    mcpMethodHeader !== route.message.method
+  )
+    return;
+  const { method, params } = route.message;
+  if (method === "tools/call") {
+    const name = params?.name;
+    const args = params?.arguments;
+    if (
+      typeof name !== "string" ||
+      name !== mcpNameHeader ||
+      mutations.has(name) ||
+      (hasTasks && name === watchPrName)
+    )
+      return;
+    if (args !== undefined && (args === null || typeof args !== "object" || Array.isArray(args)))
+      return;
+  } else if (method === "tools/list") {
+    // The SDK currently ignores cursors; Effect rejects them.
+    if (params?.cursor !== undefined) return;
+  } else if (method !== "server/discover") return;
+  const capabilities = params?._meta?.[CLIENT_CAPABILITIES_META_KEY] as
+    | { extensions?: Record<string, unknown> }
+    | undefined;
+  return { method, declaresTasks: capabilities?.extensions?.[TASKS_EXTENSION] !== undefined };
 }
