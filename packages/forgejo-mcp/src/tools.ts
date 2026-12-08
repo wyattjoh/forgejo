@@ -7,6 +7,8 @@ import {
 } from "@wyattjoh/forgejo";
 import { Server, type CallToolResult, type Tool } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { Effect } from "effect";
+import { repoView, repoViewClientLayer } from "@wyattjoh/forgejo";
 import type { AuthenticatedUser } from "./auth";
 import { cacheSwagger } from "./swagger-cache";
 import { exploreTools, toolResult } from "./explore";
@@ -137,6 +139,8 @@ export type McpServerOptions = {
   connect?: typeof connectForgejo;
   /** Enables the tasks extension and watch_pr; without it neither is offered. */
   tasks?: TaskStore | undefined;
+  /** Opt-in Effect execution for repo view; normal production routing remains unchanged. */
+  effectRepoView?: boolean;
 };
 
 /** A fresh server per HTTP request; tool schemas derive from the shared command catalog. */
@@ -144,7 +148,7 @@ export function createMcpServer(
   config: McpConfig,
   user: AuthenticatedUser,
   signal: AbortSignal,
-  { connect = connectCached, tasks }: McpServerOptions = {},
+  { connect = connectCached, tasks, effectRepoView = false }: McpServerOptions = {},
 ): Server {
   const server = new Server(
     { name: "forgejo", version: packageJson.version },
@@ -187,14 +191,18 @@ export function createMcpServer(
       schema,
       run: (connected: ForgejoClient, args: Record<string, unknown>) => {
         const { _approval, _dry_run, ...input } = args;
-        return connected.invoke(definition.name, input, {
-          approval: unwrapApproval(
-            typeof _approval === "string" ? _approval : undefined,
-            user,
-            config.approvalKey,
-          ),
-          dryRun: _dry_run === true,
-        });
+        const approval = unwrapApproval(
+          typeof _approval === "string" ? _approval : undefined,
+          user,
+          config.approvalKey,
+        );
+        const invoke = (command: string, args: Record<string, unknown>) =>
+          connected.invoke(command, args, { approval, dryRun: _dry_run === true });
+        if (definition.name === "repo view" && effectRepoView)
+          return Effect.runPromise(
+            repoView(input).pipe(Effect.provide(repoViewClientLayer({ invoke }))),
+          );
+        return invoke(definition.name, input);
       },
       tool: {
         name: definition.name.replaceAll(" ", "_"),

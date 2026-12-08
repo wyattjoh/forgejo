@@ -16,12 +16,16 @@ import {
 import { schemaVersion } from "@wyattjoh/forgejo/internal/runtime";
 import { buildStamp, cliVersion, versionLine } from "./version";
 import type { HumanInterface } from "./human-interface";
+import { Effect } from "effect";
+import { repoView, repoViewClientLayer, type RepoViewClient } from "@wyattjoh/forgejo";
 
 /** Dependencies injected at the Human and Request CLI boundary. */
 export type CliDependencies = {
   capabilities: CapabilitySet;
   catalog: CommandDefinition[];
   human: HumanInterface | undefined;
+  /** Opt-in Effect execution seam for the existing read-only repo view leaf. */
+  effectRepoView?: RepoViewClient["Service"];
 };
 
 type ParsedHumanCommand = {
@@ -207,7 +211,13 @@ export async function run(
   let outcome =
     "status" in decoded
       ? decoded
-      : await execute(decoded, dependencies.catalog, dependencies.capabilities);
+      : decoded.command === "repo view" && dependencies.effectRepoView
+        ? await Effect.runPromise(
+            repoView(decoded.input).pipe(
+              Effect.provide(repoViewClientLayer(dependencies.effectRepoView)),
+            ),
+          )
+        : await execute(decoded, dependencies.catalog, dependencies.capabilities);
   if (!typedMode && !("status" in decoded) && outcome.error?.code === "host.required") {
     const profiles = await dependencies.capabilities.host?.profiles();
     const selectedHost =
