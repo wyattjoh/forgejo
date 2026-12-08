@@ -177,6 +177,30 @@ test("Human repo edit keeps planning, approval, and leaf-local flags with the Ef
   );
 }, 15_000);
 
+test("Human pr review keeps the verdict when the write grant is appended", async () => {
+  await withCli(Response.json({ id: 11 }, { status: 201 }), async ({ host, sends, run }) => {
+    const args = ["pr", "review", "7", "--repo", repository, "--host", host, "--approve"];
+    const refused = await run(args);
+    expect(refused.exit).toBe(1);
+    expect(refused.stderr).toContain("approval.required");
+    const grant = approval(await run([...args, "--agent"]), "pull_request.review");
+    expect(sends).toEqual([]);
+
+    const reviewed = await run([...args, "--approve", grant]);
+    expect(reviewed.exit).toBe(0);
+    expect(reviewed.stderr).toBe("");
+    expect(reviewed.stdout).toContain("succeeded");
+    expect(sends).toEqual([
+      {
+        method: "POST",
+        path: `${repositoryPath}/pulls/7/reviews`,
+        authorization,
+        body: { event: "APPROVED" },
+      },
+    ]);
+  });
+}, 15_000);
+
 test("Agent pr review distinguishes the review action from the write grant", async () => {
   await withCli(Response.json({ id: 11 }, { status: 201 }), async ({ host, sends, run }) => {
     const args = ["pr", "review", "7", "--repo", repository, "--host", host, "--agent"];

@@ -402,7 +402,8 @@ async function decodeEffectHuman(
     (command, positionals, options, approvals) => {
       const input = optionInput(options);
       assignPositionals(command, positionals, input, false);
-      if (command === "pr review" && approvals.at(-1) === true) input.approve = true;
+      // A bare --approve selects the review verdict even when the write grant follows it.
+      if (command === "pr review" && approvals.includes(true)) input.approve = true;
       parsed = {
         command,
         input,
