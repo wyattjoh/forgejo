@@ -1026,58 +1026,73 @@ test("2026-07-28 clients discover the server, list tools, and call them over HTT
   expect(mismatched.status).toBe(400);
 });
 
-test("the opt-in Effect HTTP server discovers and calls the authenticated repo_view tracer", async () => {
-  const sdk = fixture({ readOnly: true });
-  const effect = fixture({ readOnly: true }, ":memory:", true);
-  const token = await mint({ scope: "forgejo:read" });
-  const params = { name: "repo_view", arguments: { repo: "alice/demo" } };
+test.each(["application/json, text/event-stream", "application/json", "absent"])(
+  "the opt-in Effect HTTP server discovers and calls the authenticated repo_view tracer (Accept: %s)",
+  async (accept) => {
+    const sdk = fixture({ readOnly: true });
+    const effect = fixture({ readOnly: true }, ":memory:", true);
+    const token = await mint({ scope: "forgejo:read" });
+    const params = { name: "repo_view", arguments: { repo: "alice/demo" } };
 
-  const unauthorized = await effect.modern("invalid", "tools/call", params);
-  expect(unauthorized.status).toBe(401);
-  expect(effect.state.exchanges).toBe(0);
+    const modern = async (target: typeof sdk, ...args: Parameters<typeof sdk.modernRequest>) => {
+      const request = target.modernRequest(...args);
+      if (accept === "absent") request.headers.delete("Accept");
+      else request.headers.set("Accept", accept);
+      const response = await target.app(request);
+      return { status: response.status, body: await response.json() };
+    };
 
-  const discovery = await effect.modern(token, "server/discover");
-  expect(discovery).toMatchObject({
-    status: 200,
-    body: { result: { supportedVersions: ["2026-07-28"], capabilities: { tools: {} } } },
-  });
+    const unauthorized = await modern(effect, "invalid", "tools/call", params);
+    expect(unauthorized.status).toBe(401);
+    expect(effect.state.exchanges).toBe(0);
 
-  const sdkList = await sdk.modern(token, "tools/list");
-  const sdkTool = (
-    sdkList.body.result.tools as { name: string; annotations: Record<string, boolean> }[]
-  ).find(({ name }) => name === "repo_view");
-  expect(sdkTool).toBeDefined();
-  const effectList = await effect.modern(token, "tools/list");
-  expect(effectList).toMatchObject({
-    status: 200,
-    body: { jsonrpc: "2.0", id: 1, result: { resultType: "complete" } },
-  });
-  // Effect projects the protocol default for an omitted idempotentHint as an explicit false.
-  expect(effectList.body.result.tools).toEqual([
-    { ...sdkTool, annotations: { idempotentHint: false, ...sdkTool?.annotations } },
-  ]);
+    const discovery = {
+      status: 200,
+      body: { result: { supportedVersions: ["2026-07-28"], capabilities: { tools: {} } } },
+    };
+    expect(await modern(sdk, token, "server/discover")).toMatchObject(discovery);
+    expect(await modern(effect, token, "server/discover")).toMatchObject(discovery);
 
-  const sdkCall = await sdk.modern(token, "tools/call", params);
-  expect(sdkCall.body.result).toMatchObject({
-    resultType: "complete",
-    isError: false,
-    structuredContent: { status: "success" },
-  });
-  expect(await effect.modern(token, "tools/call", params)).toEqual(sdkCall);
+    const sdkList = await modern(sdk, token, "tools/list");
+    const sdkTool = (
+      sdkList.body.result.tools as { name: string; annotations: Record<string, boolean> }[]
+    ).find(({ name }) => name === "repo_view");
+    expect(sdkTool).toBeDefined();
+    const effectList = await modern(effect, token, "tools/list");
+    expect(effectList).toMatchObject({
+      status: 200,
+      body: { jsonrpc: "2.0", id: 1, result: { resultType: "complete" } },
+    });
+    // Effect projects the protocol default for an omitted idempotentHint as an explicit false.
+    expect(effectList.body.result.tools).toEqual([
+      { ...sdkTool, annotations: { idempotentHint: false, ...sdkTool?.annotations } },
+    ]);
 
-  const invalid = { ...params, arguments: { ...params.arguments, host: "https://other.example" } };
-  expect(await effect.modern(token, "tools/call", invalid)).toEqual(
-    await sdk.modern(token, "tools/call", invalid),
-  );
-  const mismatched = effect.modernRequest(token, "tools/call", params);
-  mismatched.headers.set("Mcp-Name", "issue_create");
-  expect((await effect.app(mismatched)).status).toBe(400);
-  const unsupported = await effect.modern(token, "tools/call", { name: "repo_list" });
-  expect(unsupported.body.error.code).toBe(-32602);
+    const sdkCall = await modern(sdk, token, "tools/call", params);
+    expect(sdkCall.body.result).toMatchObject({
+      resultType: "complete",
+      isError: false,
+      structuredContent: { status: "success" },
+    });
+    expect(await modern(effect, token, "tools/call", params)).toEqual(sdkCall);
 
-  const legacyList = await effect.rpc(token, "tools/list");
-  expect(legacyList.tools).toContainEqual(expect.objectContaining({ name: "repo_list" }));
-});
+    const invalid = {
+      ...params,
+      arguments: { ...params.arguments, host: "https://other.example" },
+    };
+    expect(await modern(effect, token, "tools/call", invalid)).toEqual(
+      await modern(sdk, token, "tools/call", invalid),
+    );
+    const mismatched = effect.modernRequest(token, "tools/call", params);
+    mismatched.headers.set("Mcp-Name", "issue_create");
+    expect((await effect.app(mismatched)).status).toBe(400);
+    const unsupported = await modern(effect, token, "tools/call", { name: "repo_list" });
+    expect(unsupported.body.error.code).toBe(-32602);
+
+    const legacyList = await effect.rpc(token, "tools/list");
+    expect(legacyList.tools).toContainEqual(expect.objectContaining({ name: "repo_list" }));
+  },
+);
 
 test("the Effect HTTP transport keeps overlapping identities and cancellation request-scoped", async () => {
   const effect = fixture({ readOnly: true }, ":memory:", true);

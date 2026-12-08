@@ -63,6 +63,14 @@ export function createEffectTransport(
     }),
     { disableLogger: true },
   );
-  return (request: Request, user: AuthenticatedUser, signal: AbortSignal) =>
-    handler(request, Context.make(AuthorizedRequest, { user, signal }));
+  return (request: Request, user: AuthenticatedUser, signal: AbortSignal) => {
+    // The modern SDK's JSON route does not require Accept. Supply both media types
+    // to Effect's internal POST adapter; this tracer does not send notifications.
+    const headers = new Headers(request.headers);
+    headers.set("Accept", "application/json, text/event-stream");
+    return handler(
+      new Request(request, { headers, signal }),
+      Context.make(AuthorizedRequest, { user, signal }),
+    );
+  };
 }
