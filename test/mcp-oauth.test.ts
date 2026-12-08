@@ -1343,98 +1343,144 @@ test.each([true, "standard"] as const)(
   },
 );
 
-test("the authenticated Effect workflow tool shares approvals, scope and outcomes with the SDK", async () => {
-  const sends: unknown[] = [];
-  let dropConnection = false;
-  const upstream = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    async fetch(request, server) {
-      expect(request.method).toBe("POST");
-      expect(new URL(request.url).pathname).toBe(
-        "/api/v1/repos/alice/demo/actions/workflows/ci.yml/dispatches",
+test.each([false, "standard"] as const)(
+  "the authenticated Effect workflow tool shares approvals, scope and outcomes with the SDK (standard mode: %s)",
+  async (mode) => {
+    const sends: unknown[] = [];
+    let dropConnection = false;
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request, server) {
+        expect(request.method).toBe("POST");
+        expect(new URL(request.url).pathname).toBe(
+          "/api/v1/repos/alice/demo/actions/workflows/ci.yml/dispatches",
+        );
+        expect(request.headers.get("authorization")).toStartWith("token forgejo-");
+        sends.push(await request.json());
+        if (dropConnection) await server.stop(true);
+        return Response.json({ id: 7, run_number: 3 }, { status: 201 });
+      },
+    });
+    try {
+      const origin = `http://127.0.0.1:${upstream.port}`;
+      const sdk = fixture({}, ":memory:", false, { origin, effect: false });
+      const effect = fixture({}, ":memory:", mode, { origin, effect: true });
+      const readOnly = fixture({ readOnly: true }, ":memory:", false, { origin, effect: true });
+      const writer = await mint();
+      if (mode === "standard") {
+        const params = { name: "repo_view", arguments: { repo: "alice/demo" } };
+        expect(await effect.modern(writer, "tools/call", params)).toEqual(
+          await sdk.modern(writer, "tools/call", params),
+        );
+        expect(effect.effectConnections()).toBe(1);
+        expect(effect.sdkServers()).toBe(0);
+      }
+      const call = (server: typeof sdk, token: string, extra: Record<string, unknown> = {}) =>
+        server.modern(token, "tools/call", {
+          name: "workflow_run",
+          arguments: { repo: "alice/demo", workflow: "ci.yml", ref: "main", ...extra },
+        });
+      expect((await call(effect, "invalid")).status).toBe(401);
+      expect((await call(effect, await mint({ scope: "forgejo:read" }))).status).toBe(403);
+      expect((await call(readOnly, writer)).body.result).toMatchObject({ isError: true });
+      expect(await call(effect, writer, { host: "http://127.0.0.1:1" })).toEqual(
+        await call(sdk, writer, { host: "http://127.0.0.1:1" }),
       );
-      expect(request.headers.get("authorization")).toStartWith("token forgejo-");
-      sends.push(await request.json());
-      if (dropConnection) await server.stop(true);
-      return Response.json({ id: 7, run_number: 3 }, { status: 201 });
-    },
-  });
-  try {
-    const origin = `http://127.0.0.1:${upstream.port}`;
-    const sdk = fixture({}, ":memory:", false, { origin, effect: false });
-    const effect = fixture({}, ":memory:", false, { origin, effect: true });
-    const readOnly = fixture({ readOnly: true }, ":memory:", false, { origin, effect: true });
-    const writer = await mint();
-    const call = (server: typeof sdk, token: string, extra: Record<string, unknown> = {}) =>
-      server.modern(token, "tools/call", {
+      const dry = await call(effect, writer, { _dry_run: true });
+      expect(dry).toEqual(await call(sdk, writer, { _dry_run: true }));
+      const parameterized = effect.modernRequest(writer, "tools/call", {
         name: "workflow_run",
-        arguments: { repo: "alice/demo", workflow: "ci.yml", ref: "main", ...extra },
+        arguments: { repo: "alice/demo", workflow: "ci.yml", ref: "main", _dry_run: true },
       });
-    expect((await call(effect, "invalid")).status).toBe(401);
-    expect((await call(effect, await mint({ scope: "forgejo:read" }))).status).toBe(403);
-    expect((await call(readOnly, writer)).body.result).toMatchObject({ isError: true });
-    expect(await call(effect, writer, { host: "http://127.0.0.1:1" })).toEqual(
-      await call(sdk, writer, { host: "http://127.0.0.1:1" }),
-    );
-    const dry = await call(effect, writer, { _dry_run: true });
-    expect(dry).toEqual(await call(sdk, writer, { _dry_run: true }));
-    expect(dry.body.result.structuredContent.effects).toMatchObject([{ state: "planned" }]);
-    const planned = await call(effect, writer);
-    expect(planned).toEqual(await call(sdk, writer));
-    expect(planned.body.result).toMatchObject({
-      isError: true,
-      structuredContent: { error: { code: "approval.required" }, effects: [{ state: "planned" }] },
-    });
-    const { _approval } = planned.body.result.structuredContent.error.details.approve;
-    expect(await call(effect, writer, { _approval: `${_approval}tampered` })).toEqual(planned);
-    expect(
-      (await call(effect, await mint({ sub: "user_bob" }), { _approval })).body.result
-        .structuredContent.error.code,
-    ).toBe("approval.required");
-    const malformed = async (target: typeof sdk, header: string, value: string | null) => {
-      const request = target.modernRequest(writer, "tools/call", {
+      parameterized.headers.set("Content-Type", "application/json;q=0");
+      const parameterizedResponse = await effect.app(parameterized);
+      expect({
+        status: parameterizedResponse.status,
+        body: await parameterizedResponse.json(),
+      }).toEqual(dry);
+      expect(dry.body.result.structuredContent.effects).toMatchObject([{ state: "planned" }]);
+      expect(effect.sdkServers()).toBe(0);
+      const effectConnectionsAfterDryRun = effect.effectConnections();
+      const legacyDryRun = {
         name: "workflow_run",
-        arguments: { repo: "alice/demo", workflow: "ci.yml", ref: "main", _approval },
+        arguments: { repo: "alice/demo", workflow: "ci.yml", ref: "main", _dry_run: true },
+      };
+      expect(await effect.rpc(writer, "tools/call", legacyDryRun)).toEqual(
+        await sdk.rpc(writer, "tools/call", legacyDryRun),
+      );
+      expect(effect.sdkServers()).toBe(1);
+      expect(effect.effectConnections()).toBe(effectConnectionsAfterDryRun);
+      const planned = await call(effect, writer);
+      expect(planned).toEqual(await call(sdk, writer));
+      expect(planned.body.result).toMatchObject({
+        isError: true,
+        structuredContent: {
+          error: { code: "approval.required" },
+          effects: [{ state: "planned" }],
+        },
       });
-      if (value === null) request.headers.delete(header);
-      else request.headers.set(header, value);
-      const response = await target.app(request);
-      return { status: response.status, body: await response.json() };
-    };
-    for (const [header, value, status] of [
-      ["Content-Type", "text/plain", 415],
-      ["Mcp-Name", "repo_view", 400],
-      ["Mcp-Name", null, 400],
-      ["Mcp-Method", "tools/list", 400],
-    ] as const) {
-      const expected = await malformed(sdk, header, value);
-      expect(expected.status).toBe(status);
-      expect(await malformed(effect, header, value)).toEqual(expected);
+      const { _approval } = planned.body.result.structuredContent.error.details.approve;
+      expect(await call(effect, writer, { _approval: `${_approval}tampered` })).toEqual(planned);
+      expect(
+        (await call(effect, await mint({ sub: "user_bob" }), { _approval })).body.result
+          .structuredContent.error.code,
+      ).toBe("approval.required");
+      const malformed = async (target: typeof sdk, header: string, value: string | null) => {
+        const request = target.modernRequest(writer, "tools/call", {
+          name: "workflow_run",
+          arguments: { repo: "alice/demo", workflow: "ci.yml", ref: "main", _approval },
+        });
+        if (value === null) request.headers.delete(header);
+        else request.headers.set(header, value);
+        const response = await target.app(request);
+        return { status: response.status, body: await response.json() };
+      };
+      for (const [header, value, status] of [
+        ["Content-Type", "text/plain", 415],
+        ["Mcp-Name", "repo_view", 400],
+        ["Mcp-Name", null, 400],
+        ["Mcp-Method", "tools/list", 400],
+      ] as const) {
+        const expected = await malformed(sdk, header, value);
+        expect(expected.status).toBe(status);
+        expect(await malformed(effect, header, value)).toEqual(expected);
+      }
+      const malformedArguments = (target: typeof sdk, args: unknown) =>
+        target.modern(writer, "tools/call", { name: "workflow_run", arguments: args });
+      for (const args of [null, [], "invalid"]) {
+        const expected = await malformedArguments(sdk, args);
+        expect(expected).toMatchObject({ status: 200, body: { error: { code: -32602 } } });
+        expect(await malformedArguments(effect, args)).toEqual(expected);
+      }
+      expect(sends).toHaveLength(0);
+      const sdkServersBeforeWrites = effect.sdkServers();
+      const effectConnectionsBeforeWrites = effect.effectConnections();
+      const succeeded = await call(effect, writer, { _approval });
+      expect(succeeded).toEqual(await call(sdk, writer, { _approval }));
+      expect(succeeded.body.result.structuredContent).toMatchObject({
+        status: "success",
+        result: { run: { id: 7, index_in_repo: 3 } },
+        effects: [{ state: "succeeded" }],
+      });
+      expect(sends).toEqual(Array(2).fill({ ref: "main", inputs: {}, return_run_info: true }));
+      dropConnection = true;
+      const interrupted = await call(effect, writer, { _approval });
+      expect(interrupted.status).toBe(200);
+      expect(interrupted.body.result.structuredContent).toMatchObject({
+        status: "error",
+        error: { code: "actions.network" },
+        effects: [{ state: "unknown", details: { transmitted: true } }],
+        next_steps: [],
+      });
+      expect(sends).toHaveLength(3);
+      expect(effect.sdkServers()).toBe(sdkServersBeforeWrites);
+      expect(effect.effectConnections()).toBe(effectConnectionsBeforeWrites + 2);
+    } finally {
+      upstream.stop(true);
     }
-    expect(sends).toHaveLength(0);
-    const succeeded = await call(effect, writer, { _approval });
-    expect(succeeded).toEqual(await call(sdk, writer, { _approval }));
-    expect(succeeded.body.result.structuredContent).toMatchObject({
-      status: "success",
-      result: { run: { id: 7, index_in_repo: 3 } },
-      effects: [{ state: "succeeded" }],
-    });
-    expect(sends).toEqual(Array(2).fill({ ref: "main", inputs: {}, return_run_info: true }));
-    dropConnection = true;
-    const interrupted = await call(effect, writer, { _approval });
-    expect(interrupted.status).toBe(200);
-    expect(interrupted.body.result.structuredContent).toMatchObject({
-      status: "error",
-      error: { code: "actions.network" },
-      effects: [{ state: "unknown", details: { transmitted: true } }],
-      next_steps: [],
-    });
-    expect(sends).toHaveLength(3);
-  } finally {
-    upstream.stop(true);
-  }
-});
+  },
+);
 
 test("CORS preflight allows the 2026-07-28 routing headers", async () => {
   const f = fixture();
