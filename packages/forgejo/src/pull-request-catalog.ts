@@ -2,7 +2,7 @@ import { Effect as Fx } from "effect";
 import type { z } from "zod";
 import { authored as a, repositoryFields } from "./authored-input";
 import { commandIO, defineCommand, defineRead, readIO } from "./effect-read";
-import { firstWriteFailure, uncertainWrite } from "./infrastructure";
+import { firstWriteFailure, keepWriteUnconfirmed, uncertainWrite } from "./infrastructure";
 import {
   deliver,
   isErrorCode,
@@ -479,9 +479,8 @@ function merge(): CommandDefinition {
  * refusal to merge at all, so the pull request is asked what happened rather than the status being
  * read as an answer it cannot give.
  *
- * Rethrow to leave the executor to state the plan's own effects if the request was never sent,
- * the Host will not answer the read, or the pull request remains unmerged after a lost answer or
- * a possible scheduled merge. Neither of those last two cases confirms a refusal.
+ * An unanswered reconciliation or a possible scheduled merge leaves the write unresolved,
+ * even when the transport would normally classify its status as a definitive rejection.
  */
 const reconcileMerge = Fx.fn("pr.merge.reconcile")(function* (
   error: unknown,
@@ -491,10 +490,11 @@ const reconcileMerge = Fx.fn("pr.merge.reconcile")(function* (
 ) {
   if (!wasTransmitted(error)) return yield* Fx.fail(error);
   const item = yield* Fx.result(commandIO(() => pull(input, resolved)));
-  if (item._tag === "Failure") return yield* Fx.fail(error);
+  if (item._tag === "Failure") return yield* Fx.fail(keepWriteUnconfirmed(error));
   const details = uncertainWrite(error);
   if (!item.success.merged) {
-    if (details || input.when_checks_succeed === true) return yield* Fx.fail(error);
+    if (details || input.when_checks_succeed === true)
+      return yield* Fx.fail(keepWriteUnconfirmed(error));
     return yield* Fx.fail({
       ...partial(error, "Merging the pull request failed"),
       effects: mergeEffects(input, target).map((effect) => ({

@@ -249,6 +249,17 @@ export function guardedWriteState(error: unknown): "failed" | "unknown" | undefi
 }
 
 /**
+ * Keeps a compound write uncertain when the gateway status cannot account for its inner steps.
+ * @param error The already-transmitted failure, after unsuccessful or inconclusive reconciliation.
+ * @returns The original gateway failure, preserving its public error code and details.
+ */
+export function keepWriteUnconfirmed(error: unknown): unknown {
+  if (typeof error === "object" && error !== null && guardedFailures.has(error))
+    guardedFailures.set(error, "unknown");
+  return error;
+}
+
+/**
  * Reports when a guarded write may have landed but its answer cannot establish the result.
  * @param error A gateway failure.
  * @returns Ledger details for an unknown write, or undefined for a known failure.

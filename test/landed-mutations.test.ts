@@ -302,6 +302,37 @@ test("a merge the Host refused outright reports both effects as failed, not merg
   ]);
 });
 
+test.each([
+  [
+    { delete_branch: true },
+    () => new Response("", { status: 502 }),
+    ["pull_request.merge", "branch.delete"],
+  ],
+  [{ when_checks_succeed: true }, () => pullResponse(false), ["pull_request.merge"]],
+] as const)(
+  "a guarded merge with %o cannot treat a 403 as definitive without reconciliation",
+  async (options, read, actions) => {
+    const calls: string[] = [];
+    const outcome = await approved(
+      "pr merge",
+      { index: 7, merge: true, ...options },
+      createPullRequestCatalog(),
+      pullCapabilities(
+        guardWrites(async (_input, init) => {
+          const method = init?.method ?? "GET";
+          calls.push(method);
+          return method === "POST" ? new Response("", { status: 403 }) : read();
+        }),
+      ),
+    );
+    expect(outcome.error?.code).toBe("auth.required");
+    expect(states(outcome)).toEqual(actions.map((action) => [action, "unknown"]));
+    expect(outcome.effects.every((item) => item.details.transmitted === true)).toBe(true);
+    expect(outcome.next_steps).toEqual([]);
+    expect(calls).toEqual(["POST", "GET"]);
+  },
+);
+
 test("a merge whose outcome the Host will not confirm stays unresolved rather than planned", async () => {
   const outcome = await approved(
     "pr merge",
