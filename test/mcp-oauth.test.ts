@@ -205,7 +205,11 @@ function ciFixture() {
   return { ci, route };
 }
 
-function fixture(settings: Partial<McpConfig> = {}, databasePath = ":memory:") {
+function fixture(
+  settings: Partial<McpConfig> = {},
+  databasePath = ":memory:",
+  effectRepoView = false,
+) {
   const settingsWithDefaults = { ...config, ...settings };
   const store = new TaskDatabase(databasePath, settingsWithDefaults.encryptionKey);
   const { ci, route: ciRoute } = ciFixture();
@@ -223,6 +227,9 @@ function fixture(settings: Partial<McpConfig> = {}, databasePath = ":memory:") {
     issued: new Map<string, { user: { id: number; login: string }; scopes: string[] }>(),
     revoked: new Set<string>(),
     forgejoAuthorizations: [] as string[],
+    beforeRepoRead: undefined as
+      | ((login: string, signal: AbortSignal | undefined) => Promise<void>)
+      | undefined,
   };
   /** Resolves a token the fixture Forgejo issued at its exchange grant; Forgejo accepts nothing else. */
   const forgejoUser = (init: RequestInit | undefined) => {
@@ -341,7 +348,8 @@ function fixture(settings: Partial<McpConfig> = {}, databasePath = ":memory:") {
     const caller = forgejoUser(init);
     if (!caller?.user) return Response.json({ message: "token is required" }, { status: 401 });
     if (url.endsWith("/api/v1/user")) return Response.json(caller.user);
-    if (url.endsWith("/api/v1/repos/alice/demo"))
+    if (url.endsWith("/api/v1/repos/alice/demo")) {
+      await state.beforeRepoRead?.(caller.user.login, init?.signal ?? undefined);
       return Response.json({
         id: 1,
         name: "demo",
@@ -356,6 +364,7 @@ function fixture(settings: Partial<McpConfig> = {}, databasePath = ":memory:") {
         permissions: { admin: true, push: true, pull: true },
         has_issues: true,
       });
+    }
     if (url.endsWith("/api/v1/repos/alice/demo/issues") && init?.method === "POST") {
       if (!caller.scopes.includes("write:issue"))
         return Response.json({ message: "token does not have required scope" }, { status: 403 });
@@ -378,11 +387,13 @@ function fixture(settings: Partial<McpConfig> = {}, databasePath = ":memory:") {
     throw new Error(`Unexpected fixture URL ${init?.method ?? "GET"} ${url}`);
   };
   const clerk = new ClerkAuth(settingsWithDefaults, fetchAdapter);
-  const app = createApp(settingsWithDefaults, clerk, store.tasks, (options, user, signal, tasks) =>
-    createMcpServer(options, user, signal, {
-      tasks,
-      connect: (args) => connectForgejo({ ...args, fetch: fetchAdapter }),
-    }),
+  const connect: typeof connectForgejo = (args) => connectForgejo({ ...args, fetch: fetchAdapter });
+  const app = createApp(
+    settingsWithDefaults,
+    clerk,
+    store.tasks,
+    (options, user, signal, tasks) => createMcpServer(options, user, signal, { tasks, connect }),
+    { effectRepoView, connect },
   );
   const get = (path: string, headers: Record<string, string> = {}) =>
     app(new Request(`https://mcp.example${path}`, { headers }));
@@ -405,7 +416,7 @@ function fixture(settings: Partial<McpConfig> = {}, databasePath = ":memory:") {
     return (await response.json()).result;
   };
   /** A 2026-07-28 request: per-request `_meta` envelope plus the SEP-2243 routing headers. */
-  const modern = async (
+  const modernRequest = (
     token: string,
     method: string,
     params: Record<string, unknown> = {},
@@ -417,35 +428,48 @@ function fixture(settings: Partial<McpConfig> = {}, databasePath = ":memory:") {
         : typeof params.taskId === "string"
           ? params.taskId
           : undefined;
-    const response = await app(
-      new Request("https://mcp.example/mcp", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-          Accept: "application/json, text/event-stream",
-          "MCP-Protocol-Version": "2026-07-28",
-          "Mcp-Method": method,
-          ...(name ? { "Mcp-Name": name } : {}),
-        },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          method,
-          params: {
-            ...params,
-            _meta: {
-              "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-              "io.modelcontextprotocol/clientInfo": { name: "modern-test", version: "1" },
-              "io.modelcontextprotocol/clientCapabilities": capabilities,
-            },
+    return new Request(resource, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": method,
+        ...(name ? { "Mcp-Name": name } : {}),
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method,
+        params: {
+          ...params,
+          _meta: {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": { name: "modern-test", version: "1" },
+            "io.modelcontextprotocol/clientCapabilities": capabilities,
           },
-        }),
+        },
       }),
-    );
+    });
+  };
+  const modern = async (...args: Parameters<typeof modernRequest>) => {
+    const response = await app(modernRequest(...args));
     return { status: response.status, body: await response.json() };
   };
-  return { app, clerk, fetchAdapter, get, rpc, rpcResponse, state, modern, ci, store };
+  return {
+    app,
+    clerk,
+    fetchAdapter,
+    get,
+    rpc,
+    rpcResponse,
+    state,
+    modern,
+    modernRequest,
+    ci,
+    store,
+  };
 }
 
 test("MCP advertises Clerk as its authorization server and serves no OAuth endpoints", async () => {
@@ -1000,6 +1024,96 @@ test("2026-07-28 clients discover the server, list tools, and call them over HTT
     }),
   );
   expect(mismatched.status).toBe(400);
+});
+
+test("the opt-in Effect HTTP server discovers and calls the authenticated repo_view tracer", async () => {
+  const sdk = fixture({ readOnly: true });
+  const effect = fixture({ readOnly: true }, ":memory:", true);
+  const token = await mint({ scope: "forgejo:read" });
+  const params = { name: "repo_view", arguments: { repo: "alice/demo" } };
+
+  const unauthorized = await effect.modern("invalid", "tools/call", params);
+  expect(unauthorized.status).toBe(401);
+  expect(effect.state.exchanges).toBe(0);
+
+  const discovery = await effect.modern(token, "server/discover");
+  expect(discovery).toMatchObject({
+    status: 200,
+    body: { result: { supportedVersions: ["2026-07-28"], capabilities: { tools: {} } } },
+  });
+
+  const sdkList = await sdk.modern(token, "tools/list");
+  const sdkTool = (
+    sdkList.body.result.tools as { name: string; annotations: Record<string, boolean> }[]
+  ).find(({ name }) => name === "repo_view");
+  expect(sdkTool).toBeDefined();
+  const effectList = await effect.modern(token, "tools/list");
+  expect(effectList).toMatchObject({
+    status: 200,
+    body: { jsonrpc: "2.0", id: 1, result: { resultType: "complete" } },
+  });
+  // Effect projects the protocol default for an omitted idempotentHint as an explicit false.
+  expect(effectList.body.result.tools).toEqual([
+    { ...sdkTool, annotations: { idempotentHint: false, ...sdkTool?.annotations } },
+  ]);
+
+  const sdkCall = await sdk.modern(token, "tools/call", params);
+  expect(sdkCall.body.result).toMatchObject({
+    resultType: "complete",
+    isError: false,
+    structuredContent: { status: "success" },
+  });
+  expect(await effect.modern(token, "tools/call", params)).toEqual(sdkCall);
+
+  const invalid = { ...params, arguments: { ...params.arguments, host: "https://other.example" } };
+  expect(await effect.modern(token, "tools/call", invalid)).toEqual(
+    await sdk.modern(token, "tools/call", invalid),
+  );
+  const mismatched = effect.modernRequest(token, "tools/call", params);
+  mismatched.headers.set("Mcp-Name", "issue_create");
+  expect((await effect.app(mismatched)).status).toBe(400);
+  const unsupported = await effect.modern(token, "tools/call", { name: "repo_list" });
+  expect(unsupported.body.error.code).toBe(-32602);
+
+  const legacyList = await effect.rpc(token, "tools/list");
+  expect(legacyList.tools).toContainEqual(expect.objectContaining({ name: "repo_list" }));
+});
+
+test("the Effect HTTP transport keeps overlapping identities and cancellation request-scoped", async () => {
+  const effect = fixture({ readOnly: true }, ":memory:", true);
+  const [alice, bob] = await Promise.all([mint(), mint({ sub: "user_bob" })]);
+  const params = { name: "repo_view", arguments: { repo: "alice/demo" } };
+  const controller = new AbortController();
+  const aliceReading = Promise.withResolvers<AbortSignal | undefined>();
+  const release = Promise.withResolvers<void>();
+  const callers: string[] = [];
+  effect.state.beforeRepoRead = async (login, signal) => {
+    callers.push(login);
+    if (login === "alice") {
+      aliceReading.resolve(signal);
+      await release.promise;
+    }
+    signal?.throwIfAborted();
+  };
+  const aliceCall = effect.app(
+    new Request(effect.modernRequest(alice, "tools/call", params), { signal: controller.signal }),
+  );
+  try {
+    const upstreamSignal = await Promise.race([
+      aliceReading.promise,
+      aliceCall.then(() => {
+        throw new Error("Alice's call finished without reading Forgejo");
+      }),
+    ]);
+    const bobCall = await effect.modern(bob, "tools/call", params);
+    expect(bobCall.body.result).toMatchObject({ isError: false });
+    expect(callers).toEqual(["alice", "bob"]);
+    controller.abort();
+    expect(upstreamSignal?.aborted).toBe(true);
+  } finally {
+    release.resolve();
+  }
+  expect((await aliceCall).status).toBe(499);
 });
 
 test("CORS preflight allows the 2026-07-28 routing headers", async () => {

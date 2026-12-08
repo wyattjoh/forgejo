@@ -7,8 +7,6 @@ import {
 } from "@wyattjoh/forgejo";
 import { Server, type CallToolResult, type Tool } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { Effect } from "effect";
-import { repoView, repoViewClientLayer } from "@wyattjoh/forgejo";
 import type { AuthenticatedUser } from "./auth";
 import { cacheSwagger } from "./swagger-cache";
 import { exploreTools, toolResult } from "./explore";
@@ -118,20 +116,81 @@ function unwrapApproval(
     : undefined;
 }
 
-const failedRequest: CallToolResult = {
-  content: [
-    {
-      type: "text",
-      text: "Forgejo request failed; reconnect if your authorization has expired.",
-    },
-  ],
+/** MCP tool failure with the same text content on either transport. */
+export const toolFailure = (text: string) => ({
+  content: [{ type: "text" as const, text }],
   isError: true,
-};
+});
+
+/** Safe wire error for failures to connect to Forgejo or run a tool. */
+export const failedRequest = toolFailure(
+  "Forgejo request failed; reconnect if your authorization has expired.",
+);
 const minute = 60_000;
 /** One swagger cache for the process, since each HTTP request builds a new server. */
 const swaggerFetch = cacheSwagger(fetch);
 const connectCached: typeof connectForgejo = (options) =>
   connectForgejo({ fetch: swaggerFetch, ...options });
+
+/** Connect the authenticated Forgejo identity, with cancellation from the MCP request. */
+export async function connectAuthenticated(
+  config: McpConfig,
+  user: AuthenticatedUser,
+  signal: AbortSignal,
+  connect: typeof connectForgejo = connectCached,
+): Promise<ForgejoClient> {
+  const client = await connect({ host: config.forgejoHost, token: user.forgejoToken, signal });
+  if (client.profile.identity?.id !== user.identity.id) throw new Error("Forgejo identity changed");
+  return client;
+}
+
+/** Prepare the catalog input and apply the shared MCP control fields at invocation. */
+export function catalogInvocation(
+  config: McpConfig,
+  user: AuthenticatedUser,
+  client: ForgejoClient,
+  args: Record<string, unknown>,
+) {
+  const { _approval, _dry_run, ...input } = args;
+  const approval = unwrapApproval(
+    typeof _approval === "string" ? _approval : undefined,
+    user,
+    config.approvalKey,
+  );
+  const invoke = (command: string, args: Record<string, unknown>) =>
+    client.invoke(command, args, { approval, dryRun: _dry_run === true });
+  return { input, invoke };
+}
+
+/** Build the shared wire descriptor and validator for one exposed catalog leaf. */
+export function catalogTool(config: McpConfig, definition: CommandDefinition) {
+  const shape = Object.fromEntries(
+    Object.entries(objectSchema(definition.input).shape).filter(([name]) => !localFields.has(name)),
+  ) as z.ZodRawShape;
+  const schema = z
+    .object({
+      ...shape,
+      _approval: z
+        .string()
+        .optional()
+        .describe("Approval grant returned for these exact command inputs"),
+      _dry_run: z.boolean().optional().describe("Preview a mutation without executing it"),
+    })
+    .strict();
+  return {
+    schema,
+    tool: {
+      name: definition.name.replaceAll(" ", "_"),
+      description: `${definition.description}. Operates on ${config.forgejoHost} as the signed-in Forgejo user.${definition.mutation ? " First call returns planned effects and an approval grant; repeat identical inputs with _approval to execute." : ""}`,
+      inputSchema: inputSchema(schema),
+      annotations: {
+        readOnlyHint: !definition.mutation,
+        destructiveHint: definition.mutation,
+        openWorldHint: true,
+      },
+    },
+  };
+}
 /** Finished watches stay readable for an hour past their deadline. */
 const retentionMinutes = 60;
 
@@ -139,8 +198,6 @@ export type McpServerOptions = {
   connect?: typeof connectForgejo;
   /** Enables the tasks extension and watch_pr; without it neither is offered. */
   tasks?: TaskStore | undefined;
-  /** Opt-in Effect execution for repo view; normal production routing remains unchanged. */
-  effectRepoView?: boolean;
 };
 
 /** A fresh server per HTTP request; tool schemas derive from the shared command catalog. */
@@ -148,7 +205,7 @@ export function createMcpServer(
   config: McpConfig,
   user: AuthenticatedUser,
   signal: AbortSignal,
-  { connect = connectCached, tasks, effectRepoView = false }: McpServerOptions = {},
+  { connect, tasks }: McpServerOptions = {},
 ): Server {
   const server = new Server(
     { name: "forgejo", version: packageJson.version },
@@ -157,13 +214,7 @@ export function createMcpServer(
     },
   );
   let client: Promise<ForgejoClient> | undefined;
-  const connected = async () => {
-    client ??= connect({ host: config.forgejoHost, token: user.forgejoToken, signal });
-    const ready = await client;
-    if (ready.profile.identity?.id !== user.identity.id)
-      throw new Error("Forgejo identity changed");
-    return ready;
-  };
+  const connected = () => (client ??= connectAuthenticated(config, user, signal, connect));
   const owner: TaskOwner = { identityId: user.identity.id, clientId: user.clientId };
   const watchTool: Tool = {
     name: watchPrName,
@@ -171,51 +222,13 @@ export function createMcpServer(
     inputSchema: inputSchema(watchPrSchema),
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
   };
-  const catalogTools = mcpCatalog(config).map((definition) => {
-    const shape = Object.fromEntries(
-      Object.entries(objectSchema(definition.input).shape).filter(
-        ([name]) => !localFields.has(name),
-      ),
-    ) as z.ZodRawShape;
-    const schema = z
-      .object({
-        ...shape,
-        _approval: z
-          .string()
-          .optional()
-          .describe("Approval grant returned for these exact command inputs"),
-        _dry_run: z.boolean().optional().describe("Preview a mutation without executing it"),
-      })
-      .strict();
-    return {
-      schema,
-      run: (connected: ForgejoClient, args: Record<string, unknown>) => {
-        const { _approval, _dry_run, ...input } = args;
-        const approval = unwrapApproval(
-          typeof _approval === "string" ? _approval : undefined,
-          user,
-          config.approvalKey,
-        );
-        const invoke = (command: string, args: Record<string, unknown>) =>
-          connected.invoke(command, args, { approval, dryRun: _dry_run === true });
-        if (definition.name === "repo view" && effectRepoView)
-          return Effect.runPromise(
-            repoView(input).pipe(Effect.provide(repoViewClientLayer({ invoke }))),
-          );
-        return invoke(definition.name, input);
-      },
-      tool: {
-        name: definition.name.replaceAll(" ", "_"),
-        description: `${definition.description}. Operates on ${config.forgejoHost} as the signed-in Forgejo user.${definition.mutation ? " First call returns planned effects and an approval grant; repeat identical inputs with _approval to execute." : ""}`,
-        inputSchema: inputSchema(schema),
-        annotations: {
-          readOnlyHint: !definition.mutation,
-          destructiveHint: definition.mutation,
-          openWorldHint: true,
-        },
-      },
-    };
-  });
+  const catalogTools = mcpCatalog(config).map((definition) => ({
+    ...catalogTool(config, definition),
+    run: (client: ForgejoClient, args: Record<string, unknown>) => {
+      const { input, invoke } = catalogInvocation(config, user, client, args);
+      return invoke(definition.name, input);
+    },
+  }));
   const tools = [
     ...catalogTools,
     ...exploreTools().map((explore) => ({
@@ -293,8 +306,7 @@ export function createMcpServer(
     if (!entry)
       return { content: [{ type: "text", text: "Unknown or unauthorized tool" }], isError: true };
     const parsed = entry.schema.safeParse(request.params.arguments ?? {});
-    if (!parsed.success)
-      return { content: [{ type: "text", text: "Invalid tool arguments" }], isError: true };
+    if (!parsed.success) return toolFailure("Invalid tool arguments");
     try {
       const outcome = await entry.run(await connected(), parsed.data);
       for (const step of outcome.next_steps) {

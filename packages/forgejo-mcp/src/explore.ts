@@ -405,12 +405,12 @@ function success(
   return { ...base, command, result, context: { ...base.context, ...extra } };
 }
 /** The CallToolResult envelope every tool answers with: JSON text plus structuredContent. */
-export function toolResult(value: object, isError: boolean): CallToolResult {
+export function toolResult(value: object, isError: boolean) {
   return {
-    content: [{ type: "text", text: JSON.stringify(value) }],
+    content: [{ type: "text" as const, text: JSON.stringify(value) }],
     structuredContent: value as Record<string, unknown>,
     isError,
-  };
+  } satisfies CallToolResult;
 }
 export function failure(
   command: string,

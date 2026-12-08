@@ -5,7 +5,9 @@ import {
   type AuthInfo,
   type Server,
 } from "@modelcontextprotocol/server";
+import type { connectForgejo } from "@wyattjoh/forgejo";
 import type { McpConfig } from "./config";
+import { createEffectTransport } from "./effect-transport";
 import { AuthFailure, type AuthenticatedUser, type McpAuth } from "./auth";
 import type { TaskStore } from "./tasks";
 import { createMcpServer, mutationToolNames } from "./tools";
@@ -37,6 +39,14 @@ export type ServerFactory = (
   tasks: TaskStore | undefined,
 ) => Server;
 
+/** Opt-in options for exercising the authenticated Effect MCP tracer alongside the SDK. */
+export type McpAppOptions = {
+  /** Serve only the repo_view tracer for modern requests. Legacy clients still use the SDK. */
+  effectRepoView?: boolean;
+  /** Override the tracer's Forgejo connection for tests. */
+  connect?: typeof connectForgejo;
+};
+
 /** Fetch handler separated from the listening socket for protocol-level integration tests. */
 export function createApp(
   config: McpConfig,
@@ -44,7 +54,9 @@ export function createApp(
   tasks?: TaskStore,
   serverFactory: ServerFactory = (options, user, signal, tasks) =>
     createMcpServer(options, user, signal, { tasks }),
+  { effectRepoView = false, connect }: McpAppOptions = {},
 ) {
+  const effect = effectRepoView ? createEffectTransport(config, connect) : undefined;
   const mutations = mutationToolNames(config);
   // No per-peer limit on /mcp: behind the Funnel sidecar every client shares one socket peer.
   // Verification is offline and the JWKS refetch has a cooldown; the one expensive step, the
@@ -75,6 +87,7 @@ export function createApp(
     }
   };
   return async (request: Request): Promise<Response> => {
+    const signal = request.signal;
     const url = new URL(request.url);
     if (
       url.host !== new URL(config.publicUrl).host ||
@@ -150,6 +163,8 @@ export function createApp(
       return respond(
         new Response("Method not allowed", { status: 405, headers: { Allow: "POST" } }),
       );
+    const isLegacy = await isLegacyRequest(request);
+    if (effect && !isLegacy) return respond(await effect(request, user, signal));
     const authInfo: AuthInfo = {
       token: request.headers.get("authorization")!.replace(/^Bearer /i, ""),
       clientId: user.clientId,
@@ -157,9 +172,7 @@ export function createApp(
       extra: { user },
     };
     return respond(
-      (await isLegacyRequest(request))
-        ? await legacy(request, user, authInfo)
-        : await modern.fetch(request, { authInfo }),
+      isLegacy ? await legacy(request, user, authInfo) : await modern.fetch(request, { authInfo }),
     );
   };
 }
