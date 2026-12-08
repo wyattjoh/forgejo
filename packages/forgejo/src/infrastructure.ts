@@ -40,7 +40,12 @@ export type TransportResult =
       status: number;
       transmitted: true;
     }
-  | { kind: "timeout" | "cancelled" | "network"; message: string; transmitted: boolean };
+  | {
+      kind: "timeout" | "cancelled" | "network";
+      message: string;
+      transmitted: boolean;
+      status?: number;
+    };
 /** A streamed transport result whose body is never held in memory. */
 export type StreamResult =
   | { kind: "stream"; status: number; headers: Headers; body: ReadableStream<Uint8Array> }
@@ -123,9 +128,8 @@ export async function request(
   try {
     body = await readBounded(response, maxBytes);
   } catch (error) {
-    // The Host answered; this client failed part way through reading that answer. Whatever the
-    // request asked for has therefore already happened.
-    return interrupted(error, true);
+    // The body is unavailable, but the headers can still establish a definitive rejection.
+    return { ...interrupted(error, true), status: response.status };
   }
   if (body === undefined)
     return {
@@ -252,17 +256,14 @@ export function uncertainWrite(error: unknown): { transmitted: true } | undefine
  */
 export function firstWriteFailure(error: unknown, effects: LedgerEffect[]): unknown {
   const [first, ...later] = effects;
-  if (
-    !first ||
-    later.length === 0 ||
-    typeof error !== "object" ||
-    error === null ||
-    !guardedFailures.has(error)
-  )
-    return error;
+  if (!first || later.length === 0 || typeof error !== "object" || error === null) return error;
+  const uncertain = guardedFailures.get(error);
+  if (uncertain === undefined) return error;
   return Object.assign(error, {
     effects: [
-      { ...first, state: "unknown", details: { ...first.details, transmitted: true } },
+      uncertain
+        ? { ...first, state: "unknown", details: { ...first.details, transmitted: true } }
+        : { ...first, state: "failed" },
       ...later,
     ],
   });

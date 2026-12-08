@@ -7,7 +7,7 @@ import {
   type HostConfig,
   type HostCredentialStore,
 } from "../packages/forgejo/src/host-session";
-import { request, type FetchAdapter } from "../packages/forgejo/src/infrastructure";
+import { guardWrites, request, type FetchAdapter } from "../packages/forgejo/src/infrastructure";
 import { createIssuesGateway } from "../packages/forgejo/src/issue-gateway";
 import { createPullRequestCatalog } from "../packages/forgejo/src/pull-request-catalog";
 import { createPullRequestsGateway } from "../packages/forgejo/src/pull-request-gateway";
@@ -342,6 +342,61 @@ test.each([422, 500, 502])(
       expect(states(outcome)).toEqual([["api.request", "unknown"]]);
       expect(outcome.effects[0]?.details).toMatchObject({ transmitted: true });
     }
+  },
+);
+
+test.each([
+  [401, "auth.required", () => Response.json({}, { status: 401 })],
+  [403, "auth.required", () => Response.json({}, { status: 403 })],
+  [404, "api.unexpected_response", () => Response.json({}, { status: 404 })],
+  [422, "api.output_required", () => new Response(new Uint8Array([1]), { status: 422 })],
+  [
+    422,
+    "api.response_too_large",
+    () =>
+      new Response("{}", {
+        status: 422,
+        headers: { "content-length": String(64 * 1024 * 1024) },
+      }),
+  ],
+  [
+    422,
+    "api.network",
+    () =>
+      new Response(
+        new ReadableStream({
+          start: (stream) => stream.error(new Error("incomplete body")),
+        }),
+        { status: 422 },
+      ),
+  ],
+] as const)(
+  "raw write preserves definitive HTTP %i rejection through %s",
+  async (_, code, reply) => {
+    let sends = 0;
+    const outcome = await approved(
+      "api",
+      { endpoint: "/repos/octo/demo/issues/7/comments", method: "POST" },
+      createApiActionsCatalog(),
+      capabilities({
+        host: session({
+          "/repos/{owner}/{repo}/issues/{index}/comments": {
+            post: { operationId: "issueCreateComment", responses: { "201": {}, "422": {} } },
+          },
+        }),
+        rawApi: createRawApiGateway(
+          guardWrites(async () => {
+            sends++;
+            return reply();
+          }),
+        ),
+      }),
+    );
+    expect(sends).toBe(1);
+    expect(outcome.status).toBe("error");
+    expect(outcome.error?.code).toBe(code);
+    expect(states(outcome)).toEqual([["api.request", "failed"]]);
+    expect(outcome.next_steps).toEqual([]);
   },
 );
 

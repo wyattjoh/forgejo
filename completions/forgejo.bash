@@ -3078,7 +3078,7 @@ _forgejo_run_rerun()
 
 _forgejo() {
   _forgejo_effect "$@"
-  local suggestions candidate existing
+  local suggestions candidate existing i
   if (( COMP_CWORD == 1 )); then
     suggestions="--version"
   else
@@ -3092,6 +3092,12 @@ _forgejo() {
     run) suggestions="list view cancel delete download watch rerun --agent" ;;
       *) suggestions="--agent --dry-run --approve --input-output" ;;
     esac
+    for ((i = 1; i + 1 < COMP_CWORD; i++)); do
+      if [[ "${COMP_WORDS[i]}" == --input-output && "${COMP_WORDS[i+1]}" == json ]]; then
+        suggestions="$suggestions --dry-run --approve"
+        break
+      fi
+    done
   fi
   while IFS= read -r candidate; do
     for existing in "${COMPREPLY[@]}"; do

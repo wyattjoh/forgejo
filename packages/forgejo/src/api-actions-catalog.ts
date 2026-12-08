@@ -2,7 +2,7 @@ import { Cause, Effect as Fx } from "effect";
 import { z } from "zod";
 import { commandIO, defineCommand, defineRead, readIO } from "./effect-read";
 import type { ActionArtifact, ActionJob, ActionRun, ActionsGateway } from "./actions-gateway";
-import type { RawApiGateway } from "./raw-api-gateway";
+import { isRawRejection, isRawRejectionStatus, type RawApiGateway } from "./raw-api-gateway";
 import type { WorkflowGateway } from "./workflow-gateway";
 import {
   deliver,
@@ -148,10 +148,21 @@ function api(): CommandDefinition {
             },
           ),
         );
-      const response = yield* call(typeof value.page === "number" ? value.page : undefined);
-      // Everything past here reads an answer the Host has already given, so a requested write has
-      // landed by now and its effect must not report as never attempted.
-      const answered = <E>(error: E): E => markTransmitted(error, { method: String(value.method) });
+      const writing = writeMethod(String(value.method));
+      const writeEffect = (state: Effect["state"]) =>
+        effect("api.request", "api.request", String(value.endpoint), state);
+      const rejected = <E>(error: E): E =>
+        writing && typeof error === "object" && error !== null
+          ? Object.assign(error, { effects: [writeEffect("failed")] })
+          : error;
+      const response = yield* call(typeof value.page === "number" ? value.page : undefined).pipe(
+        Fx.mapError((error) => (isRawRejection(error) ? rejected(error) : error)),
+      );
+      // A response can establish rejection even when it fails contract or output handling.
+      const answered = <E>(error: E): E =>
+        isRawRejectionStatus(response.status)
+          ? rejected(error)
+          : markTransmitted(error, { method: String(value.method) });
       if (!operationAccepts(operation, response.status))
         return yield* Fx.fail(
           answered(
@@ -164,7 +175,6 @@ function api(): CommandDefinition {
             ),
           ),
         );
-      const writing = writeMethod(String(value.method));
       if (writing && uncertainWriteResponse(response.status))
         return yield* Fx.fail(
           answered(
@@ -221,14 +231,7 @@ function api(): CommandDefinition {
         // An advertised status is not necessarily a successful one. A write answered 4xx changed
         // nothing, so its effect must not read as though the write landed.
         effects: writing
-          ? [
-              effect(
-                "api.request",
-                "api.request",
-                String(value.endpoint),
-                response.status >= 200 && response.status < 300 ? "succeeded" : "failed",
-              ),
-            ]
+          ? [writeEffect(response.status >= 200 && response.status < 300 ? "succeeded" : "failed")]
           : [],
       };
     }),
