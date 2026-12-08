@@ -56,6 +56,8 @@ test("Bash completes leaf-specific flags and preserves the existing safety sugge
          _forgejo forgejo "${"${!#}"}"
          printf '%s\\n' "${"${COMPREPLY[@]}"}"
        }
+       suggest ''
+       suggest issue ''
        suggest --ver
        suggest issue cr
        suggest issue create --
@@ -86,6 +88,8 @@ test("Bash completes leaf-specific flags and preserves the existing safety sugge
       "scripts",
     ]),
   );
+  expect(stdout.split("\n").filter((value) => value === "--version").length).toBeGreaterThan(2);
+  expect(stdout.split("\n").filter((value) => value === "--agent").length).toBeGreaterThan(1);
   expect(stdout).not.toContain("--clear-labels");
 });
 
@@ -98,7 +102,7 @@ test.skipIf(!Bun.which("fish"))(
         "--no-config",
         "-c",
         `source $argv[1]
-       for probe in 'forgejo --ver' 'forgejo issue cr' 'forgejo issue create --' 'forgejo issue create --input-output j' 'forgejo issue create --label bug --lab' 'forgejo repo clone owner/repo scr'
+       for probe in 'forgejo --ver' 'forgejo issue cr' 'forgejo issue create --' 'forgejo issue create --input-output j' 'forgejo issue create --label bug --lab' 'forgejo repo clone owner/repo scr' 'forgejo --input-output json --dry' 'forgejo --input-output json --app' 'forgejo issue create --title edit --clear'
          complete -C "$probe"
        end`,
         snapshots.fish.pathname,
@@ -127,7 +131,8 @@ test.skipIf(!Bun.which("fish"))(
         "scripts/",
       ]),
     );
-    expect(values.filter((value) => value === "--label")).toHaveLength(2);
+    for (const option of ["--label", "--dry-run", "--approve"])
+      expect(values.filter((value) => value === option)).toHaveLength(2);
     expect(values).not.toContain("--clear-labels");
   },
 );

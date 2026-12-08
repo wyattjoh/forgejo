@@ -120,7 +120,7 @@ _forgejo--paths()
   done
 }
 
-_forgejo()
+_forgejo_effect()
 {
   local cur prev words cword i
   local _command_index=0
@@ -3076,5 +3076,16 @@ _forgejo_run_rerun()
 
 }
 
+_forgejo() {
+  _forgejo_effect "$@"
+  [[ -z "$2" ]] || return 0
+  case "$COMP_CWORD" in
+    1) COMPREPLY+=(--version) ;;
+    2)
+      case "${COMP_WORDS[1]}" in
+        smoke|auth|repo|issue|pr|workflow|run) COMPREPLY+=(--agent) ;;
+      esac ;;
+  esac
+}
 complete -F _forgejo forgejo
 ###-end-forgejo-completions-###

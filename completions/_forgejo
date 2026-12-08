@@ -29,7 +29,7 @@ _forgejo() {
     '(--version -V)-V[Print CLI version]'
     '(--agent)--agent[Emit a typed outcome without prompting or inference]'
     '(--input-output)--input-output[Use strict Request mode]:value:(json)'
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '1:command:->command'
     '*::arg:->args'
@@ -75,7 +75,7 @@ _forgejo() {
 _forgejo_api() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--method)--method[HTTP method]:value:'
@@ -112,7 +112,7 @@ _forgejo_smoke() {
     '(--version -V)-V[Print CLI version]'
     '(--agent)--agent[Emit a typed outcome without prompting or inference]'
     '(--input-output)--input-output[Use strict Request mode]:value:(json)'
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '1:command:->command'
     '*::arg:->args'
@@ -137,7 +137,7 @@ _forgejo_smoke() {
 _forgejo_smoke_echo() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--value)--value[Value to echo]:value:'
     '(--version -V)--version[Print CLI version]'
@@ -165,7 +165,7 @@ _forgejo_auth() {
     '(--version -V)-V[Print CLI version]'
     '(--agent)--agent[Emit a typed outcome without prompting or inference]'
     '(--input-output)--input-output[Use strict Request mode]:value:(json)'
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '1:command:->command'
     '*::arg:->args'
@@ -196,7 +196,7 @@ _forgejo_auth() {
 _forgejo_auth_login() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--url)--url[Forgejo host URL]:value:'
     '(--token-stdin)--token-stdin[Read the token from standard input]'
@@ -211,7 +211,7 @@ _forgejo_auth_login() {
 _forgejo_auth_status() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--version -V)--version[Print CLI version]'
@@ -225,7 +225,7 @@ _forgejo_auth_status() {
 _forgejo_auth_logout() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--version -V)--version[Print CLI version]'
@@ -260,7 +260,7 @@ _forgejo_repo() {
     '(--version -V)-V[Print CLI version]'
     '(--agent)--agent[Emit a typed outcome without prompting or inference]'
     '(--input-output)--input-output[Use strict Request mode]:value:(json)'
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '1:command:->command'
     '*::arg:->args'
@@ -312,7 +312,7 @@ _forgejo_repo() {
 _forgejo_repo_list() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--owner)--owner[Repository owner]:value:'
@@ -332,7 +332,7 @@ _forgejo_repo_list() {
 _forgejo_repo_view() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -348,7 +348,7 @@ _forgejo_repo_view() {
 _forgejo_repo_clone() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -366,7 +366,7 @@ _forgejo_repo_clone() {
 _forgejo_repo_create() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--owner)--owner[Repository owner]:value:'
@@ -389,7 +389,7 @@ _forgejo_repo_create() {
 _forgejo_repo_edit() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -409,7 +409,7 @@ _forgejo_repo_edit() {
 _forgejo_repo_rename() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -425,7 +425,7 @@ _forgejo_repo_rename() {
 _forgejo_repo_archive() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -441,7 +441,7 @@ _forgejo_repo_archive() {
 _forgejo_repo_unarchive() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -457,7 +457,7 @@ _forgejo_repo_unarchive() {
 _forgejo_repo_delete() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -473,7 +473,7 @@ _forgejo_repo_delete() {
 _forgejo_repo_fork() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -515,7 +515,7 @@ _forgejo_issue() {
     '(--version -V)-V[Print CLI version]'
     '(--agent)--agent[Emit a typed outcome without prompting or inference]'
     '(--input-output)--input-output[Use strict Request mode]:value:(json)'
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '1:command:->command'
     '*::arg:->args'
@@ -570,7 +570,7 @@ _forgejo_issue() {
 _forgejo_issue_list() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -597,7 +597,7 @@ _forgejo_issue_list() {
 _forgejo_issue_view() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -614,7 +614,7 @@ _forgejo_issue_view() {
 _forgejo_issue_create() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -636,7 +636,7 @@ _forgejo_issue_create() {
 _forgejo_issue_edit() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -660,7 +660,7 @@ _forgejo_issue_edit() {
 _forgejo_issue_close() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -676,7 +676,7 @@ _forgejo_issue_close() {
 _forgejo_issue_reopen() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -692,7 +692,7 @@ _forgejo_issue_reopen() {
 _forgejo_issue_comment() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -710,7 +710,7 @@ _forgejo_issue_comment() {
 _forgejo_issue_delete() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -726,7 +726,7 @@ _forgejo_issue_delete() {
 _forgejo_issue_pin() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -742,7 +742,7 @@ _forgejo_issue_pin() {
 _forgejo_issue_unpin() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -758,7 +758,7 @@ _forgejo_issue_unpin() {
 _forgejo_issue_status() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -794,7 +794,7 @@ _forgejo_pr() {
     '(--version -V)-V[Print CLI version]'
     '(--agent)--agent[Emit a typed outcome without prompting or inference]'
     '(--input-output)--input-output[Use strict Request mode]:value:(json)'
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '1:command:->command'
     '*::arg:->args'
@@ -846,7 +846,7 @@ _forgejo_pr() {
 _forgejo_pr_list() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -871,7 +871,7 @@ _forgejo_pr_list() {
 _forgejo_pr_view() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -888,7 +888,7 @@ _forgejo_pr_view() {
 _forgejo_pr_create() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -912,7 +912,7 @@ _forgejo_pr_create() {
 _forgejo_pr_edit() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -936,7 +936,7 @@ _forgejo_pr_edit() {
 _forgejo_pr_comment() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -954,7 +954,7 @@ _forgejo_pr_comment() {
 _forgejo_pr_diff() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -973,7 +973,7 @@ _forgejo_pr_diff() {
 _forgejo_pr_checkout() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -992,7 +992,7 @@ _forgejo_pr_checkout() {
 _forgejo_pr_checks() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -1011,7 +1011,7 @@ _forgejo_pr_checks() {
 _forgejo_pr_review() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -1031,7 +1031,7 @@ _forgejo_pr_review() {
 _forgejo_pr_merge() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -1069,7 +1069,7 @@ _forgejo_workflow() {
     '(--version -V)-V[Print CLI version]'
     '(--agent)--agent[Emit a typed outcome without prompting or inference]'
     '(--input-output)--input-output[Use strict Request mode]:value:(json)'
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '1:command:->command'
     '*::arg:->args'
@@ -1100,7 +1100,7 @@ _forgejo_workflow() {
 _forgejo_workflow_list() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--version -V)--version[Print CLI version]'
     '(--version -V)-V[Print CLI version]'
@@ -1113,7 +1113,7 @@ _forgejo_workflow_list() {
 _forgejo_workflow_view() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--version -V)--version[Print CLI version]'
     '(--version -V)-V[Print CLI version]'
@@ -1127,7 +1127,7 @@ _forgejo_workflow_view() {
 _forgejo_workflow_run() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -1166,7 +1166,7 @@ _forgejo_run() {
     '(--version -V)-V[Print CLI version]'
     '(--agent)--agent[Emit a typed outcome without prompting or inference]'
     '(--input-output)--input-output[Use strict Request mode]:value:(json)'
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '1:command:->command'
     '*::arg:->args'
@@ -1209,7 +1209,7 @@ _forgejo_run() {
 _forgejo_run_list() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -1233,7 +1233,7 @@ _forgejo_run_list() {
 _forgejo_run_view() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -1254,7 +1254,7 @@ _forgejo_run_view() {
 _forgejo_run_cancel() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -1270,7 +1270,7 @@ _forgejo_run_cancel() {
 _forgejo_run_delete() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -1286,7 +1286,7 @@ _forgejo_run_delete() {
 _forgejo_run_download() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -1304,7 +1304,7 @@ _forgejo_run_download() {
 _forgejo_run_watch() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'
@@ -1323,7 +1323,7 @@ _forgejo_run_watch() {
 _forgejo_run_rerun() {
   local -a specs
   specs=(
-    '*--approve=-[Approve a planned mutation with its one-time grant]::value:'
+    '*--approve[Approve a planned mutation with its one-time grant]::value:'
     '(--dry-run)--dry-run[Show planned effects without executing them]'
     '(--host)--host[Forgejo host URL or configured host name]:value:'
     '(--repo)--repo[Repository selector]:value:'

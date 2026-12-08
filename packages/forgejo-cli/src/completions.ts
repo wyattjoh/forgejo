@@ -89,17 +89,87 @@ export function renderCompletions(catalog: CommandDefinition[]): CompletionScrip
   }
 
   const tree = annotate(descriptor, "");
-  function generate(shell: keyof CompletionScripts, file: string): string {
-    // The packaged static script is the installation entry point, not Effect's --completions flag.
-    return `${Completions.generate("forgejo", shell, tree).replace(
-      /# Installation:\n(?:#   .*\n)+/,
-      `# Generated from the Forgejo command catalog; do not edit.\n# Install completions/${file} for ${shell}.\n`,
-    )}\n`;
-  }
-
   return {
-    bash: generate("bash", "forgejo.bash"),
-    zsh: generate("zsh", "_forgejo"),
-    fish: generate("fish", "forgejo.fish"),
+    bash: preserveBashBareFlags(generate(tree, "bash", "forgejo.bash"), tree),
+    // Unlike Effect's optional flag values, Forgejo accepts a separate grant, and Request
+    // mode rejects the attached spelling altogether. Keep Zsh's optional argument spec.
+    zsh: generate(tree, "zsh", "_forgejo").replaceAll("--approve=-[", "--approve["),
+    fish: preserveFishSelectors(generate(tree, "fish", "forgejo.fish"), tree),
   };
+}
+
+function generate(
+  tree: Completions.CommandDescriptor,
+  shell: keyof CompletionScripts,
+  file: string,
+): string {
+  // The packaged static script is the installation entry point, not Effect's --completions flag.
+  return `${Completions.generate("forgejo", shell, tree).replace(
+    /# Installation:\n(?:#   .*\n)+/,
+    `# Generated from the Forgejo command catalog; do not edit.\n# Install completions/${file} for ${shell}.\n`,
+  )}\n`;
+}
+
+function preserveBashBareFlags(script: string, tree: Completions.CommandDescriptor): string {
+  const families = tree.subcommands.filter(({ subcommands }) => subcommands.length);
+  const familyCases = families.length
+    ? `    2)\n      case "\${COMP_WORDS[1]}" in\n        ${families.map(({ name }) => name).join("|")}) COMPREPLY+=(--agent) ;;\n      esac ;;\n`
+    : "";
+  // Effect offers flags only after a dash; keep the existing bare-tab selector suggestions.
+  return script.replace("\n_forgejo()\n", "\n_forgejo_effect()\n").replace(
+    "complete -F _forgejo forgejo",
+    `_forgejo() {
+  _forgejo_effect "$@"
+  [[ -z "$2" ]] || return 0
+  case "$COMP_CWORD" in
+    1) COMPREPLY+=(--version) ;;
+${familyCases}  esac
+}
+complete -F _forgejo forgejo`,
+  );
+}
+
+function preserveFishSelectors(script: string, tree: Completions.CommandDescriptor): string {
+  const standalone = tree.subcommands.filter(({ subcommands }) => !subcommands.length);
+  const standaloneCases = standalone.length
+    ? `                    case ${standalone.map(({ name }) => name).join(" ")}\n                        break\n`
+    : "";
+  // Effect's Fish predicates match any word (including option values) as a command. Match
+  // the actual selector instead, including Request flags before it, and stop at the leaf.
+  const selector = `function __forgejo_completion_at
+    set -l tokens (commandline -opc)
+    set -e tokens[1]
+    set -l selector
+    set -l skip_value 0
+    for token in $tokens
+        if test $skip_value -eq 1
+            set skip_value 0
+            continue
+        end
+        switch "$token"
+            case --input-output --approve
+                set skip_value 1
+            case '-*'
+                continue
+            case '*'
+                set -a selector "$token"
+                if test (count $selector) -eq 2
+                    break
+                end
+                switch "$token"
+${standaloneCases}                end
+        end
+    end
+    test (string join / -- forgejo $selector) = (string join / -- forgejo $argv)
+end
+
+`;
+  return script
+    .replace("\ncomplete -c forgejo", `\n${selector}complete -c forgejo`)
+    .replaceAll("-n '__fish_use_subcommand", "-n '__forgejo_completion_at")
+    .replace(
+      /-n '__fish_seen_subcommand_from ([\w-]+)(?:; and (?:not __fish_seen_subcommand_from [\w -]+|__fish_seen_subcommand_from ([\w-]+)))?/g,
+      (_, family: string, leaf: string | undefined) =>
+        `-n '__forgejo_completion_at ${family}${leaf ? ` ${leaf}` : ""}`,
+    );
 }
