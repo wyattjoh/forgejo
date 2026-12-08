@@ -144,14 +144,16 @@ test("the real executable accepts repo view in Human, Agent, and strict Request 
     expect(unexpectedOperand.exitCode).toBe(2);
     expect(unexpectedOperand.stdout).toBe("");
     expect(unexpectedOperand.stderr).toContain("false");
-    for (const flag of ["--no-help", "--dry-run=false", "-hV"]) {
+    for (const flag of ["--no-help", "--dry-run=false", "-hV", "-xV"]) {
       const rejected = await run(["repo", "view", flag], "", "reads");
       expect(rejected.exitCode).toBe(2);
       expect(rejected.stdout).toBe("");
       expect(rejected.stderr).toContain(flag);
     }
     for (const argv of [
-      ["--", "repo", "view", "octo/hello"],
+      // Bun consumes the first leading `--`; the second reaches Forgejo.
+      ["--", "--", "repo", "view", "octo/hello"],
+      ["--", "--", "repo", "list", "--version"],
       ["repo", "--", "view", "octo/hello"],
       ["repo", "view", "--host", "--help"],
       ["repo", "view", "--host", "--"],
@@ -161,6 +163,10 @@ test("the real executable accepts repo view in Human, Agent, and strict Request 
     ]) {
       expect(await run(argv, "", "reads")).toEqual(await run(argv));
     }
+    const rootOperands = await run(["--", "--", "issue", "list", "--label", "x"], "", "reads");
+    expect(rootOperands.exitCode).toBe(2);
+    expect(rootOperands.stdout).toBe("");
+    expect(rootOperands.stderr).toContain("--label");
     const body = JSON.stringify({ schema_version: 1, request_id: "refused", input: {} });
     for (const [argv, stdin, code, requestId] of [
       [["issue", "--agent"], "", "argv.invalid", null],

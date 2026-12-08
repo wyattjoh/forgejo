@@ -156,15 +156,22 @@ export async function parseEffectHuman(
     ),
     run: () => Effect.sync(() => stdout(`${version}\n`)),
   });
-  // At the root Commander consumes `--` itself. At a family it passes `--` down to
-  // the leaf, making later flags operands. Move that delimiter past the selector for Effect.
-  const tokens = argv[0] === "--" ? argv.slice(1) : argv;
-  const selected =
-    families.has(tokens[0] ?? "") && tokens[1] === "--" && tokens[2] !== undefined
-      ? tokens[2] === "help"
-        ? [tokens[0]!, ...tokens.slice(2)]
-        : [tokens[0]!, tokens[2], "--", ...tokens.slice(3)]
-      : tokens;
+  // In Commander a delimiter ahead of a selector still allows the subcommand to be chosen,
+  // but suppresses option parsing in that command. Effect needs the delimiter after the selector.
+  const rootDelimited = argv[0] === "--";
+  const familyDelimited = !rootDelimited && families.has(argv[0] ?? "") && argv[1] === "--";
+  const selected = rootDelimited
+    ? argv.slice(1)
+    : familyDelimited
+      ? [argv[0]!, ...argv.slice(2)]
+      : argv;
+  const selectorLength =
+    selectLeaf(selected, leaves)?.name.split(" ").length ??
+    (families.has(selected[0] ?? "") ? 1 : 0);
+  const operands =
+    rootDelimited || familyDelimited
+      ? [...selected.slice(0, selectorLength), "--", ...selected.slice(selectorLength)]
+      : selected;
   // Commander recognizes the implicit `help [command]` alias, with a help-error exit code.
   const helpIndex =
     selected[0] === "help" ? 0 : families.has(selected[0] ?? "") && selected[1] === "help" ? 1 : -1;
@@ -177,11 +184,11 @@ export async function parseEffectHuman(
     helpPath.length === 0 ||
     families.has(helpPath.join(" ")) ||
     leaves.some((leaf) => leaf.name === helpPath.join(" "));
-  const arguments_ = helpIndex < 0 ? selected : validHelpPath ? [...helpPath, "--help"] : helpPath;
+  const arguments_ = helpIndex < 0 ? operands : validHelpPath ? [...helpPath, "--help"] : helpPath;
   // Commander sees its root version option before leaf options and the synthetic help alias.
   // Attached values and operands after the delimiter are not version requests.
-  const delimiter = tokens.indexOf("--");
-  const versionRequested = tokens
+  const delimiter = argv.indexOf("--");
+  const versionRequested = argv
     .slice(0, delimiter < 0 ? undefined : delimiter)
     .some((token) => token === "--version" || token.startsWith("-V"));
   const normalized = versionRequested ? ["--version=true"] : normalizeValues(arguments_, leaves);
@@ -211,11 +218,18 @@ export async function parseEffectHuman(
   return helpIndex >= 0 && !versionRequested ? "Help requested" : undefined;
 }
 
+function selectLeaf(argv: string[], leaves: HumanLeaf[]): HumanLeaf | undefined {
+  const familyAndLeaf = argv.slice(0, 2).join(" ");
+  return leaves.find(({ name }) => name === argv[0] || name === familyAndLeaf);
+}
+
+const negativeNumber = /^-(\d+|\d*\.\d+)([eE][+-]?\d+)?$/;
+
 function normalizeValues(argv: string[], leaves: HumanLeaf[]): string[] | string {
   // Commander consumes the next token for a required flag even when it looks like another
   // flag. Effect's lexer interprets such tokens (including global -h/--help) independently.
   // Attach those values, and preserve Commander's separate spelling for optional --approve.
-  const leaf = leaves.find(({ name }) => name === argv[0] || name === argv.slice(0, 2).join(" "));
+  const leaf = selectLeaf(argv, leaves);
   const flagValues = new Map(
     leaf?.options.map(([spec]) => {
       const [flag, metavar] = spec.split(" ");
@@ -235,14 +249,17 @@ function normalizeValues(argv: string[], leaves: HumanLeaf[]): string[] | string
     }
     const [flag] = token.split("=", 1);
     const metavar = flagValues.get(flag);
-    if ((flagValues.has(flag) && metavar === undefined && flag !== token) || /^-h.+/.test(token)) {
+    // Effect expands short clusters even when their first option is unknown. Do not allow
+    // an embedded global `V` or `h` to answer what Commander considers an invalid option.
+    const unknownShort = /^-[^-]/.test(token) && token !== "-h" && !negativeNumber.test(token);
+    if ((flagValues.has(flag) && metavar === undefined && flag !== token) || unknownShort) {
       rejected ??= token;
       continue;
     }
     const optionalValue =
       metavar?.startsWith("[") &&
       next !== undefined &&
-      (!next.startsWith("-") || next === "-" || /^-(\d+|\d*\.\d+)([eE][+-]?\d+)?$/.test(next));
+      (!next.startsWith("-") || next === "-" || negativeNumber.test(next));
     if (flag === token && next !== undefined && (metavar?.startsWith("<") || optionalValue)) {
       normalized.push(`${token}=${next}`);
       i++;
