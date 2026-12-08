@@ -4,6 +4,7 @@ import {
   createMcpHandler,
   isJsonContentType,
   isLegacyRequest,
+  isSpecType,
   WebStandardStreamableHTTPServerTransport,
   type AuthInfo,
   type Server,
@@ -208,6 +209,19 @@ export function createApp(
   });
 }
 
+// SEP-2243 names can be plain text or a canonical UTF-8 Base64 sentinel.
+function decodeRoutingName(header: string | undefined): string | undefined {
+  if (!header?.startsWith("=?base64?") || !header.endsWith("?=")) return header;
+  const encoded = header.slice(9, -2);
+  const bytes = Buffer.from(encoded, "base64");
+  if (bytes.toString("base64") !== encoded) return;
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return undefined;
+  }
+}
+
 /** Leave rejected modern envelopes with the SDK so its exact HTTP and RPC errors survive. */
 function standardModernRequest(
   request: Request,
@@ -236,16 +250,16 @@ function standardModernRequest(
   const { method, params } = route.message;
   if (method === "tools/call") {
     const name = params?.name;
-    const args = params?.arguments;
     if (
       typeof name !== "string" ||
-      name !== mcpNameHeader ||
+      name !== decodeRoutingName(mcpNameHeader) ||
       mutations.has(name) ||
-      (hasTasks && name === watchPrName)
+      (hasTasks && name === watchPrName) ||
+      !isSpecType.CallToolRequest(route.message)
     )
       return;
-    if (args !== undefined && (args === null || typeof args !== "object" || Array.isArray(args)))
-      return;
+    // Preserve the SDK's continuation error rather than treating a retry as a new call.
+    if (params?.requestState !== undefined || params?.inputResponses !== undefined) return;
   } else if (method === "tools/list") {
     // The SDK currently ignores cursors; Effect rejects them.
     if (params?.cursor !== undefined) return;

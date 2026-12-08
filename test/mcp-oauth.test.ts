@@ -1147,6 +1147,23 @@ test("the standard Effect endpoint matches modern tools and their wire results",
   expect(effect.state.exchangeBodies[0]?.get("scope")).toBe(readForgejoScopes);
 });
 
+test.each([
+  ["Mcp-Name", "=?base64?cmVwb192aWV3?="],
+  ["Origin", ""],
+  ["Content-Type", "application/json;q=0"],
+] as const)("valid modern %s headers still take the Effect path", async (header, value) => {
+  const sdk = fixture({ readOnly: true });
+  const effect = fixture({ readOnly: true }, ":memory:", "standard");
+  const token = await mint({ scope: "forgejo:read" });
+  const params = { name: "repo_view", arguments: { repo: "alice/demo" } };
+  const request = effect.modernRequest(token, "tools/call", params);
+  request.headers.set(header, value);
+  const [old, replacement] = await Promise.all([sdk.app(request.clone()), effect.app(request)]);
+  expect(replacement.status).toBe(200);
+  expect(await replacement.json()).toEqual(await old.json());
+  expect(effect.sdkServers()).toBe(0);
+});
+
 test("a legacy Streamable HTTP client negotiates and uses standard Effect tools", async () => {
   const sdk = fixture({ readOnly: true });
   const effect = fixture({ readOnly: true }, ":memory:", "standard");
@@ -1195,6 +1212,7 @@ test("modern SDK compatibility responses and the write scope challenge survive E
   const params = { name: "repo_view", arguments: { repo: "alice/demo" } };
   for (const [header, value] of [
     ["Mcp-Name", "issue_create"],
+    ["Mcp-Name", "=?base64?invalid?="],
     ["Mcp-Method", "tools/list"],
     ["Mcp-Protocol-Version", null],
     ["Content-Type", "text/plain"],
@@ -1210,10 +1228,15 @@ test("modern SDK compatibility responses and the write scope challenge survive E
   expect(await effect.modern(token, "tools/list", cursor)).toEqual(
     await sdk.modern(token, "tools/list", cursor),
   );
-  const malformed = { ...params, arguments: [] };
-  expect(await effect.modern(token, "tools/call", malformed)).toEqual(
-    await sdk.modern(token, "tools/call", malformed),
-  );
+  for (const malformed of [
+    { ...params, arguments: [] },
+    { ...params, requestState: 42 },
+    { ...params, requestState: "stale" },
+  ]) {
+    expect(await effect.modern(token, "tools/call", malformed)).toEqual(
+      await sdk.modern(token, "tools/call", malformed),
+    );
+  }
   const write = effect.modernRequest(token, "tools/call", { name: "issue_create" });
   const denied = await effect.app(write);
   expect(denied.status).toBe(403);

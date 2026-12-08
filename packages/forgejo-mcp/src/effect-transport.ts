@@ -92,6 +92,9 @@ export function createEffectTransport(
     // The modern SDK's JSON route does not require Accept. These methods don't send SSE events.
     const headers = new Headers(request.headers);
     headers.set("Accept", "application/json, text/event-stream");
+    if (headers.get("Origin") === "") headers.delete("Origin");
+    // Standard dispatch already admitted JSON using the public endpoint's media-type rules.
+    if (!tracer) headers.set("Content-Type", "application/json");
     return handler(
       new Request(request, { headers, signal }),
       Context.make(AuthorizedRequest, context),

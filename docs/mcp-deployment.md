@@ -117,8 +117,8 @@ and database handling.
 - Legacy clients keep the SDK's stateless HTTP framing for initialization, notifications, batches,
   and JSON replies. Effect 4.2's 2025 HTTP adapters are sessionful. The legacy framing delegates
   standard listings and reads to Effect, so it does not maintain a separate tool implementation.
-- The modern SDK remains responsible for its routing and envelope errors, and for `tools/list`
-  when a cursor is supplied (the existing handler ignores cursors, but Effect rejects them).
+- The modern SDK retains its routing, envelope, and continuation errors. It also handles
+  `tools/list` with a cursor: the existing handler ignores cursors, but Effect rejects them.
   Mutations, the Tasks protocol and `watch_pr`, and other non-migrated methods keep their existing
   handlers. Effect still advertises the same tool and extension discovery surface.
 
