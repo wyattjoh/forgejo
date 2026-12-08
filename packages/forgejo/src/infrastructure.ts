@@ -233,7 +233,7 @@ export function transferFailure(
     new Error(`${domain}.${result.kind}`),
     fetchAdapter,
     init,
-    true,
+    result.status === undefined || uncertainWriteResponse(result.status, true),
     result.transmitted,
   );
 }

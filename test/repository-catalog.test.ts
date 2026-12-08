@@ -287,72 +287,85 @@ test.each([
 );
 
 test.each([
-  [422, "failed"],
-  [500, "unknown"],
-  [null, "unknown"],
-] as const)("repo create --push does not start Git setup after HTTP %s", async (status, state) => {
-  const sends: string[] = [];
-  const steps: string[][] = [];
-  const catalog = createCommandCatalog();
-  const invocation = {
-    command: "repo create",
-    input: { host, name: "demo", source: "/tmp", push: true },
-    requestId: "create-first",
-    approval: undefined,
-    dryRun: false,
-    mode: "request" as const,
-  };
-  const capabilities = {
-    gateway: { smoke: async ({ value }: { value: string }) => ({ echoed: value }) },
-    host: session(),
-    git: createGitOperations(
-      {
-        run: async (argv) => {
-          steps.push(argv);
-          return { exit_code: 0, stdout: "", stderr: "" };
+  [422, false, "failed"],
+  [422, true, "failed"],
+  [201, true, "unknown"],
+  [500, false, "unknown"],
+  [500, true, "unknown"],
+  [null, false, "unknown"],
+] as const)(
+  "repo create --push does not start Git setup after HTTP %s (broken body: %s)",
+  async (status, broken, state) => {
+    const sends: string[] = [];
+    const steps: string[][] = [];
+    const catalog = createCommandCatalog();
+    const invocation = {
+      command: "repo create",
+      input: { host, name: "demo", source: "/tmp", push: true },
+      requestId: "create-first",
+      approval: undefined,
+      dryRun: false,
+      mode: "request" as const,
+    };
+    const capabilities = {
+      gateway: { smoke: async ({ value }: { value: string }) => ({ echoed: value }) },
+      host: session(),
+      git: createGitOperations(
+        {
+          run: async (argv) => {
+            steps.push(argv);
+            return { exit_code: 0, stdout: "", stderr: "" };
+          },
         },
-      },
-      {
-        read: async () => new Uint8Array(),
-        write: async () => {},
-        directoryStatus: async () => "nonempty",
-        list: undefined,
-      },
-      () => false,
-    ),
-    repositories: createRepositoryGateway(
-      guardWrites(async (_input, init) => {
-        sends.push(init?.method ?? "");
-        if (status === null) throw new Error("lost answer");
-        return Response.json({}, { status });
-      }),
-    ),
-    environment: {},
-    cwd: "/tmp",
-    keychainNoUi: true,
-    clock: { now: () => new Date("2025-01-01T00:00:00Z") },
-    cancelled: () => false,
-  };
-  const denied = await execute(invocation, catalog, capabilities);
-  expect(denied.error?.code).toBe("approval.required");
-  expect(sends).toEqual([]);
-  const outcome = await execute(
-    { ...invocation, approval: approval(denied) },
-    catalog,
-    capabilities,
-  );
-  expect(outcome.error?.code).toBe(
-    status === null ? "repository.network" : "repository.request_failed",
-  );
-  expect(sends).toEqual(["POST"]);
-  expect(outcome.effects.map(({ state }) => state)).toEqual([state, "planned", "planned"]);
-  expect(outcome.next_steps).toEqual([]);
-  expect(
-    steps.filter(
-      ([, verb, subcommand]) => verb === "push" || (verb === "remote" && subcommand === "add"),
-    ),
-  ).toEqual([]);
-});
+        {
+          read: async () => new Uint8Array(),
+          write: async () => {},
+          directoryStatus: async () => "nonempty",
+          list: undefined,
+        },
+        () => false,
+      ),
+      repositories: createRepositoryGateway(
+        guardWrites(async (_input, init) => {
+          sends.push(init?.method ?? "");
+          if (status === null) throw new Error("lost answer");
+          if (broken)
+            return new Response(
+              new ReadableStream({
+                start: (stream) => stream.error(new Error("incomplete body")),
+              }),
+              { status },
+            );
+          return Response.json({}, { status });
+        }),
+      ),
+      environment: {},
+      cwd: "/tmp",
+      keychainNoUi: true,
+      clock: { now: () => new Date("2025-01-01T00:00:00Z") },
+      cancelled: () => false,
+    };
+    const denied = await execute(invocation, catalog, capabilities);
+    expect(denied.error?.code).toBe("approval.required");
+    expect(sends).toEqual([]);
+    const outcome = await execute(
+      { ...invocation, approval: approval(denied) },
+      catalog,
+      capabilities,
+    );
+    expect(outcome.error?.code).toBe(
+      status === null || broken ? "repository.network" : "repository.request_failed",
+    );
+    expect(sends).toEqual(["POST"]);
+    expect(outcome.effects.map(({ state }) => state)).toEqual([state, "planned", "planned"]);
+    expect(outcome.next_steps).toEqual([]);
+    expect(
+      steps.filter(
+        ([, verb, subcommand]) => verb === "push" || (verb === "remote" && subcommand === "add"),
+      ),
+    ).toEqual([]);
+  },
+);
 
 function git(): GitOperations {
   return createGitOperations(
