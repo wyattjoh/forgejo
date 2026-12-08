@@ -1,4 +1,5 @@
-import { Effect } from "effect";
+import { Effect, Schema, type Result } from "effect";
+import type { z } from "zod";
 import type { CapabilitySet, CommandDefinition } from "./runtime";
 
 type Result = Awaited<ReturnType<CommandDefinition["handler"]>>;
@@ -8,6 +9,46 @@ type CommandProgram = (
 ) => Effect.Effect<Result, unknown>;
 
 const programs = new WeakMap<CommandDefinition["handler"], CommandProgram>();
+const inputDecoders = new WeakMap<
+  CommandDefinition["input"],
+  (input: unknown) => Result.Result<Record<string, unknown>, Schema.SchemaError>
+>();
+
+/**
+ * Associates a public Zod compatibility object with its authored Effect Schema.
+ * @param input Public Zod validator and metadata used at compatibility boundaries.
+ * @param schema Authoritative decoder for normalized command inputs.
+ * @returns The same Zod validator for use in the public catalog.
+ */
+export function withEffectInput<T extends CommandDefinition["input"]>(
+  input: T,
+  schema: Schema.Codec<Record<string, unknown>>,
+): T {
+  inputDecoders.set(input, Schema.decodeUnknownResult(schema, { onExcessProperty: "error" }));
+  return input;
+}
+
+/**
+ * Decodes command input through its native schema, if registered.
+ * @param input The command's published validator, also used to preserve legacy issue formatting.
+ * @param value The caller's untrusted input.
+ * @returns Decoded command fields or Zod-shaped issues for the public error envelope.
+ */
+export function decodeCommandInput(
+  input: CommandDefinition["input"],
+  value: unknown,
+): { success: true; data: Record<string, unknown> } | { success: false; issues: z.ZodIssue[] } {
+  const decoded = inputDecoders.get(input)?.(value);
+  if (decoded?._tag === "Success") return { success: true, data: decoded.success };
+  const legacy = input.safeParse(value);
+  if (!legacy.success) return { success: false, issues: legacy.error.issues };
+  if (decoded?._tag === "Failure")
+    return {
+      success: false,
+      issues: [{ code: "custom", path: [], message: decoded.failure.message }],
+    };
+  return { success: true, data: legacy.data };
+}
 
 /**
  * Adapts an existing Promise I/O capability without changing the errors its callers see.

@@ -1,6 +1,6 @@
-import { Effect as Fx } from "effect";
+import { Effect as Fx, Schema } from "effect";
 import { z } from "zod";
-import { commandIO, defineCommand, defineRead, readIO } from "./effect-read";
+import { commandIO, defineCommand, defineRead, readIO, withEffectInput } from "./effect-read";
 import { firstWriteFailure } from "./infrastructure";
 import {
   type CapabilitySet,
@@ -13,7 +13,23 @@ import {
 import { authenticatedContext, type RepositoryContext } from "./repository-context";
 import type { EditRepositoryInput, Repository, RepositoryGateway } from "./repository-gateway";
 
-const selector = z.string().regex(/^[^/\s]+\/[^/\s]+$/);
+const repoPattern = /^[^/\s]+\/[^/\s]+$/;
+const repositorySelector = Schema.String.check(
+  Schema.isPattern(repoPattern, { toJsonSchema: () => ({ pattern: repoPattern.source }) }),
+);
+const selector = z.string().regex(repoPattern);
+const repoViewInput = withEffectInput(
+  z
+    .object({
+      host: z.fromJSONSchema(Schema.toJsonSchemaDocument(Schema.NonEmptyString).schema).optional(),
+      repo: z.fromJSONSchema(Schema.toJsonSchemaDocument(repositorySelector).schema).optional(),
+    })
+    .strict(),
+  Schema.Struct({
+    host: Schema.optional(Schema.NonEmptyString),
+    repo: Schema.optional(repositorySelector),
+  }),
+);
 const remoteName = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/);
 const page = z.number().int().positive().max(1000).default(1);
 const limit = z.number().int().positive().max(100).default(30);
@@ -62,12 +78,8 @@ export function createRepositoryCatalog(): CommandDefinition[] {
         };
       }),
     ),
-    read(
-      "repo view",
-      "Show a repository's metadata",
-      z.object({ host: z.string().min(1).optional(), repo: selector.optional() }).strict(),
-      true,
-      (_input, resolved) => readIO(() => repository(resolved)),
+    read("repo view", "Show a repository's metadata", repoViewInput, true, (_input, resolved) =>
+      readIO(() => repository(resolved)),
     ),
     clone(),
     create(),
@@ -380,29 +392,48 @@ function create(): CommandDefinition {
           effects: [api, addedEffect],
           diagnostics: [...names.diagnostics, ...added.diagnostics],
         };
-      const pushed = yield* commandIO(() => requireGit(capabilities).push(source, remote));
+      const context = contextRecord(repositoryContext(resolved.context, repo));
+      const diagnostics = [...names.diagnostics, ...added.diagnostics];
+      if (capabilities.cancelled())
+        return partial(
+          repo,
+          context,
+          [api, addedEffect, effect("git.push", "push_repository", source, "planned", { remote })],
+          diagnostics,
+          "command.cancelled",
+          "Repository was created, but pushing source was cancelled before starting",
+        );
+      const observed = yield* Fx.result(
+        commandIO(() => requireGit(capabilities).push(source, remote)),
+      );
+      const pushed = observed._tag === "Success" ? observed.success : undefined;
+      const unknown = !pushed || (!pushed.ok && pushed.uncertain !== false);
       const pushEffect = effect(
         "git.push",
         "push_repository",
         source,
-        pushed.ok ? "succeeded" : "failed",
-        { remote },
+        pushed?.ok ? "succeeded" : unknown ? "unknown" : "failed",
+        unknown ? { remote, transmitted: true } : { remote },
       );
-      if (!pushed.ok)
+      if (!pushed?.ok)
         return partial(
           repo,
-          contextRecord(repositoryContext(resolved.context, repo)),
+          context,
           [api, addedEffect, pushEffect],
-          [...names.diagnostics, ...added.diagnostics, ...pushed.diagnostics],
-          "git.push_failed",
-          "Repository was created, but pushing source failed",
-          { action: "invoke", argv: ["git", "-C", source, "push", "-u", remote, "HEAD"] },
+          [...diagnostics, ...(pushed?.diagnostics ?? [])],
+          unknown ? "git.push_unknown" : "git.push_failed",
+          unknown
+            ? "Repository was created, but the push outcome is unknown; check the remote before retrying"
+            : "Repository was created, but pushing source failed",
+          unknown
+            ? undefined
+            : { action: "invoke", argv: ["git", "-C", source, "push", "-u", remote, "HEAD"] },
         );
       return {
         result: repo,
-        context: contextRecord(repositoryContext(resolved.context, repo)),
+        context,
         effects: [api, addedEffect, pushEffect],
-        diagnostics: [...names.diagnostics, ...added.diagnostics, ...pushed.diagnostics],
+        diagnostics: [...diagnostics, ...pushed.diagnostics],
       };
     }),
   );
@@ -659,10 +690,17 @@ function partial(
   diagnostics: import("./runtime").Diagnostic[],
   code: string,
   message: string,
-  next: NextStep,
+  next?: NextStep,
 ) {
   const error: CommandError = { code, message, details: {} };
-  return { result, context, effects, diagnostics, partial_error: error, next_steps: [next] };
+  return {
+    result,
+    context,
+    effects,
+    diagnostics,
+    partial_error: error,
+    next_steps: next ? [next] : [],
+  };
 }
 /**
  * Describes the local Git work a partial repository outcome left undone.

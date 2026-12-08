@@ -1,4 +1,4 @@
-import { BunServices } from "@effect/platform-bun";
+import { BunRuntime, BunServices } from "@effect/platform-bun";
 import { Effect, FileSystem, Path, Stdio } from "effect";
 
 type Swagger = {
@@ -111,4 +111,4 @@ const generate = Effect.gen(function* () {
   }
 });
 
-await Effect.runPromise(generate.pipe(Effect.provide(BunServices.layer)));
+BunRuntime.runMain(generate.pipe(Effect.provide(BunServices.layer)));

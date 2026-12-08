@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { BunServices } from "@effect/platform-bun";
+import { BunRuntime, BunServices } from "@effect/platform-bun";
 import { Effect, FileSystem, Stdio, Stream } from "effect";
 
 type Dependencies = Record<string, string>;
@@ -132,5 +132,5 @@ if (import.meta.main) {
     }
   });
 
-  await Effect.runPromise(generate.pipe(Effect.provide(BunServices.layer)));
+  BunRuntime.runMain(generate.pipe(Effect.provide(BunServices.layer)));
 }

@@ -193,6 +193,25 @@ export function markWriteFailure<E>(
 }
 
 /**
+ * Classifies a non-success response from a typed Forgejo gateway.
+ * @param status The HTTP response status.
+ * @param fetchAdapter Transport that handled the request.
+ * @param init Request whose method identifies whether this was a write.
+ * @param domainFailure Supplies the gateway's not-found or generic rejection error.
+ * @returns A failure retaining the gateway's error code and write certainty.
+ */
+export function gatewayResponseFailure(
+  status: number,
+  fetchAdapter: FetchAdapter,
+  init: RequestInit,
+  domainFailure: (notFound: boolean) => Error,
+): Error {
+  const error =
+    status === 401 || status === 403 ? new Error("auth.required") : domainFailure(status === 404);
+  return markWriteFailure(error, fetchAdapter, init, uncertainWriteResponse(status));
+}
+
+/**
  * Classifies a failed transfer with the existing domain-specific public code.
  * @param domain Gateway namespace.
  * @param result Transfer failure with possible-transmission evidence.

@@ -8,6 +8,8 @@ const timeoutMs = 30_000;
 export type GitResult = {
   ok: boolean;
   diagnostics: Diagnostic[];
+  /** True if Git did not establish whether a failed push changed the remote. */
+  uncertain?: boolean;
 };
 /** A named Git remote observed in one local working tree. */
 export type GitRemote = {
@@ -47,15 +49,16 @@ export function createGitOperations(
   const run = async (
     cwd: string,
     args: string[],
+    checkCancellationAfter = true,
   ): Promise<{ raw: ProcessResult; result: GitResult }> => {
     if (cancelled()) throw new Error("command.cancelled");
     const raw = await process.run(["git", ...args], {
       cwd,
       timeout_ms: timeoutMs,
       stdin: undefined,
-      environment: { GIT_TERMINAL_PROMPT: "0" },
+      environment: { GIT_TERMINAL_PROMPT: "0", ...(args[0] === "push" ? { LC_ALL: "C" } : {}) },
     });
-    if (cancelled()) throw new Error("command.cancelled");
+    if (checkCancellationAfter && cancelled()) throw new Error("command.cancelled");
     return { raw, result: { ok: raw.exit_code === 0, diagnostics: diagnostics(args, raw) } };
   };
   return {
@@ -77,7 +80,20 @@ export function createGitOperations(
     clone: async (cwd, url, destination, remote) =>
       (await run(cwd, ["clone", "--origin", remote, "--", url, destination])).result,
     addRemote: async (cwd, remote, url) => (await run(cwd, ["remote", "add", remote, url])).result,
-    push: async (cwd, remote) => (await run(cwd, ["push", "-u", remote, "HEAD"])).result,
+    push: async (cwd, remote) => {
+      const { raw, result } = await run(cwd, ["push", "--porcelain", "-u", remote, "HEAD"], false);
+      if (result.ok) return result;
+      // Git can exit unsuccessfully after the remote updated a ref. Only a completed
+      // porcelain report rejecting every ref establishes that none were changed.
+      const refs = raw.stdout.split("\n").filter((line) => /^[ =*+!-]\t/.test(line));
+      const rejected =
+        raw.exit_code === 1 &&
+        raw.signal == null &&
+        refs.length > 0 &&
+        raw.stdout.trimEnd().endsWith("\nDone") &&
+        refs.every((line) => /^!\t[^\t]+\t\[(?:remote )?rejected\](?: |$)/.test(line));
+      return { ...result, uncertain: !rejected };
+    },
     checkoutPull: async (cwd, remote, index, branch, force) => {
       const fetched = await run(cwd, [
         "fetch",
@@ -94,7 +110,7 @@ export function createGitOperations(
     },
   };
 }
-type ProcessResult = { exit_code: number; stdout: string; stderr: string };
+type ProcessResult = Awaited<ReturnType<ProcessRunner["run"]>>;
 function diagnostics(args: string[], result: ProcessResult): Diagnostic[] {
   return boundDiagnostics(
     [

@@ -310,6 +310,41 @@ test("a merge whose answer is too large to read is reconciled, not reported as n
   expect(outcome.error?.code).toBe("pull_request.response_too_large");
 });
 
+test.each([422, 500, 502])(
+  "an advertised HTTP %i after a raw write is classified without replay",
+  async (status) => {
+    const endpoint = "/repos/octo/demo/issues/7/comments";
+    let sends = 0;
+    const outcome = await approved(
+      "api",
+      { endpoint, method: "POST", input: '{"body":"Once only"}' },
+      createApiActionsCatalog(),
+      capabilities({
+        host: session({
+          "/repos/{owner}/{repo}/issues/{index}/comments": {
+            post: { operationId: "issueCreateComment", responses: { [status]: {} } },
+          },
+        }),
+        rawApi: createRawApiGateway(async () => {
+          sends++;
+          return Response.json({ message: "fixture" }, { status });
+        }),
+      }),
+    );
+    expect(sends).toBe(1);
+    expect(outcome.next_steps).toEqual([]);
+    if (status === 422) {
+      expect(outcome.result).toMatchObject({ status, body: { message: "fixture" } });
+      expect(states(outcome)).toEqual([["api.request", "failed"]]);
+    } else {
+      expect(outcome.status).toBe("error");
+      expect(outcome.error).toMatchObject({ code: "api.write_unknown", details: { status } });
+      expect(states(outcome)).toEqual([["api.request", "unknown"]]);
+      expect(outcome.effects[0]?.details).toMatchObject({ transmitted: true });
+    }
+  },
+);
+
 test("an api write whose answer is too large to read is not reported as never attempted", async () => {
   // The same composition through the raw gateway: the write is a mutation like any other, and an
   // answer arriving at all means the Host performed it.

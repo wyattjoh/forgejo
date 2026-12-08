@@ -7,6 +7,7 @@ import {
   type CommandOutcome,
 } from "@wyattjoh/forgejo";
 import { Server, type CallToolResult, type Tool } from "@modelcontextprotocol/server";
+import { Effect } from "effect";
 import { z } from "zod";
 import type { AuthenticatedUser } from "./auth";
 import { cacheSwagger } from "./swagger-cache";
@@ -226,6 +227,33 @@ type StandardTool = {
 };
 
 /**
+ * Validates and invokes a standard tool with the same errors on both transports.
+ * @param config Deployment policy and approval signing configuration.
+ * @param user The admitted request identity.
+ * @param connected Lazily opens the request's Forgejo connection after validation.
+ * @param entry The selected tool, or undefined if unknown or not exposed.
+ * @param args The untrusted tool arguments.
+ * @returns The public MCP call result.
+ */
+export const callStandardTool = Effect.fnUntraced(
+  function* (
+    config: McpConfig,
+    user: AuthenticatedUser,
+    connected: () => Promise<ForgejoClient>,
+    entry: StandardTool | undefined,
+    args: Record<string, unknown>,
+  ) {
+    if (!entry) return toolFailure("Unknown or unauthorized tool");
+    const parsed = entry.schema.safeParse(args);
+    if (!parsed.success) return toolFailure("Invalid tool arguments");
+    const client = yield* Effect.tryPromise(connected);
+    const outcome = yield* Effect.tryPromise(() => entry.run(user, client, parsed.data));
+    return catalogOutcome(config, user, outcome);
+  },
+  Effect.catch(() => Effect.succeed(failedRequest)),
+);
+
+/**
  * Derives the shared, non-Tasks tool registrations for either MCP server.
  */
 export function standardTools(config: McpConfig): StandardTool[] {
@@ -338,14 +366,26 @@ export type LegacyToolHandlers = {
   call(name: string, args: Record<string, unknown>): Promise<CallToolResult>;
 };
 
+/**
+ * Optional dependencies for the per-request SDK compatibility server.
+ */
 export type McpServerOptions = {
+  /** Overrides the shared Forgejo connection. */
   connect?: typeof connectForgejo | undefined;
+  /** Delegates standard tool discovery and calls to Effect when installed by the HTTP app. */
   legacyTools?: LegacyToolHandlers | undefined;
   /** Enables the tasks extension and watch_pr; without it neither is offered. */
   tasks?: TaskStore | undefined;
 };
 
-/** A fresh server per HTTP request; tool schemas derive from the shared command catalog. */
+/**
+ * Creates a fresh SDK server per compatibility request from the shared command catalog.
+ * @param config Deployment configuration and policy.
+ * @param user The admitted request identity and Forgejo credential.
+ * @param signal Cancellation for the current HTTP request.
+ * @param options Optional connection override, Task store, and Effect tool delegate.
+ * @returns A server ready to connect to an SDK transport.
+ */
 export function createMcpServer(
   config: McpConfig,
   user: AuthenticatedUser,
@@ -379,15 +419,9 @@ export function createMcpServer(
     }
     if (legacyTools) return legacyTools.call(request.params.name, request.params.arguments ?? {});
     const entry = tools.find(({ tool }) => tool.name === request.params.name);
-    if (!entry) return toolFailure("Unknown or unauthorized tool");
-    const parsed = entry.schema.safeParse(request.params.arguments ?? {});
-    if (!parsed.success) return toolFailure("Invalid tool arguments");
-    try {
-      const outcome = await entry.run(user, await connected(), parsed.data);
-      return catalogOutcome(config, user, outcome);
-    } catch {
-      return failedRequest;
-    }
+    return Effect.runPromise(
+      callStandardTool(config, user, connected, entry, request.params.arguments ?? {}),
+    );
   });
   return server;
 }

@@ -1,5 +1,6 @@
 import {
   decodeJsonBody,
+  gatewayResponseFailure,
   markWriteFailure,
   readAnswer,
   request,
@@ -104,18 +105,10 @@ export function createRepositoryGateway(fetchAdapter: FetchAdapter): RepositoryG
       );
     if (response.kind !== "response")
       throw transferFailure("repository", response, fetchAdapter, init);
-    if (response.response.status < 200 || response.response.status >= 300) {
-      if (response.response.status === 401 || response.response.status === 403)
-        throw markWriteFailure(new Error("auth.required"), fetchAdapter, init, false);
-      if (response.response.status === 404)
-        throw markWriteFailure(new Error("repository.not_found"), fetchAdapter, init, false);
-      throw markWriteFailure(
-        new Error("repository.request_failed"),
-        fetchAdapter,
-        init,
-        uncertainWriteResponse(response.response.status),
+    if (response.response.status < 200 || response.response.status >= 300)
+      throw gatewayResponseFailure(response.response.status, fetchAdapter, init, (notFound) =>
+        notFound ? new Error("repository.not_found") : new Error("repository.request_failed"),
       );
-    }
     return readAnswer(
       init,
       () => decodeJsonBody<T>(response.response.body, "repository.invalid_response") as T,

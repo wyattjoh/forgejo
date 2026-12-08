@@ -15,7 +15,12 @@ export type ProcessRunner = {
       stdin: Uint8Array | undefined;
       environment: Record<string, string> | undefined;
     },
-  ): Promise<{ exit_code: number; stdout: string; stderr: string }>;
+  ): Promise<{
+    exit_code: number;
+    stdout: string;
+    stderr: string;
+    signal?: string | number | null;
+  }>;
 };
 /** Credential seam that intentionally exposes no listing primitive. */
 export type CredentialStore = {

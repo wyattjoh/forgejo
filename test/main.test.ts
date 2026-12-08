@@ -119,6 +119,14 @@ test("the real executable accepts repo view in Human, Agent, and strict Request 
       ["repo", "list", "--version", "-V"],
     ])
       expect(await run(argv)).toEqual(version);
+    const misplacedVersion = await run(["issue", "list", "--repo", "--", "--version"]);
+    expect(misplacedVersion.exitCode).toBe(2);
+    expect(misplacedVersion.stdout).toBe("");
+    expect(misplacedVersion.stderr).toContain("--version");
+    const helpAfterRepoValue = await run(["issue", "list", "--repo", "--", "--help"]);
+    expect(helpAfterRepoValue.exitCode).toBe(0);
+    expect(helpAfterRepoValue.stderr).toBe("");
+    expect(helpAfterRepoValue.stdout).toContain("List issues in a repository");
     const repeatedHelp = await run(["repo", "list", "--help", "-h"]);
     expect(repeatedHelp.exitCode).toBe(0);
     expect(repeatedHelp.stderr).toBe("");

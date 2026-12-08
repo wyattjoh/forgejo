@@ -18,7 +18,7 @@ import {
   type NextStep,
 } from "./runtime";
 import { authenticatedContext, type RepositoryContext } from "./repository-context";
-import { markTransmitted } from "./infrastructure";
+import { markTransmitted, uncertainWriteResponse } from "./infrastructure";
 
 // The advertised contract keys its path templates beneath this base path, and the raw gateway
 // re-anchors every request there, so endpoints are compared with the prefix removed.
@@ -164,6 +164,16 @@ function api(): CommandDefinition {
             ),
           ),
         );
+      const writing = writeMethod(String(value.method));
+      if (writing && uncertainWriteResponse(response.status))
+        return yield* Fx.fail(
+          answered(
+            selectorError("api.write_unknown", "The Host did not confirm the write outcome", {
+              details: { status: response.status },
+              next_steps: [],
+            }),
+          ),
+        );
       const bodiless = response.body.byteLength === 0;
       const binary =
         !bodiless && !/^(?:application\/(?:json|[^;]+\+json)|text\/)/i.test(response.media_type);
@@ -210,7 +220,7 @@ function api(): CommandDefinition {
         context: rawContextRecord(context),
         // An advertised status is not necessarily a successful one. A write answered 4xx changed
         // nothing, so its effect must not read as though the write landed.
-        effects: writeMethod(String(value.method))
+        effects: writing
           ? [
               effect(
                 "api.request",

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { once } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,7 +23,8 @@ type CliResult = { exit: number; stdout: string; stderr: string };
 type CliFixture = {
   host: string;
   sends: WireRequest[];
-  run: (args: string[], stdin?: string) => Promise<CliResult>;
+  directory: string;
+  run: (args: string[], stdin?: string, environment?: Record<string, string>) => Promise<CliResult>;
 };
 
 async function withCli(reply: Response | null, check: (fixture: CliFixture) => Promise<void>) {
@@ -91,7 +92,8 @@ globalThis.fetch = (input, init) => {
     await check({
       host,
       sends,
-      async run(args, stdin) {
+      directory,
+      async run(args, stdin, environment) {
         const child = Bun.spawn([process.execPath, "--preload", preload, executable, ...args], {
           cwd: directory,
           stdin: stdin === undefined ? "ignore" : new Blob([stdin]),
@@ -104,6 +106,7 @@ globalThis.fetch = (input, init) => {
             FORGEJO_HOST: host,
             NO_PROXY: "127.0.0.1",
             no_proxy: "127.0.0.1",
+            ...environment,
           },
           timeout: 3000,
         });
@@ -177,7 +180,72 @@ test("Human repo edit keeps planning, approval, and leaf-local flags with the Ef
   );
 }, 15_000);
 
-test("Human pr review keeps the verdict when the write grant is appended", async () => {
+test("the executable does not suggest replay after Git push is interrupted", async () => {
+  await withCli(
+    Response.json(
+      {
+        name: "demo",
+        owner: { login: "alice" },
+        clone_url: "https://example.invalid/alice/demo.git",
+      },
+      { status: 201 },
+    ),
+    async ({ host, directory, run, sends }) => {
+      const attempts = join(directory, "push-attempts");
+      await writeFile(
+        join(directory, "git"),
+        `#!/bin/sh
+case "$1" in
+  remote) exit 0 ;;
+  push) printf 'push\\n' >> "$TEST_PUSH_ATTEMPTS"; kill -TERM $$ ;;
+  *) exit 99 ;;
+esac
+`,
+        { mode: 0o700 },
+      );
+      const environment = {
+        PATH: `${directory}:${process.env.PATH}`,
+        TEST_PUSH_ATTEMPTS: attempts,
+      };
+      const args = [
+        "repo",
+        "create",
+        "demo",
+        "--host",
+        host,
+        "--source",
+        directory,
+        "--push",
+        "--agent",
+      ];
+      const refused = outcome(await run(args, undefined, environment), 1);
+      expect(refused.error?.code).toBe("approval.required");
+      expect(sends).toEqual([]);
+      const step = refused.next_steps.find((value) => value.action === "approve");
+      if (!step) throw new Error("Expected an approval grant");
+      const interrupted = outcome(
+        await run([...args, "--approve", step.grant], undefined, environment),
+        1,
+      );
+      expect(interrupted).toMatchObject({
+        result: { full_name: "alice/demo" },
+        error: { code: "git.push_unknown" },
+        effects: [
+          { effect_id: "repository.create", state: "succeeded" },
+          { effect_id: "git.remote.add", state: "succeeded" },
+          { effect_id: "git.push", state: "unknown", details: { transmitted: true } },
+        ],
+        next_steps: [],
+      });
+      expect(sends.map(({ method, path }) => [method, path])).toEqual([
+        ["POST", "/api/v1/user/repos"],
+      ]);
+      expect(await readFile(attempts, "utf8")).toBe("push\n");
+    },
+  );
+}, 15_000);
+
+test("Human pr review accepts the original grant-then-verdict order, not the reverse", async () => {
   await withCli(Response.json({ id: 11 }, { status: 201 }), async ({ host, sends, run }) => {
     const args = ["pr", "review", "7", "--repo", repository, "--host", host, "--approve"];
     const refused = await run(args);
@@ -186,7 +254,13 @@ test("Human pr review keeps the verdict when the write grant is appended", async
     const grant = approval(await run([...args, "--agent"]), "pull_request.review");
     expect(sends).toEqual([]);
 
-    const reviewed = await run([...args, "--approve", grant]);
+    const rejected = await run([...args, "--approve", grant]);
+    expect(rejected.exit).toBe(2);
+    expect(rejected.stdout).toBe("");
+    expect(rejected.stderr).toContain("request.invalid");
+    expect(sends).toEqual([]);
+
+    const reviewed = await run([...args.slice(0, -1), "--approve", grant, "--approve"]);
     expect(reviewed.exit).toBe(0);
     expect(reviewed.stderr).toBe("");
     expect(reviewed.stdout).toContain("succeeded");

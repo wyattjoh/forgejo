@@ -1,6 +1,7 @@
 import {
   decodeJsonBody,
   markTransmitted,
+  gatewayResponseFailure,
   markWriteFailure,
   readAnswer,
   request,
@@ -389,18 +390,13 @@ async function send(
       uncertainWriteResponse(response.status, true),
     );
   if (response.kind !== "response") throw transferFailure(domain, response, fetchAdapter, init);
-  if (response.response.status < 200 || response.response.status >= 300) {
-    if (response.response.status === 401 || response.response.status === 403)
-      throw markWriteFailure(new Error("auth.required"), fetchAdapter, init, false);
-    if (response.response.status === 404)
-      throw markWriteFailure(new Error(`${domain}.not_found`), fetchAdapter, init, false);
-    throw markWriteFailure(
-      new Error(`${domain}.request_failed`),
+  if (response.response.status < 200 || response.response.status >= 300)
+    throw gatewayResponseFailure(
+      response.response.status,
       fetchAdapter,
       init,
-      uncertainWriteResponse(response.response.status),
+      (notFound) => new Error(`${domain}.${notFound ? "not_found" : "request_failed"}`),
     );
-  }
   return response.response;
 }
 async function call<T>(

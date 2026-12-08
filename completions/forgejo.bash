@@ -3078,26 +3078,28 @@ _forgejo_run_rerun()
 
 _forgejo() {
   _forgejo_effect "$@"
-  [[ -z "$2" ]] || return 0
+  local suggestions candidate existing
   if (( COMP_CWORD == 1 )); then
-    COMPREPLY+=(--version)
-    return 0
+    suggestions="--version"
+  else
+    case "${COMP_WORDS[1]}" in
+    smoke) suggestions="echo --agent" ;;
+    auth) suggestions="login status logout --agent" ;;
+    repo) suggestions="list view clone create edit rename archive unarchive delete fork --agent" ;;
+    issue) suggestions="list view create edit close reopen comment delete pin unpin status --agent" ;;
+    pr) suggestions="list view create edit comment diff checkout checks review merge --agent" ;;
+    workflow) suggestions="list view run --agent" ;;
+    run) suggestions="list view cancel delete download watch rerun --agent" ;;
+      *) suggestions="--agent --dry-run --approve --input-output" ;;
+    esac
   fi
-  local i
-  for ((i = 1; i + 1 < COMP_CWORD; i++)); do
-    if [[ "${COMP_WORDS[i]}" == --input-output && "${COMP_WORDS[i+1]}" == json ]]; then
-      COMPREPLY+=(--dry-run --approve)
-      return 0
-    fi
-  done
-  case "${COMP_WORDS[1]}" in
-    smoke|auth|repo|issue|pr|workflow|run)
-      if (( COMP_CWORD == 2 )) || { (( COMP_CWORD == 3 )) && [[ "${COMP_WORDS[2]}" != -* ]]; }; then
-        COMPREPLY+=(--agent)
-      fi ;;
-    api)
-      [[ -n "${COMPREPLY[*]}" ]] || COMPREPLY+=(--agent --dry-run --approve --input-output) ;;
-  esac
+  while IFS= read -r candidate; do
+    for existing in "${COMPREPLY[@]}"; do
+      [[ "$existing" == "$candidate" ]] && continue 2
+    done
+    COMPREPLY+=("$candidate")
+  done < <(compgen -W "$suggestions" -- "$2")
+  return 0
 }
 complete -F _forgejo forgejo
 ###-end-forgejo-completions-###

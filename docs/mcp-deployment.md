@@ -112,7 +112,8 @@ The Bun service uses Effect 4.2.0 for modern discovery, tool listings, and stand
 including guarded writes when the deployment allows them. Both protocol eras share HTTP
 admission, OAuth, tool validation, approvals, and the task database. A lost mutation response
 reports the affected write as `unknown` without retrying; state-changing requests do not follow
-redirects.
+redirects. The service runs OAuth verification and Forgejo exchange I/O through Effect. On
+shutdown it stops pruning, drains HTTP, disposes both transports, then closes SQLite.
 
 - Legacy clients keep the SDK's stateless HTTP framing for initialization, notifications, batches,
   and JSON replies. Effect 4.2's 2025 HTTP adapters are sessionful. The SDK delegates admitted

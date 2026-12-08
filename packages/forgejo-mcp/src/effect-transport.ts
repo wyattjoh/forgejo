@@ -7,11 +7,10 @@ import { TASKS_EXTENSION } from "./tasks";
 import type { AuthenticatedUser } from "./auth";
 import type { McpConfig } from "./config";
 import {
-  catalogOutcome,
+  callStandardTool,
   connectAuthenticated,
   failedRequest,
   standardTools,
-  toolFailure,
   type LegacyToolHandlers,
   watchDescriptor,
 } from "./tools";
@@ -40,19 +39,10 @@ export function createEffectTransport(
   const list = Effect.map(AuthorizedRequest, ({ declaresTasks }) =>
     declaresTasks && watch ? [...descriptors, watch] : descriptors,
   );
-  const call = Effect.fnUntraced(
-    function* (name: string, args: Record<string, unknown>) {
-      const entry = tools.get(name);
-      if (!entry) return toolFailure("Unknown or unauthorized tool");
-      const parsed = entry.schema.safeParse(args);
-      if (!parsed.success) return toolFailure("Invalid tool arguments");
-      const { user, connected } = yield* AuthorizedRequest;
-      const client = yield* Effect.tryPromise(connected);
-      const outcome = yield* Effect.tryPromise(() => entry.run(user, client, parsed.data));
-      return catalogOutcome(config, user, outcome);
-    },
-    Effect.catch(() => Effect.succeed(failedRequest)),
-  );
+  const call = Effect.fnUntraced(function* (name: string, args: Record<string, unknown>) {
+    const { user, connected } = yield* AuthorizedRequest;
+    return yield* callStandardTool(config, user, connected, tools.get(name), args);
+  });
   const registrations = McpServer.toolSource({
     list: Effect.map(list, (tools) => tools.map((tool) => new McpSchema.Tool(tool))),
     call: (name, args) =>

@@ -1,7 +1,14 @@
 import { createHash } from "node:crypto";
 import { Cause, Effect as Fx } from "effect";
 import { z } from "zod";
-import { commandIO, commandProgram, defineCommand, defineRead, readIO } from "./effect-read";
+import {
+  commandIO,
+  commandProgram,
+  decodeCommandInput,
+  defineCommand,
+  defineRead,
+  readIO,
+} from "./effect-read";
 import { abandonBody, type OutputStore } from "./adapters";
 import type { HostAccess } from "./host-session";
 import type { RepositoryGateway } from "./repository-gateway";
@@ -584,15 +591,15 @@ const executeCommand = Fx.fn("forgejo.execute")(function* (
       "command.not_found",
       "Unknown command",
     );
-  const parsed = definition.input.safeParse(invocation.input);
+  const parsed = decodeCommandInput(definition.input, invocation.input);
   if (!parsed.success) {
-    const named = namedRefusal(parsed.error.issues);
+    const named = namedRefusal(parsed.issues);
     return failure(
       invocation.command,
       invocation.requestId,
       named?.code ?? "request.invalid",
       named?.message ?? "Invalid command input",
-      { issues: parsed.error.issues },
+      { issues: parsed.issues },
     );
   }
   if (capabilities.cancelled())

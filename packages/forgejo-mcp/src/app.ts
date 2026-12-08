@@ -9,6 +9,7 @@ import {
   type Server,
 } from "@modelcontextprotocol/server";
 import type { connectForgejo } from "@wyattjoh/forgejo";
+import { Effect, Schema, SchemaGetter, SchemaIssue } from "effect";
 import { McpServer } from "effect/ai";
 import type { McpConfig } from "./config";
 import { createEffectTransport } from "./effect-transport";
@@ -34,6 +35,13 @@ function callsMutation(body: unknown, mutations: Set<string>): boolean {
 
 /**
  * Builds a per-request SDK server for legacy framing or modern compatibility handling.
+ * @param config Deployment configuration and policy.
+ * @param user The admitted request identity and Forgejo credential.
+ * @param signal Cancellation for the current HTTP request.
+ * @param tasks Enables watch and Tasks operations when a store is supplied.
+ * @param legacyTools Standard Effect tool operations; forward this delegate to
+ *   {@link createMcpServer} when customizing the SDK compatibility factory.
+ * @returns The SDK server for this request.
  */
 export type ServerFactory = (
   config: McpConfig,
@@ -210,16 +218,31 @@ export function createApp(
 }
 
 // SEP-2243 names can be plain text or a canonical UTF-8 Base64 sentinel.
+const isEncodedName = Schema.is(Schema.TemplateLiteral(["=?base64?", Schema.String, "?="]));
+const canonicalBase64 = Schema.String.check(
+  Schema.makeFilter((encoded) => Buffer.from(encoded, "base64").toString("base64") === encoded, {
+    expected: "canonical Base64",
+  }),
+);
+const encodedName = canonicalBase64.pipe(
+  Schema.decodeTo(Schema.String, {
+    decode: SchemaGetter.transformEffect((encoded) =>
+      Effect.try({
+        try: () => new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(encoded, "base64")),
+        catch: () => new SchemaIssue.InvalidValue({ message: "Invalid UTF-8" }),
+      }),
+    ),
+    encode: SchemaGetter.transform((decoded) => Buffer.from(decoded, "utf8").toString("base64")),
+  }),
+);
+const decodeEncodedName = Schema.decodeUnknownResult(
+  Schema.TemplateLiteralParser(["=?base64?", encodedName, "?="]),
+);
+
 function decodeRoutingName(header: string | undefined): string | undefined {
-  if (!header?.startsWith("=?base64?") || !header.endsWith("?=")) return header;
-  const encoded = header.slice(9, -2);
-  const bytes = Buffer.from(encoded, "base64");
-  if (bytes.toString("base64") !== encoded) return;
-  try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  } catch {
-    return undefined;
-  }
+  if (!isEncodedName(header)) return header;
+  const decoded = decodeEncodedName(header);
+  if (decoded._tag === "Success") return decoded.success[1];
 }
 
 /** Leave rejected modern envelopes with the SDK so its exact HTTP and RPC errors survive. */

@@ -19,6 +19,24 @@ import { createCommandCatalog } from "@wyattjoh/forgejo/internal/catalog";
 import { createClackHumanInterface } from "./human-interface";
 import { createSecretsCredentialStore } from "./credential-store";
 
+async function readProcessOutput(stream: ReadableStream<Uint8Array>, signal: AbortSignal) {
+  const decoder = new TextDecoder();
+  const chunks: string[] = [];
+  try {
+    await stream.pipeTo(
+      new WritableStream({
+        write: (chunk: Uint8Array) => {
+          chunks.push(decoder.decode(chunk, { stream: true }));
+        },
+      }),
+      { signal },
+    );
+  } catch (error) {
+    if (!signal.aborted) throw error;
+  }
+  return chunks.join("") + decoder.decode();
+}
+
 const capabilities = composeCapabilities({
   fetch,
   filesystem: {
@@ -44,15 +62,21 @@ const capabilities = composeCapabilities({
         env: { ...process.env, ...options.environment },
         stdout: "pipe",
         stderr: "pipe",
+        timeout: options.timeout_ms,
+        killSignal: "SIGKILL",
       });
-      const timer = setTimeout(() => child.kill(), options.timeout_ms);
-      const exitCode = await child.exited;
-      clearTimeout(timer);
-      return {
-        exit_code: exitCode,
-        stdout: await new Response(child.stdout).text(),
-        stderr: await new Response(child.stderr).text(),
-      };
+      const output = new AbortController();
+      const exited = child.exited.then((code) => {
+        // On a forced stop a Git helper may still hold an inherited pipe open.
+        if (child.signalCode !== null) output.abort();
+        return code;
+      });
+      const [exit_code, stdout, stderr] = await Promise.all([
+        exited,
+        readProcessOutput(child.stdout, output.signal),
+        readProcessOutput(child.stderr, output.signal),
+      ]);
+      return { exit_code, stdout, stderr, signal: child.signalCode };
     },
   },
   credentials: createSecretsCredentialStore(),

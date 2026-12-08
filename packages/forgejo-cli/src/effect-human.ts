@@ -271,7 +271,13 @@ function normalizeValues(argv: string[], leaves: HumanLeaf[]): string[] | string
     // Effect expands short clusters even when their first option is unknown. Do not allow
     // an embedded global `V` or `h` to answer what Commander considers an invalid option.
     const unknownShort = /^-[^-]/.test(token) && token !== "-h" && !negativeNumber.test(token);
-    if ((flagValues.has(flag) && metavar === undefined && flag !== token) || unknownShort) {
+    // If a required option consumed the delimiter, remaining leaf options are still parsed,
+    // but the root never saw its version flag past that delimiter.
+    if (
+      token === "--version" ||
+      (flagValues.has(flag) && metavar === undefined && flag !== token) ||
+      unknownShort
+    ) {
       rejected ??= token;
       continue;
     }

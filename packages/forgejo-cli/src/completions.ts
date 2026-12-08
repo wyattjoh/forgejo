@@ -111,34 +111,33 @@ function generate(
 }
 
 function preserveBashBareFlags(script: string, tree: Completions.CommandDescriptor): string {
-  const families = tree.subcommands.filter(({ subcommands }) => subcommands.length);
-  const standalone = tree.subcommands.filter(({ subcommands }) => !subcommands.length);
-  const familyCases = families.length
-    ? `    ${families.map(({ name }) => name).join("|")})\n      if (( COMP_CWORD == 2 )) || { (( COMP_CWORD == 3 )) && [[ "\${COMP_WORDS[2]}" != -* ]]; }; then\n        COMPREPLY+=(--agent)\n      fi ;;\n`
-    : "";
-  const standaloneCases = standalone.length
-    ? `    ${standalone.map(({ name }) => name).join("|")})\n      [[ -n "\${COMPREPLY[*]}" ]] || COMPREPLY+=(--agent --dry-run --approve --input-output) ;;\n`
-    : "";
-  // Effect offers flags only after a dash; keep the existing bare-tab suggestions without
-  // displacing generated positional candidates.
+  const familyCases = tree.subcommands
+    .filter(({ subcommands }) => subcommands.length)
+    .map(
+      ({ name, subcommands }) =>
+        `    ${name}) suggestions="${subcommands.map((child) => child.name).join(" ")} --agent" ;;\n`,
+    )
+    .join("");
+  // Merge the old prefix suggestions after the generated candidates, even at a leaf.
   return script.replace("\n_forgejo()\n", "\n_forgejo_effect()\n").replace(
     "complete -F _forgejo forgejo",
     `_forgejo() {
   _forgejo_effect "$@"
-  [[ -z "$2" ]] || return 0
+  local suggestions candidate existing
   if (( COMP_CWORD == 1 )); then
-    COMPREPLY+=(--version)
-    return 0
+    suggestions="--version"
+  else
+    case "\${COMP_WORDS[1]}" in
+${familyCases}      *) suggestions="--agent --dry-run --approve --input-output" ;;
+    esac
   fi
-  local i
-  for ((i = 1; i + 1 < COMP_CWORD; i++)); do
-    if [[ "\${COMP_WORDS[i]}" == --input-output && "\${COMP_WORDS[i+1]}" == json ]]; then
-      COMPREPLY+=(--dry-run --approve)
-      return 0
-    fi
-  done
-  case "\${COMP_WORDS[1]}" in
-${familyCases}${standaloneCases}  esac
+  while IFS= read -r candidate; do
+    for existing in "\${COMPREPLY[@]}"; do
+      [[ "$existing" == "$candidate" ]] && continue 2
+    done
+    COMPREPLY+=("$candidate")
+  done < <(compgen -W "$suggestions" -- "$2")
+  return 0
 }
 complete -F _forgejo forgejo`,
   );

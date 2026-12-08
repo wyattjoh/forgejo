@@ -64,7 +64,9 @@ test("Bash completes leaf-specific flags and preserves the existing safety sugge
        suggest issue cr
        suggest issue create --
        suggest issue create --input-output j
-       suggest repo clone owner/repo scr`,
+       suggest repo clone owner/repo scr
+       suggest issue create --title example ''
+       suggest issue create --title example --ag`,
     ],
     { stdin: new Blob([generated.bash]), stdout: "pipe", stderr: "pipe" },
   );
@@ -98,6 +100,9 @@ test("Bash completes leaf-specific flags and preserves the existing safety sugge
     ]),
   );
   expect(stdout).not.toContain("--clear-labels");
+  const lines = stdout.trimEnd().split("\n");
+  expect(lines.at(-2)?.split(" ")).toEqual(expect.arrayContaining(["--agent", "create"]));
+  expect(lines.at(-1)).toBe("--agent");
 });
 
 test.skipIf(!Bun.which("fish"))(

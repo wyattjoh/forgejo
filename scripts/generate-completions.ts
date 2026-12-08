@@ -1,4 +1,4 @@
-import { BunServices } from "@effect/platform-bun";
+import { BunRuntime, BunServices } from "@effect/platform-bun";
 import { Console, Effect, FileSystem, Path, Stdio } from "effect";
 import { createCommandCatalog } from "../packages/forgejo/src/catalog";
 import { renderCompletions } from "../packages/forgejo-cli/src/completions";
@@ -45,4 +45,4 @@ const generate = Effect.gen(function* () {
   yield* Console.log(`Generated ${files.length} completion scripts in ${outputDirectory}.`);
 });
 
-await Effect.runPromise(generate.pipe(Effect.provide(BunServices.layer)));
+BunRuntime.runMain(generate.pipe(Effect.provide(BunServices.layer)));

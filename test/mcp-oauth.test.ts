@@ -1368,6 +1368,8 @@ test("modern SDK compatibility responses and the write scope challenge survive t
   for (const [header, value] of [
     ["Mcp-Name", "issue_create"],
     ["Mcp-Name", "=?base64?invalid?="],
+    ["Mcp-Name", "=?base64?/w==?="], // Invalid UTF-8.
+    ["Mcp-Name", "=?base64?Zh==?="], // Nonzero padding bits.
     ["Mcp-Method", "tools/list"],
     ["Mcp-Protocol-Version", null],
     ["Content-Type", "text/plain"],
