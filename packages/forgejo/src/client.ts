@@ -30,10 +30,11 @@ export async function connectForgejo(options: ForgejoClientOptions) {
     (options.fetch ?? fetch)(url, {
       ...init,
       redirect: "error",
-      signal: AbortSignal.any([
-        options.signal ?? init?.signal ?? AbortSignal.timeout(30_000),
-        AbortSignal.timeout(30_000),
-      ]),
+      signal: AbortSignal.any(
+        [options.signal, init?.signal, AbortSignal.timeout(30_000)].filter(
+          (signal): signal is AbortSignal => signal !== undefined && signal !== null,
+        ),
+      ),
     });
   const inspection = await createHttpHostInspector(fetchAdapter).inspect(host, options.token);
   const now = () => new Date();

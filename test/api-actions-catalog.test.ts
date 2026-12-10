@@ -1945,3 +1945,185 @@ test("dispatching a workflow the Host does not have reports the Host's not-found
     ["workflow.dispatch", "planned"],
   ]);
 });
+
+function watchInvocation(extra: Record<string, unknown>, mode: "request" | "human" = "request") {
+  return {
+    command: "run watch",
+    input: { host, repo: "octo/demo", run: { kind: "id", value: 42 }, interval: 1, ...extra },
+    requestId: "watch-cap",
+    approval: undefined,
+    dryRun: false,
+    mode,
+  };
+}
+
+test("a Request-mode run watch is capped below a harness command timeout", async () => {
+  const timing = clockWithSleep();
+  const outcome = await execute(
+    watchInvocation({ timeout: 3600, interval: 10 }),
+    createApiActionsCatalog(),
+    {
+      ...capabilities(raw(), actions({ get: async () => ({ ...run, status: "running" }) })),
+      clock: timing.clock,
+      sleep: timing.sleep,
+    },
+  );
+  expect(outcome.result).toMatchObject({ complete: false, timeout: 540, timeout_capped: true });
+  expect(timing.slept.reduce((total, item) => total + item, 0)).toBe(540000);
+});
+
+test("a Human-mode run watch past the Request ceiling is not capped", async () => {
+  const timing = clockWithSleep();
+  const outcome = await execute(
+    watchInvocation({ timeout: 600, interval: 30 }, "human"),
+    createApiActionsCatalog(),
+    {
+      ...capabilities(raw(), actions({ get: async () => ({ ...run, status: "running" }) })),
+      clock: timing.clock,
+      sleep: timing.sleep,
+    },
+  );
+  expect(outcome.result).toMatchObject({ complete: false, timeout: 600, timeout_capped: false });
+  expect(timing.slept.reduce((total, item) => total + item, 0)).toBe(600000);
+});
+
+test("workflow run --watch is capped below a harness command timeout", async () => {
+  const timing = clockWithSleep();
+  const outcome = await dispatched(
+    {
+      ...capabilities(
+        raw(),
+        actions({
+          dispatch: async () => ({ ...run, status: "running" }),
+          get: async () => ({ ...run, status: "running" }),
+        }),
+        untouchableWorkflows(),
+      ),
+      clock: timing.clock,
+      sleep: timing.sleep,
+    },
+    { watch: true, interval: 10, timeout: 3600 },
+  );
+  expect(outcome.result).toMatchObject({ complete: false, timeout: 540, timeout_capped: true });
+  expect(timing.slept.reduce((total, item) => total + item, 0)).toBe(540000);
+});
+
+test("a run that settles at the deadline is reported complete, not abandoned", async () => {
+  // The loop sleeps out its last interval and polls with no budget left. The answer takes real
+  // time to arrive, so a poll bounded to zero would lose the race to its own timer.
+  const timing = clockWithSleep();
+  let polls = 0;
+  const outcome = await execute(
+    watchInvocation({ timeout: 2, interval: 1 }),
+    createApiActionsCatalog(),
+    {
+      ...capabilities(
+        raw(),
+        actions({
+          get: async () => {
+            polls += 1;
+            await Bun.sleep(25);
+            return { ...run, status: polls >= 3 ? "success" : "running" };
+          },
+        }),
+      ),
+      clock: timing.clock,
+      sleep: timing.sleep,
+    },
+  );
+  expect(outcome.result).toMatchObject({ complete: true, run: { status: "success" }, attempts: 3 });
+  expect(timing.slept).toEqual([1000, 1000]);
+});
+
+test("a run id that names a run is read without listing by index", async () => {
+  let listed = 0;
+  const outcome = await viewRun(
+    {},
+    capabilities(
+      raw(),
+      actions({
+        list: async () => {
+          listed += 1;
+          return [];
+        },
+      }),
+    ),
+  );
+  expect(outcome.result).toMatchObject({ id: 42 });
+  expect(listed).toBe(0);
+});
+
+test("run view rethrows a failure that is not an absent run without trying the index", async () => {
+  let listed = 0;
+  const outcome = await viewRun(
+    {},
+    capabilities(
+      raw(),
+      actions({
+        get: async () => {
+          throw new Error("actions.forbidden");
+        },
+        list: async () => {
+          listed += 1;
+          return [run];
+        },
+      }),
+    ),
+  );
+  expect(outcome.error?.code).toBe("actions.forbidden");
+  expect(listed).toBe(0);
+});
+
+test("run view and run watch report an id that is neither an id nor an index as not found", async () => {
+  const caps = capabilities(
+    raw(),
+    actions({
+      get: async () => {
+        throw new Error("actions.not_found");
+      },
+      list: async () => [],
+    }),
+  );
+  const viewed = await viewRun({ run: { kind: "id", value: 999 } }, caps);
+  expect(viewed.error?.code).toBe("actions.not_found");
+  const watched = await execute(
+    watchInvocation({ run: { kind: "id", value: 999 }, timeout: 5 }),
+    createApiActionsCatalog(),
+    caps,
+  );
+  expect(watched.error?.code).toBe("actions.not_found");
+});
+
+test("a mutation by run id never falls back to the repository run index", async () => {
+  let listed = 0;
+  let removed = 0;
+  const caps = capabilities(
+    raw(),
+    actions({
+      get: async () => {
+        throw new Error("actions.not_found");
+      },
+      list: async () => {
+        listed += 1;
+        return [{ ...run, id: 8839, index_in_repo: 48 }];
+      },
+      remove: async () => {
+        removed += 1;
+      },
+    }),
+  );
+  const invocation = {
+    command: "run delete",
+    input: { host, repo: "octo/demo", run: { kind: "id", value: 48 } },
+    requestId: "delete-strict",
+    approval: undefined as string | undefined,
+    dryRun: false,
+    mode: "request" as const,
+  };
+  const catalog = createApiActionsCatalog();
+  const planned = await execute(invocation, catalog, caps);
+  const outcome = await execute({ ...invocation, approval: approval(planned) }, catalog, caps);
+  expect(outcome.error?.code).toBe("actions.not_found");
+  expect(listed).toBe(0);
+  expect(removed).toBe(0);
+});

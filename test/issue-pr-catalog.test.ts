@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { pollSignals } from "../packages/forgejo/src/infrastructure";
 import { readFile } from "node:fs/promises";
 import { createOutputStore } from "../packages/forgejo/src/adapters";
 import { run } from "../packages/forgejo-cli/src/cli";
@@ -858,6 +859,7 @@ test("a Request-mode checks watch is capped below a harness command timeout", as
 });
 test("a checks poll hanging at the deadline returns the last observed state", async () => {
   let polls = 0;
+  let hungSignal: AbortSignal | undefined;
   const outcome = await execute(
     {
       command: "pr checks",
@@ -874,7 +876,10 @@ test("a checks poll hanging at the deadline returns the last observed state", as
         pullGateway({
           statuses: async () => {
             polls += 1;
-            if (polls > 1) return new Promise<never>(() => {});
+            if (polls > 1) {
+              hungSignal = pollSignals.getStore();
+              return new Promise<never>(() => {});
+            }
             return { state: "pending", total_count: 1, statuses: [status("pending", "build")] };
           },
         }),
@@ -884,7 +889,15 @@ test("a checks poll hanging at the deadline returns the last observed state", as
       sleep: async () => {},
     },
   );
-  expect(outcome.result).toMatchObject({ watching: true, complete: false, state: "pending" });
+  expect(outcome.result).toMatchObject({
+    watching: true,
+    complete: false,
+    state: "pending",
+    attempts: 2,
+    timeout: 2,
+  });
+  // Abandoning the poll cancels the requests it made, so the process is not held open by them.
+  expect(hungSignal?.aborted).toBe(true);
 });
 test("single-effect issue and pull-request mutations report a populated ledger", async () => {
   const capabilities = capabilitiesFor(issueGateway(), pullGateway());
