@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { abandonBody } from "./adapters";
 import { compareManifest, type Diagnostic, type TransmittedFailure } from "./runtime";
 
@@ -41,6 +42,19 @@ export type StreamResult =
   | { kind: "timeout" | "cancelled" | "network"; message: string; transmitted: boolean };
 /** Minimal fetch seam for deterministic transport tests. */
 export type FetchAdapter = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+/**
+ * The signal of the watch poll currently running, if any.
+ *
+ * A watch abandons a poll that outlives its budget, and abandoning has to cancel the requests that
+ * poll started or they hold the process open. Carrying the signal here reaches every request the
+ * poll makes without widening each gateway method to take one.
+ */
+export const pollSignals = new AsyncLocalStorage<AbortSignal>();
+function withPollSignal(init: RequestInit): RequestInit {
+  const ambient = pollSignals.getStore();
+  if (!ambient) return init;
+  return { ...init, signal: init.signal ? AbortSignal.any([init.signal, ambient]) : ambient };
+}
 /** Fetches one bounded response and classifies infrastructure failures. */
 export async function request(
   fetchAdapter: FetchAdapter,
@@ -50,7 +64,7 @@ export async function request(
 ): Promise<TransportResult> {
   let response: Response;
   try {
-    response = await fetchAdapter(input, init);
+    response = await fetchAdapter(input, withPollSignal(init));
   } catch (error) {
     return interrupted(error, false);
   }
@@ -147,7 +161,7 @@ export async function requestStream(
   init: RequestInit = {},
 ): Promise<StreamResult> {
   try {
-    const response = await fetchAdapter(input, init);
+    const response = await fetchAdapter(input, withPollSignal(init));
     return {
       kind: "stream",
       status: response.status,

@@ -358,7 +358,7 @@ function runView(): CommandDefinition {
     "Show one Actions run, optionally with job logs",
     input,
     async (value, resolved, capabilities) => {
-      const selected = await resolveRun(value, resolved);
+      const selected = await resolveRun(value, resolved, { indexFallback: true });
       const jobs = await resolved.actions.jobs(
         resolved.host,
         resolved.token,
@@ -401,13 +401,30 @@ function runView(): CommandDefinition {
               item.id,
             ),
             "text/plain",
-            string(value.output),
+            jobLogDestination(string(value.output), item.id, logJobs.length),
           ),
         })),
       );
       return { run: selected, logs };
     },
   );
+}
+/**
+ * Picks where one job's log lands. A lone log goes exactly where `--output` points; several would
+ * overwrite one another there, so each takes its job ID before the file extension instead
+ * (`ci.log` becomes `ci.4.log`, `ci` becomes `ci.4`).
+ */
+function jobLogDestination(
+  output: string | undefined,
+  job: number,
+  count: number,
+): string | undefined {
+  if (output === undefined || count < 2) return output;
+  const name = output.slice(output.lastIndexOf("/") + 1);
+  const dot = name.lastIndexOf(".");
+  if (dot <= 0) return `${output}.${job}`;
+  const cut = output.length - name.length + dot;
+  return `${output.slice(0, cut)}.${job}${output.slice(cut)}`;
 }
 function runCancel(): CommandDefinition {
   return runMutation(
@@ -504,7 +521,12 @@ function runWatch(): CommandDefinition {
       exit_status: z.boolean().optional(),
     }),
     async (value, resolved, capabilities) =>
-      watch(await resolveRun(value, resolved), value, resolved, capabilities),
+      watch(
+        await resolveRun(value, resolved, { indexFallback: true }),
+        value,
+        resolved,
+        capabilities,
+      ),
   );
 }
 function runRerun(): CommandDefinition {
@@ -727,32 +749,53 @@ async function rawContext(
   );
   return { host: authenticated.profile.url, token: authenticated.token };
 }
-async function resolveRun(value: Input, resolved: Resolved): Promise<ActionRun> {
+/**
+ * Resolves a run selector to one run.
+ *
+ * `indexFallback` is for read-only commands alone. `pr checks` links runs by their repo-local
+ * index, which is not a host-wide run ID, so `run view` and `run watch` read an ID that no run
+ * has as that index. A mutation never does: an ID that names nothing must fail, because a delete,
+ * cancel, rerun or download that quietly acted on a different run than the one named is far worse
+ * than a refusal.
+ */
+async function resolveRun(
+  value: Input,
+  resolved: Resolved,
+  options: { indexFallback?: boolean } = {},
+): Promise<ActionRun> {
   const selector = value.run as { kind: "id" | "number"; value: number };
-  if (selector.kind === "id")
-    return resolved.actions.get(
+  if (selector.kind === "number")
+    return pickByNumber(selector.value, await listByNumber(selector.value, resolved));
+  try {
+    return await resolved.actions.get(
       resolved.host,
       resolved.token,
       owner(resolved),
       repo(resolved),
       selector.value,
     );
-  const candidates = await resolved.actions.list(
-    resolved.host,
-    resolved.token,
-    owner(resolved),
-    repo(resolved),
-    {
-      page: 1,
-      limit: 100,
-      workflow: undefined,
-      event: undefined,
-      status: undefined,
-      ref: undefined,
-      commit: undefined,
-      run_number: selector.value,
-    },
-  );
+  } catch (error) {
+    const code = error instanceof Error && isErrorCode(error.message) ? error.message : undefined;
+    if (!options.indexFallback || code !== "actions.not_found") throw error;
+    const candidates = await listByNumber(selector.value, resolved);
+    // Neither an ID nor an index names a run, so the ID the caller sent is simply absent.
+    if (candidates.length === 0) throw error;
+    return pickByNumber(selector.value, candidates);
+  }
+}
+async function listByNumber(number: number, resolved: Resolved): Promise<ActionRun[]> {
+  return resolved.actions.list(resolved.host, resolved.token, owner(resolved), repo(resolved), {
+    page: 1,
+    limit: 100,
+    workflow: undefined,
+    event: undefined,
+    status: undefined,
+    ref: undefined,
+    commit: undefined,
+    run_number: number,
+  });
+}
+function pickByNumber(number: number, candidates: ActionRun[]): ActionRun {
   if (candidates.length !== 1)
     // The Host filtered the listing by run number, so the runs it returned are the matches and the
     // available runs both. An absent run therefore carries no candidates, which is the one branch
@@ -762,7 +805,7 @@ async function resolveRun(value: Input, resolved: Resolved): Promise<ActionRun> 
       "Run number did not identify exactly one run",
       selectorCandidates(
         "run",
-        selector.value,
+        number,
         candidates,
         candidates,
         (item) => ({ id: item.id, index_in_repo: item.index_in_repo }),
@@ -821,9 +864,19 @@ async function watch(
   // The caller already holds a freshly read run, so the first attempt reuses it instead of
   // spending a request re-reading what it just read. Every later attempt reads by stable ID, so
   // a run selected by number is not searched for again.
-  const { value: run, attempts } = await watchUntilSettled(
+  const {
+    value: run,
+    attempts,
+    timeout,
+    capped,
+  } = await watchUntilSettled(
     capabilities,
-    { watch: true, interval: number(value.interval), timeout: number(value.timeout) },
+    {
+      watch: true,
+      interval: number(value.interval),
+      timeout: number(value.timeout),
+      mode: string(value.__mode),
+    },
     async (attempt) =>
       attempt === 1
         ? initial
@@ -836,7 +889,14 @@ async function watch(
           ),
     complete,
   );
-  return { run, watching: true, complete: complete(run), attempts };
+  return {
+    run,
+    watching: true,
+    complete: complete(run),
+    attempts,
+    timeout,
+    timeout_capped: capped,
+  };
 }
 /**
  * The run statuses Forgejo will not revise, its `DoneStatuses` in `models/actions/status.go`.

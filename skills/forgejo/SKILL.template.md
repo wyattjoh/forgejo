@@ -324,6 +324,16 @@ Host answered, so the `api.request` effect reports `unknown`: the write landed
 and only its answer was undeliverable. Never repeat the call to get the file;
 re-read the resource instead.
 
+`run view --log-failed` with `output` and several failed jobs writes one file per
+job, with the job ID before the extension (`ci.log` becomes `ci.4.log`); each is
+listed in `result.logs`. `RUN_ID` is the host-wide run ID, but a repo-local run
+index, such as the `/actions/runs/48` in a `pr checks` target URL, is accepted
+by `run view` and `run watch` only, and only when no run in the repository has
+that ID. A mutation (`run delete`, `run cancel`, `run rerun`, `run download`)
+takes the host-wide ID alone and reports `actions.not_found` for any other
+number, so it never acts on a run you did not name. An ID that is neither an ID
+nor an index also reports `actions.not_found`.
+
 **Logs and artifacts have no size ceiling; everything else does.** `run view`
 logs and `run download` artifacts are streamed straight to the destination, so
 they are bounded by the disk they land on rather than by this client, and the
@@ -412,10 +422,18 @@ printf '%s\n' '{"schema_version":1,"request_id":"run-watch-1","input":{"host":"h
   | forgejo run watch --input-output json
 ```
 
+In Request mode `timeout` is capped at 540 seconds, below the ten-minute
+command limit many harnesses enforce; a larger value is lowered, and the result
+reports the applied `timeout` and `timeout_capped`. When the cap or budget runs
+out the watch returns `complete: false` with the last observed state, and the
+caller may invoke it again. A poll still hanging at the deadline is abandoned.
+
 Watching never fails on a timeout. It returns `result.complete`,
-`result.watching`, and `result.attempts`, and `timeout` is its only bound: it
-polls at `interval` until the run settles or the budget elapses, whichever comes
-first, and never sleeps past the budget. `interval` has a one-second floor.
+`result.watching`, and `result.attempts`. `timeout` bounds it, applied after
+the Request-mode cap: it polls at `interval` until the run settles or the budget
+elapses, whichever comes first, and never sleeps past the budget. A final poll
+that starts at the deadline is given a short grace to answer before it is
+abandoned and its in-flight request cancelled. `interval` has a one-second floor.
 Check `result.complete` before reporting that a run finished; a run still
 `waiting`, `running`, `blocked`, or `unknown` has not.
 
@@ -427,7 +445,8 @@ wait. A failure still live when the budget runs out is reported, not disguised
 as an unfinished watch, which means a Host that keeps refusing can take up to
 the whole `timeout` to surface its error. A failure on the **first** poll is
 reported immediately without waiting, since nothing has been established to wait
-on and a rejected token or an absent target never becomes transient.
+on and a rejected token or an absent target never becomes transient. A first poll
+that hangs past the whole budget fails with `watch.poll_expired`.
 
 ### Gate a merge on `pr checks`
 
@@ -633,6 +652,7 @@ Where no step is offered, the code itself is the recovery:
 | `workflow.not_found`                                                                                        | Local only, from `workflow view`: the file is absent from the working directory's `.forgejo/workflows/` and `.github/workflows/`. A workflow the Host does not have reports `actions.not_found`                                    |
 | `auth.required`, `auth.rejected`, `auth.forbidden`                                                          | Log in again with `auth login`, or use a token carrying the needed scope                                                                                                                                                           |
 | `pull_request.branch_delete_failed`                                                                         | The pull request is merged and its head branch is not deleted. Never re-merge; delete the branch yourself or leave it                                                                                                              |
+| `watch.poll_expired`                                                                                        | The first poll of a watch never answered within `timeout`, so nothing was observed. The Host is unresponsive; retry later or with a larger `timeout`                                                                               |
 | `host.contract_incompatible`, `host.version`                                                                | The Host does not satisfy the pinned Forgejo contract. Stop                                                                                                                                                                        |
 | `capability.unsupported`                                                                                    | Do not retry the mutation. Upgrade the Host or use a supported command                                                                                                                                                             |
 | `approval.required`                                                                                         | Review the planned effects, then re-send with the returned grant                                                                                                                                                                   |
