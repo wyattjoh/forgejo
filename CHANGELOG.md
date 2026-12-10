@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.5.0](https://github.com/wyattjoh/forgejo/compare/v0.4.0...v0.5.0) (2026-12-10)
+
+
+### ⚠ BREAKING CHANGES
+
+* **mcp:** CLERK_OAUTH_CLIENT_ID and CLERK_OAUTH_CLIENT_SECRET are replaced by FORGEJO_EXCHANGE_CLIENT_ID, FORGEJO_EXCHANGE_CLIENT_SECRET and FORGEJO_EXCHANGE_SOURCE. Forgejo needs the token-exchange patch, a Clerk OIDC auth source, a confidential caller app and a jwt-format exchange policy.
+* **mcp:** FORGEJO_OAUTH_CLIENT_*, MCP_ENCRYPTION_KEY and MCP_DATABASE_PATH are replaced by CLERK_FRONTEND_API, CLERK_PUBLISHABLE_KEY, CLERK_OAUTH_CLIENT_ID, CLERK_OAUTH_CLIENT_SECRET and MCP_APPROVAL_KEY. ForgejoOAuth and OAuthStore are removed.
+
+### Features
+
+* **mcp:** add repository file exploration tools ([1619e47](https://github.com/wyattjoh/forgejo/commit/1619e474f5f7764a8b3a0fbda3056afa3788f04a))
+* **mcp:** authenticate as a Clerk resource server with token exchange ([142f0dd](https://github.com/wyattjoh/forgejo/commit/142f0ddc58b48059f9ac426ec5eabc7f8457d435))
+* **mcp:** end watch_pr on superseded, no_checks and timeout, and prune expired tasks ([d9626c6](https://github.com/wyattjoh/forgejo/commit/d9626c69629d5db8f570338d5e89a580fa72309c))
+* **mcp:** exchange Clerk tokens at Forgejo's token-exchange grant ([f8f1b01](https://github.com/wyattjoh/forgejo/commit/f8f1b0177c52eb15e25073579b857463f0a20ed2))
+* **mcp:** honour failFast and requiredOnly in watch_pr ([076534e](https://github.com/wyattjoh/forgejo/commit/076534ee78843441821756b135c8cadae404ace4))
+* **mcp:** serve MCP protocol 2026-07-28 on TypeScript SDK v2 ([3d76bb6](https://github.com/wyattjoh/forgejo/commit/3d76bb66dc9f2c95e33faeaadcbf42adb63ce7a5))
+* **mcp:** watch pull request CI as an MCP task with watch_pr ([8051efa](https://github.com/wyattjoh/forgejo/commit/8051efa1f1dd167611c1c4293c3297f5f2df07c0))
+
+
+### Bug Fixes
+
+* **cli:** keep failed job logs, accept run index, bound agent watches ([#23](https://github.com/wyattjoh/forgejo/issues/23)) ([1e39450](https://github.com/wyattjoh/forgejo/commit/1e39450368a9a01c14da0900dd13e4ef1ed53ac8))
+* **mcp:** address watch_pr review findings ([0274b9d](https://github.com/wyattjoh/forgejo/commit/0274b9de57057e8afe0b5723b156aed040b9a4f7))
+* **mcp:** answer a Clerk JWKS outage with a retryable 503 ([2dd4fb9](https://github.com/wyattjoh/forgejo/commit/2dd4fb907bc7bb8d3086e64112a6e24e57fd021d))
+* **mcp:** answer Forgejo exchange outages with a retryable 503 ([1688734](https://github.com/wyattjoh/forgejo/commit/168873442d21b90a6950edd443c5dde253cdf841))
+* **mcp:** classify Forgejo exchange failures by error_reason ([c6b9db4](https://github.com/wyattjoh/forgejo/commit/c6b9db471ba2de848fb3e0fe69c790151270d5ae))
+* **mcp:** echo caller requiredOnly, stop paging on short page, rewrap README ([b030f4f](https://github.com/wyattjoh/forgejo/commit/b030f4f82627ac29ca426d8914986e6732876035))
+* **mcp:** follow RFC 6750 for malformed headers and step-up scope lists ([3d156ef](https://github.com/wyattjoh/forgejo/commit/3d156ef3a544ebbd620974362ee8d503dde85a1a))
+* **mcp:** form-encode Forgejo exchange Basic credentials ([8823a77](https://github.com/wyattjoh/forgejo/commit/8823a7719898c7db579ef9130d2d9fba270cac0f))
+* **mcp:** match Forgejo clock skew with no exp leeway on Clerk tokens ([bd19fe3](https://github.com/wyattjoh/forgejo/commit/bd19fe3c0fc6005050bd07ed2522140f2a70867c))
+* **mcp:** page statuses by the first page's size when the server caps pages ([f1e71c7](https://github.com/wyattjoh/forgejo/commit/f1e71c78d0009adb3ef0391381a9e9cfc0acda06))
+* **mcp:** reconcile Clerk auth with durable CI watches ([97d1c2f](https://github.com/wyattjoh/forgejo/commit/97d1c2ff2b7b658df4f53eafe8933137d25e0643))
+
 ## [0.4.0](https://github.com/wyattjoh/forgejo/compare/v0.3.0...v0.4.0) (2026-11-19)
 
 
