@@ -859,34 +859,66 @@ export async function deliverStream(
  */
 export async function watchUntilSettled<T>(
   capabilities: CapabilitySet,
-  options: { watch: boolean; interval: number; timeout: number },
+  options: { watch: boolean; interval: number; timeout: number; mode?: string | undefined },
   poll: (attempt: number) => Promise<T>,
   settled: (value: T) => boolean,
-): Promise<{ value: T; attempts: number }> {
+): Promise<{ value: T; attempts: number; timeout: number; capped: boolean }> {
   const sleep =
     capabilities.sleep ??
     ((milliseconds: number) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds)));
   const started = capabilities.clock.now().getTime();
-  const timeout = options.timeout * 1000;
+  const capped = options.mode === "request" && options.timeout > AGENT_WATCH_CEILING_SECONDS;
+  const seconds = capped ? AGENT_WATCH_CEILING_SECONDS : options.timeout;
+  const timeout = seconds * 1000;
   const interval = Math.max(options.interval, 1) * 1000;
   let attempts = 0;
+  let last: { value: T } | undefined;
   while (true) {
     attempts += 1;
     let outcome: { value: T } | { error: unknown };
     try {
-      outcome = { value: await poll(attempts) };
+      outcome = {
+        value: await boundedPoll(
+          poll(attempts),
+          options.watch ? timeout - (capabilities.clock.now().getTime() - started) : undefined,
+        ),
+      };
     } catch (error) {
       outcome = { error };
     }
     if ("error" in outcome && attempts === 1) throw outcome.error;
+    if ("value" in outcome) last = outcome;
     const done = "value" in outcome && settled(outcome.value);
     const elapsed = capabilities.clock.now().getTime() - started;
+    // A poll still hanging when the budget ran out reports the last state observed instead of
+    // failing, so a stuck Host request cannot hold the watch past its bound.
+    if ("error" in outcome && last && outcome.error === pollExpired)
+      return { value: last.value, attempts, timeout: seconds, capped };
     if (options.watch && !done && elapsed < timeout) {
       await sleep(Math.min(interval, timeout - elapsed));
       continue;
     }
     if ("error" in outcome) throw outcome.error;
-    return { value: outcome.value, attempts };
+    return { value: outcome.value, attempts, timeout: seconds, capped };
+  }
+}
+/**
+ * The longest a watch may run in Request mode, in seconds. Agents call Forgejo from harnesses that
+ * kill a command around ten minutes, so a longer budget would be lost with its last observed state;
+ * a watch capped here returns `complete: false` and the caller re-invokes it.
+ */
+export const AGENT_WATCH_CEILING_SECONDS = 540;
+const pollExpired = new Error("watch.poll_expired");
+async function boundedPoll<T>(work: Promise<T>, remaining: number | undefined): Promise<T> {
+  if (remaining === undefined) return work;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expiry = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(pollExpired), Math.max(remaining, 0));
+  });
+  try {
+    return await Promise.race([work, expiry]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 

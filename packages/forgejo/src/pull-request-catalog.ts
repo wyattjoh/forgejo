@@ -654,12 +654,13 @@ async function checks(
   resolved: Resolved,
   capabilities: CapabilitySet,
 ): Promise<Record<string, unknown>> {
-  const { value, attempts } = await watchUntilSettled(
+  const { value, attempts, timeout, capped } = await watchUntilSettled(
     capabilities,
     {
       watch: input.watch === true,
       interval: number(input.interval),
       timeout: number(input.timeout),
+      mode: stringOrUndefined(input.__mode),
     },
     async () => {
       const item = await pull(input, resolved);
@@ -694,6 +695,9 @@ async function checks(
     passing: settled && value.combined.state === "success",
     total_count: value.combined.total_count,
     attempts,
+    // The budget actually applied: Request mode caps it below a harness's command timeout.
+    timeout,
+    timeout_capped: capped,
   };
 }
 /**

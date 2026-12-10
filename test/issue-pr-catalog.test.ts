@@ -820,6 +820,72 @@ function clockWithSleep(): {
     slept,
   };
 }
+test("a Request-mode checks watch is capped below a harness command timeout", async () => {
+  const timing = clockWithSleep();
+  const outcome = await execute(
+    {
+      command: "pr checks",
+      input: { host, repo: "octo/demo", index: 7, watch: true, interval: 10, timeout: 3600 },
+      requestId: "checks-capped",
+      approval: undefined,
+      dryRun: false,
+      mode: "request",
+    },
+    createPullRequestCatalog(),
+    {
+      ...capabilitiesFor(
+        issueGateway(),
+        pullGateway({
+          statuses: async () => ({
+            state: "pending",
+            total_count: 1,
+            statuses: [status("pending", "build")],
+          }),
+        }),
+      ),
+      clock: timing.clock,
+      sleep: timing.sleep,
+    },
+  );
+  expect(outcome.result).toMatchObject({
+    watching: true,
+    complete: false,
+    state: "pending",
+    timeout: 540,
+    timeout_capped: true,
+  });
+  expect(timing.slept.reduce((total, item) => total + item, 0)).toBe(540000);
+});
+test("a checks poll hanging at the deadline returns the last observed state", async () => {
+  let polls = 0;
+  const outcome = await execute(
+    {
+      command: "pr checks",
+      input: { host, repo: "octo/demo", index: 7, watch: true, interval: 1, timeout: 2 },
+      requestId: "checks-hang",
+      approval: undefined,
+      dryRun: false,
+      mode: "request",
+    },
+    createPullRequestCatalog(),
+    {
+      ...capabilitiesFor(
+        issueGateway(),
+        pullGateway({
+          statuses: async () => {
+            polls += 1;
+            if (polls > 1) return new Promise<never>(() => {});
+            return { state: "pending", total_count: 1, statuses: [status("pending", "build")] };
+          },
+        }),
+      ),
+      // The fake clock stays inside the budget, so the real timer is what ends the hung poll.
+      clock: { now: () => new Date(Date.parse("2025-01-01T00:00:00Z") + (polls > 1 ? 1500 : 0)) },
+      sleep: async () => {},
+    },
+  );
+  expect(outcome.result).toMatchObject({ watching: true, complete: false, state: "pending" });
+});
 test("single-effect issue and pull-request mutations report a populated ledger", async () => {
   const capabilities = capabilitiesFor(issueGateway(), pullGateway());
   const cases = [

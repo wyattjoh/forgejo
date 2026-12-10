@@ -96,7 +96,12 @@ const fieldOptions: Record<string, OptionDefinition[]> = {
   method: [["--method <method>", "HTTP method"]],
   milestone: [["--milestone <name>", "Milestone name"]],
   name: [["--name <name>", "Repository name"]],
-  output: [["--output <path>", "Write output to a file"]],
+  output: [
+    [
+      "--output <path>",
+      "Write output to a file; --log-failed with several failed jobs writes one file per job, with the job ID before the extension",
+    ],
+  ],
   owner: [["--owner <owner>", "Repository owner"]],
   interval: [["--interval <duration>", "Polling interval, such as 5s or 1m"]],
   page: [["--page <number>", "Page number"]],

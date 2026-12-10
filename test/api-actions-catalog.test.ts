@@ -1470,6 +1470,61 @@ test("run view --log-failed returns the failing job's own log", async () => {
   expect(recorder.written).toEqual(["log for job 4"]);
 });
 
+test("run view --log-failed keeps every failed job's log under its own file", async () => {
+  const requested: number[] = [];
+  const written: string[] = [];
+  const destinations: Array<string | undefined> = [];
+  const gateway = actions({
+    jobs: async () => [
+      { id: 3, name: "build", status: "success", attempt: 1 },
+      { id: 4, name: "test", status: "failure", attempt: 1 },
+      { id: 5, name: "lint", status: "failure", attempt: 1 },
+    ],
+    jobLogs: async (_host, _token, _owner, _repo, job) => {
+      requested.push(job);
+      return bodyStream(new TextEncoder().encode(`log for job ${job}`));
+    },
+  });
+  const caps = {
+    ...capabilities(raw(), gateway),
+    output: {
+      write: async (_bytes: Uint8Array, destination: string | undefined) => destination ?? "",
+      stream: async (body: ReadableStream<Uint8Array>, destination: string | undefined) => {
+        written.push(new TextDecoder().decode(await collect(body)));
+        destinations.push(destination);
+        return destination ?? "";
+      },
+    },
+  };
+  const outcome = await viewRun({ log_failed: true, output: "out/ci.log" }, caps);
+  expect(requested.sort()).toEqual([4, 5]);
+  expect(destinations.sort()).toEqual(["out/ci.4.log", "out/ci.5.log"]);
+  expect(outcome.result).toMatchObject({
+    logs: [{ log: { path: "out/ci.4.log" } }, { log: { path: "out/ci.5.log" } }],
+  });
+  const lone = await viewRun(
+    { log_failed: true, output: "out/ci.log" },
+    capturing(jobLogRecorder().gateway, []),
+  );
+  expect(lone.result).toMatchObject({ logs: [{ log: { path: "out/ci.log" } }] });
+});
+
+test("run view accepts a repo-local run index when no run has that id", async () => {
+  const lookups: unknown[] = [];
+  const gateway = actions({
+    get: async () => {
+      throw new Error("actions.not_found");
+    },
+    list: async (_host, _token, _owner, _repo, filter) => {
+      lookups.push(filter.run_number);
+      return [{ ...run, id: 8839, index_in_repo: 48 }];
+    },
+  });
+  const outcome = await viewRun({ run: { kind: "id", value: 48 } }, capabilities(raw(), gateway));
+  expect(lookups).toEqual([48]);
+  expect(outcome.result).toMatchObject({ id: 8839 });
+});
+
 test("run view --job with --log returns only the selected job's log", async () => {
   const recorder = jobLogRecorder();
   const selected = await viewRun(

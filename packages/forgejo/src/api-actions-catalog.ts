@@ -401,13 +401,30 @@ function runView(): CommandDefinition {
               item.id,
             ),
             "text/plain",
-            string(value.output),
+            jobLogDestination(string(value.output), item.id, logJobs.length),
           ),
         })),
       );
       return { run: selected, logs };
     },
   );
+}
+/**
+ * Picks where one job's log lands. A lone log goes exactly where `--output` points; several would
+ * overwrite one another there, so each takes its job ID before the file extension instead
+ * (`ci.log` becomes `ci.4.log`, `ci` becomes `ci.4`).
+ */
+function jobLogDestination(
+  output: string | undefined,
+  job: number,
+  count: number,
+): string | undefined {
+  if (output === undefined || count < 2) return output;
+  const name = output.slice(output.lastIndexOf("/") + 1);
+  const dot = name.lastIndexOf(".");
+  if (dot <= 0) return `${output}.${job}`;
+  const cut = output.length - name.length + dot;
+  return `${output.slice(0, cut)}.${job}${output.slice(cut)}`;
 }
 function runCancel(): CommandDefinition {
   return runMutation(
@@ -729,14 +746,27 @@ async function rawContext(
 }
 async function resolveRun(value: Input, resolved: Resolved): Promise<ActionRun> {
   const selector = value.run as { kind: "id" | "number"; value: number };
-  if (selector.kind === "id")
-    return resolved.actions.get(
-      resolved.host,
-      resolved.token,
-      owner(resolved),
-      repo(resolved),
-      selector.value,
-    );
+  if (selector.kind === "id") {
+    try {
+      return await resolved.actions.get(
+        resolved.host,
+        resolved.token,
+        owner(resolved),
+        repo(resolved),
+        selector.value,
+      );
+    } catch (error) {
+      // `pr checks` links runs by their repo-local index, which is not a host-wide run ID. When no
+      // run has this ID in the repository, read it as the index before reporting it absent.
+      const code = error instanceof Error && isErrorCode(error.message) ? error.message : undefined;
+      if (code !== "actions.not_found") throw error;
+      return resolveByNumber(selector.value, resolved);
+    }
+  }
+  return resolveByNumber(selector.value, resolved);
+}
+async function resolveByNumber(number: number, resolved: Resolved): Promise<ActionRun> {
+  const selector = { value: number };
   const candidates = await resolved.actions.list(
     resolved.host,
     resolved.token,
@@ -821,9 +851,19 @@ async function watch(
   // The caller already holds a freshly read run, so the first attempt reuses it instead of
   // spending a request re-reading what it just read. Every later attempt reads by stable ID, so
   // a run selected by number is not searched for again.
-  const { value: run, attempts } = await watchUntilSettled(
+  const {
+    value: run,
+    attempts,
+    timeout,
+    capped,
+  } = await watchUntilSettled(
     capabilities,
-    { watch: true, interval: number(value.interval), timeout: number(value.timeout) },
+    {
+      watch: true,
+      interval: number(value.interval),
+      timeout: number(value.timeout),
+      mode: string(value.__mode),
+    },
     async (attempt) =>
       attempt === 1
         ? initial
@@ -836,7 +876,14 @@ async function watch(
           ),
     complete,
   );
-  return { run, watching: true, complete: complete(run), attempts };
+  return {
+    run,
+    watching: true,
+    complete: complete(run),
+    attempts,
+    timeout,
+    timeout_capped: capped,
+  };
 }
 /**
  * The run statuses Forgejo will not revise, its `DoneStatuses` in `models/actions/status.go`.

@@ -327,6 +327,12 @@ Host answered, so the `api.request` effect reports `unknown`: the write landed
 and only its answer was undeliverable. Never repeat the call to get the file;
 re-read the resource instead.
 
+`run view --log-failed` with `output` and several failed jobs writes one file per
+job, with the job ID before the extension (`ci.log` becomes `ci.4.log`); each is
+listed in `result.logs`. `RUN_ID` is the host-wide run ID, but a repo-local run
+index, such as the `/actions/runs/48` in a `pr checks` target URL, is accepted
+too when no run in the repository has that ID.
+
 **Logs and artifacts have no size ceiling; everything else does.** `run view`
 logs and `run download` artifacts are streamed straight to the destination, so
 they are bounded by the disk they land on rather than by this client, and the
@@ -414,6 +420,12 @@ a remote repository.
 printf '%s\n' '{"schema_version":1,"request_id":"run-watch-1","input":{"host":"https://forgejo.example","repo":"wyattjoh/project","run":{"kind":"id","value":1481},"interval":10,"timeout":900}}' \
   | forgejo run watch --input-output json
 ```
+
+In Request mode `timeout` is capped at 540 seconds, below the ten-minute
+command limit many harnesses enforce; a larger value is lowered, and the result
+reports the applied `timeout` and `timeout_capped`. When the cap or budget runs
+out the watch returns `complete: false` with the last observed state, and the
+caller may invoke it again. A poll still hanging at the deadline is abandoned.
 
 Watching never fails on a timeout. It returns `result.complete`,
 `result.watching`, and `result.attempts`, and `timeout` is its only bound: it
