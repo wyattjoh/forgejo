@@ -90,7 +90,7 @@ const fieldOptions: Record<string, OptionDefinition[]> = {
   limit: [["--limit <number>", "Maximum results per page"]],
   log: [["--log", "Include job logs"]],
   log_failed: [["--log-failed", "Include failed job logs"]],
-  match_head: [["--match-head <branch>", "Match pull requests by head branch"]],
+  match_head: [["--match-head <sha>", "Require the pull request head commit to match this SHA"]],
   mention: [["--mention <login>", "Mentioned login"]],
   merge: [["--merge", "Merge with a merge commit"]],
   method: [["--method <method>", "HTTP method"]],

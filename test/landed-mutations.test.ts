@@ -270,6 +270,31 @@ test("a merge the Host refused outright reports both effects as failed, not merg
   ]);
 });
 
+test("a merge refusal includes a safe, useful Forgejo error detail", async () => {
+  const outcome = await approved(
+    "pr merge",
+    { index: 7, merge: true },
+    createPullRequestCatalog(),
+    pullCapabilities(async (_input, init) =>
+      init?.method === "POST"
+        ? Response.json(
+            { message: "merge blocked; token synthetic-token must not escape" },
+            { status: 409 },
+          )
+        : pullResponse(false),
+    ),
+  );
+  expect(outcome.error).toMatchObject({
+    code: "pull_request.request_failed",
+    message: "Forgejo returned HTTP 409: merge blocked; token [redacted] must not escape",
+    details: {
+      status: 409,
+      server_message: "merge blocked; [REDACTED] must not escape",
+    },
+  });
+  expect(states(outcome)).toEqual([["pull_request.merge", "failed"]]);
+});
+
 test("a merge whose outcome the Host will not confirm stays unresolved rather than planned", async () => {
   const outcome = await approved(
     "pr merge",

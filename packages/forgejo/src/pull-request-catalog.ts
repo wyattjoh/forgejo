@@ -889,7 +889,16 @@ function reviewers(value: Input): string[] {
   return strings(value.reviewer);
 }
 function partial(error: unknown, message: string): CommandError {
-  return { code: errorCode(error), message, details: {} };
+  const code = errorCode(error);
+  const cause = error as { message?: unknown; details?: unknown } | null | undefined;
+  return {
+    code,
+    message: typeof cause?.message === "string" && cause.message !== code ? cause.message : message,
+    details:
+      cause?.details && typeof cause.details === "object"
+        ? (cause.details as Record<string, unknown>)
+        : {},
+  };
 }
 /**
  * Reads the code a failure reports, whichever of the two shapes it arrived in.

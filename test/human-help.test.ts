@@ -63,6 +63,14 @@ test("a leaf advertises only the flags its own schema accepts", () => {
   expect(flagsOf("repo create")).toContain("--private");
 });
 
+test("pull-request merge help identifies match-head as a commit SHA", () => {
+  const options = humanSurface(catalog.find((item) => item.name === "pr merge")!).options;
+  expect(options).toContainEqual([
+    "--match-head <sha>",
+    "Require the pull request head commit to match this SHA",
+  ]);
+});
+
 test("help and version report success and write nothing to standard error", async () => {
   for (const argv of [["--help"], ["--version"], ["repo", "--help"], ["repo", "view", "--help"]]) {
     let out = "";
