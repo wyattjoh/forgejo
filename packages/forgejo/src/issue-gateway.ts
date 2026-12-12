@@ -356,6 +356,28 @@ export async function resolveMilestone(
     throw typed("issue.milestone_not_found", "Requested milestone was not found", { milestone });
   return id;
 }
+function errorResponseMessage(body: Uint8Array, token: string): string | undefined {
+  let value: unknown;
+  try {
+    value = JSON.parse(new TextDecoder().decode(body));
+  } catch {
+    return undefined;
+  }
+  const source = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
+  const candidate = [source.message, source.error].find(
+    (item): item is string => typeof item === "string" && item.trim().length > 0,
+  );
+  if (!candidate) return undefined;
+  const sanitized = candidate
+    .replaceAll(token, "[redacted]")
+    .replace(/(authorization\s*[:=]\s*(?:bearer|token)\s+)\S+/gi, "$1[redacted]")
+    // eslint-disable-next-line no-control-regex -- Strip control characters from untrusted server text.
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 500);
+  return sanitized || undefined;
+}
 function json(method: string, body: string): RequestInit {
   return { method, body, headers: { "Content-Type": "application/json" } };
 }
@@ -387,7 +409,16 @@ async function send(
       throw markTransmitted(new Error("auth.required"), init);
     if (response.response.status === 404)
       throw markTransmitted(new Error(`${domain}.not_found`), init);
-    throw markTransmitted(new Error(`${domain}.request_failed`), init);
+    const { status, body } = response.response;
+    const message = errorResponseMessage(body, token);
+    const error = Object.assign(new Error(`${domain}.request_failed`), {
+      code: `${domain}.request_failed`,
+      message: message
+        ? `Forgejo returned HTTP ${status}: ${message}`
+        : `Forgejo returned HTTP ${status}`,
+      details: { status, ...(message ? { server_message: message } : {}) },
+    });
+    throw markTransmitted(error, init);
   }
   return response.response;
 }
