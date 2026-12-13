@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.1](https://github.com/wyattjoh/forgejo/compare/v0.5.0...v0.5.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* **skill:** document positional PR and issue indexes ([#25](https://github.com/wyattjoh/forgejo/issues/25)) ([3385c29](https://github.com/wyattjoh/forgejo/commit/3385c29a3675e1e67709797003842fce442a8627))
+
 ## [0.5.0](https://github.com/wyattjoh/forgejo/compare/v0.4.0...v0.5.0) (2026-12-12)
 
 
