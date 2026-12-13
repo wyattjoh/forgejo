@@ -44,7 +44,7 @@ missing values, Actions run URLs, and `--help`; use help without `--agent`.
 Outcomes have `request_id:null`; Agent mode invents neither correlation nor an
 idempotency key.
 
-Two positional families are easy to mistake for flags:
+Several leaves take a positional argument that is easy to mistake for a flag:
 
 ```sh
 forgejo api ENDPOINT --agent --host HOST
@@ -54,9 +54,19 @@ forgejo run delete RUN_ID --agent --host HOST --repo OWNER/REPO
 forgejo run download RUN_ID --agent --host HOST --repo OWNER/REPO --artifact NAME --dir DIR
 forgejo run watch RUN_ID --agent --host HOST --repo OWNER/REPO
 forgejo run rerun RUN_ID --agent --host HOST --repo OWNER/REPO
+forgejo pr view INDEX --agent --host HOST --repo OWNER/REPO
+forgejo pr checks INDEX --agent --host HOST --repo OWNER/REPO
+forgejo pr diff INDEX --agent --host HOST --repo OWNER/REPO
+forgejo pr merge INDEX --agent --host HOST --repo OWNER/REPO --rebase
+forgejo issue view INDEX --agent --host HOST --repo OWNER/REPO
+forgejo issue comment INDEX --agent --host HOST --repo OWNER/REPO --body TEXT
 ```
 
-There is no `--endpoint` or `--run` flag. In Agent mode, a numeric `RUN_ID` is
+Every `pr` and `issue` leaf that acts on one pull request or issue takes its
+`INDEX` positionally: `pr view`, `edit`, `comment`, `diff`, `checkout`,
+`checks`, `review` and `merge`, and `issue view`, `edit`, `close`, `reopen`,
+`comment`, `delete`, `pin` and `unpin`. There is no `--index`, `--endpoint` or
+`--run` flag; `--index 90` fails with `argv.invalid`. In Agent mode, a numeric `RUN_ID` is
 the stable Host-wide run ID. Selecting by repository run number is available
 only through Request mode's structured `run` selector.
 
