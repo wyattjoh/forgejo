@@ -1,5 +1,5 @@
 {
-  "lockHash": "afa54a3becbb5f63daad7d681e198edf406921915a483734e964e9da722b7d12",
+  "lockHash": "53046309fdda7e0f60ed69d08a33340dcf00829b8c12ab70480df4e7d3d057cf",
   "workspaces": [
     {
       "path": "packages/forgejo",
@@ -27,13 +27,18 @@
     },
     {
       "location": "@modelcontextprotocol/core",
-      "url": "https://registry.npmjs.org/@modelcontextprotocol/core/-/core-2.4.0.tgz",
-      "hash": "sha512-z8QBKqdfXLPzkLQuG4xp8hrVEMm1PZ1IgxMN2sMbJiFiAKOWXnAzogXn2W4aqIBlP1ea6U5yiqVquvUNM1Cj6Q=="
+      "url": "https://registry.npmjs.org/@modelcontextprotocol/core/-/core-2.6.0.tgz",
+      "hash": "sha512-FQ6rdYfD52Nn+wQCUYi+QpHNvFfiBobEcWyUYsWCo4gbmwHoaDwaTTjRQccRW7d4MtfQgdG1JlNlkGh5OzR5bA=="
     },
     {
       "location": "@modelcontextprotocol/server",
-      "url": "https://registry.npmjs.org/@modelcontextprotocol/server/-/server-2.4.0.tgz",
-      "hash": "sha512-rgR9yxSaAJ+bcsi/XroT/S2AfPiIWloXAnrdfYSCms9ivVju0ishu/wW0J21Ho6+ZOR1r7RyeRbjiRuF87ix5Q=="
+      "url": "https://registry.npmjs.org/@modelcontextprotocol/server/-/server-2.6.0.tgz",
+      "hash": "sha512-pNAHpwuJ7EhB70XxG3EQOiRSe7/LMA70OaHzK38xnoUaSl/tVxTlqE2OR3fHDcwJsPyS6wNqLMlT4pvWiG7iFg=="
+    },
+    {
+      "location": "@opentelemetry/api",
+      "url": "https://registry.npmjs.org/@opentelemetry/api/-/api-1.9.1.tgz",
+      "hash": "sha512-gLyJlPHPZYdAk1JENA9LeHejZe1Ti77/pTeFm/nMXmQH/HFZlcS/O2XJB+L8fkbrNSqhdtlvjBVjxwUYanNH5Q=="
     },
     {
       "location": "commander",
@@ -57,8 +62,8 @@
     },
     {
       "location": "jose",
-      "url": "https://registry.npmjs.org/jose/-/jose-6.2.19.tgz",
-      "hash": "sha512-NnThKzdK4dJTUQOBoMB0bF3Xmw4EtbFTo4xzeLaoBwcuOdBVDQcKB3/86DUTWjVMXkZOdaqZVo2OU6DllhS+9Q=="
+      "url": "https://registry.npmjs.org/jose/-/jose-6.3.1.tgz",
+      "hash": "sha512-mk93iX+xGxYGLrE4ClUZQ7ejfBIr6BO8ZZJ0/sFHlMAA1lJJRkVTN1eOOf+OWHvX6d0yEAixxyPOE7P6oZhOEg=="
     },
     {
       "location": "sisteransi",
