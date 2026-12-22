@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/wyattjoh/forgejo/compare/v0.6.0...v0.7.0) (2026-12-22)
+
+
+### Features
+
+* **mcp:** offer Forgejo webhooks as MCP events ([#29](https://github.com/wyattjoh/forgejo/issues/29)) ([5189c58](https://github.com/wyattjoh/forgejo/commit/5189c58a95612086031d0c0c19c9f197f304590b))
+
 ## [0.6.0](https://github.com/wyattjoh/forgejo/compare/v0.5.1...v0.6.0) (2026-12-22)
 
 
