@@ -1,6 +1,6 @@
 {
   "name": "@wyattjoh/forgejo",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "Unofficial Forgejo client library and shared command runtime with explicit credentials.",
   "keywords": [
     "codeberg",

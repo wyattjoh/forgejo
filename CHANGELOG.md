@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/wyattjoh/forgejo/compare/v0.5.1...v0.6.0) (2026-12-22)
+
+
+### Features
+
+* **cli:** allow config to waive mutation approval ([#27](https://github.com/wyattjoh/forgejo/issues/27)) ([06249ba](https://github.com/wyattjoh/forgejo/commit/06249ba1f6926b35c8b5db5090514ea183fab967))
+
 ## [0.5.1](https://github.com/wyattjoh/forgejo/compare/v0.5.0...v0.5.1) (2026-12-13)
 
 
