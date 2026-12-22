@@ -47,13 +47,15 @@ export type RuntimeAdapters = {
  */
 export function composeCapabilities(adapters: RuntimeAdapters): CapabilitySet {
   const configRoot = forgejoConfigRoot(adapters.environment, adapters.home);
+  const configStore = createHostConfigStore(configRoot);
   const cacheRoot = forgejoCacheRoot(adapters.environment, adapters.home);
   return {
     clock: adapters.clock,
     sleep: (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
     cancelled: adapters.cancelled,
+    requireApproval: async () => (await configStore.load()).require_approval !== false,
     host: new HostSession(
-      createHostConfigStore(configRoot),
+      configStore,
       adapters.credentials,
       createHttpHostInspector(adapters.fetch),
       [...selectedOperations],

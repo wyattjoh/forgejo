@@ -69,6 +69,22 @@ test("strict configuration rejects duplicate normalized hosts and unknown fields
   );
 });
 
+test("the approval setting is strictly boolean and survives login and logout", async () => {
+  expect(parseHostConfig('{"schema_version":1,"require_approval":false,"hosts":[]}')).toEqual({
+    schema_version: 1,
+    require_approval: false,
+    hosts: [],
+  });
+  expect(() =>
+    parseHostConfig('{"schema_version":1,"require_approval":"false","hosts":[]}'),
+  ).toThrow("config.invalid");
+  const target = session({ ...emptyHostConfig(), require_approval: false });
+  await target.session.login(account, "synthetic-secret", true);
+  expect(target.config().require_approval).toBe(false);
+  await target.session.logout(account, true);
+  expect(target.config().require_approval).toBe(false);
+});
+
 test("login persists a validated profile without ever returning the token", async () => {
   const target = session();
   const login = await target.session.login(`${account}/`, "synthetic-secret", true);

@@ -118,6 +118,10 @@ export type CapabilitySet = {
    */
   sleep?: ((milliseconds: number) => Promise<void>) | undefined;
   cancelled: () => boolean;
+  /**
+   * Reads whether Agent and Request mode mutations need an Approval grant. Absent means they do.
+   */
+  requireApproval?: (() => Promise<boolean>) | undefined;
 };
 /** Normalized catalog invocation. */
 export type Invocation = {
@@ -618,7 +622,16 @@ export async function execute(
       }
     }
     const expected = `${digest(plan)}:${Math.floor(capabilities.clock.now().getTime() / 600000)}`;
-    if (invocation.approval !== expected)
+    let approved = invocation.approval === expected;
+    // Human mode keeps its confirmation prompt whatever the configuration says.
+    if (!approved && invocation.mode === "request" && capabilities.requireApproval) {
+      try {
+        approved = !(await capabilities.requireApproval());
+      } catch (error) {
+        return failureFromError(invocation.command, invocation.requestId, error, planned);
+      }
+    }
+    if (!approved)
       return {
         ...failure(
           invocation.command,

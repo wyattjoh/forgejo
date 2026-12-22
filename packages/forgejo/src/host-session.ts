@@ -19,7 +19,11 @@ const profileSchema = z
   })
   .strict();
 const configSchema = z
-  .object({ schema_version: z.literal(1), hosts: z.array(profileSchema) })
+  .object({
+    schema_version: z.literal(1),
+    require_approval: z.boolean().optional(),
+    hosts: z.array(profileSchema),
+  })
   .strict();
 
 /** A validated Forgejo user retained as the active identity for a Host profile. */
@@ -32,7 +36,12 @@ export type HostProfile = {
   swagger_sha256: string | null;
 };
 /** The strict version-one nonsecret Host configuration document. */
-export type HostConfig = { schema_version: 1; hosts: HostProfile[] };
+export type HostConfig = {
+  schema_version: 1;
+  /** Whether Agent and Request mode mutations need an Approval grant. Absent means they do. */
+  require_approval?: boolean | undefined;
+  hosts: HostProfile[];
+};
 /** A deliberately narrow persistence boundary for Host profiles. */
 export type HostProfileStore = {
   load(): Promise<HostConfig>;
@@ -139,7 +148,7 @@ export function parseHostConfig(source: string): HostConfig {
   const urls = parsed.data.hosts.map((profile) => normalizeDeploymentUrl(profile.url));
   if (new Set(urls).size !== urls.length) throw new Error("config.duplicate_host");
   return {
-    schema_version: 1,
+    ...parsed.data,
     hosts: sortProfiles(
       parsed.data.hosts.map((profile, index) => ({ ...profile, url: urls[index]! })),
     ),
@@ -403,7 +412,7 @@ function sortProfiles(profiles: HostProfile[]): HostProfile[] {
 }
 function upsert(config: HostConfig, profile: HostProfile): HostConfig {
   return {
-    schema_version: 1,
+    ...config,
     hosts: sortProfiles([...config.hosts.filter((item) => item.url !== profile.url), profile]),
   };
 }

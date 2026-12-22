@@ -119,6 +119,38 @@ test("executor returns an approval plan before a mutation", async () => {
   ]);
 });
 
+test("configuration can waive approval for typed modes only", async () => {
+  const invoke = (
+    mode: "human" | "request",
+    requireApproval: () => Promise<boolean>,
+    dryRun = false,
+  ) =>
+    execute(
+      {
+        command: "smoke echo",
+        input: { value: "hello" },
+        requestId: null,
+        approval: undefined,
+        dryRun,
+        mode,
+      },
+      createSmokeCatalog(),
+      { ...capabilities, requireApproval },
+    );
+  const waived = await invoke("request", async () => false);
+  expect(waived.status).toBe("success");
+  expect(waived.result).toEqual({ echoed: "hello" });
+  expect((await invoke("request", async () => true)).error?.code).toBe("approval.required");
+  expect((await invoke("human", async () => false)).error?.code).toBe("approval.required");
+  expect((await invoke("request", async () => false, true)).effects[0]?.state).toBe("planned");
+  // An unreadable setting must refuse the mutation, never run it.
+  const unreadable = await invoke("request", async () => {
+    throw new Error("config.corrupt");
+  });
+  expect(unreadable.error?.code).toBe("config.corrupt");
+  expect(unreadable.result).toBeNull();
+});
+
 test("steps are bounded, and a failure with no known recovery keeps an empty list", async () => {
   const flooding: CommandDefinition = {
     name: "smoke echo",
