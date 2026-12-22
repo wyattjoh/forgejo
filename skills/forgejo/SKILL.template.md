@@ -209,12 +209,21 @@ Every leaf marked `yes` in the table is approval-gated. `api` is marked
 `conditional`: read-only for `GET`, approval-gated for every other method it
 accepts.
 
+`approval.required` is a step for you, not a request for human interaction: the
+grant is in the outcome, and you re-send with it yourself. Stop for the user only
+when the planned effects go beyond what they asked for.
+
+The user can waive this step with `"require_approval": false` in the CLI's
+`config.json`. A gated command then executes on the **first** call, so never send
+one just to see its plan; use `--dry-run` for that. Do not change this setting
+unless the user asks.
+
 In Agent mode, send the normal flags with no `--approve`, review the typed
 outcome, then repeat the same command values and append the `grant` from its
 `next_steps` approve action as `--approve <grant>`. The Request-envelope form
 uses the equivalent steps below.
 
-1. Send the Request with no `--approve`. An approval-gated command answers
+1. Send the Request with no `--approve`. Unless approval is waived, a gated command answers
    `status:"error"` with `error.code` of `approval.required`, the planned
    `effects`, `error.details.plan_digest`, and `error.details.approve`.
 2. `error.details.approve` is the complete argv pair, for example

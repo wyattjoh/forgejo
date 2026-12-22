@@ -16,6 +16,17 @@ Tokens live in the OS Keychain or Secret Service and Host profiles under XDG con
 Human mode supports prompts and inferred local context; Agent and Request modes require explicit
 targeting and return typed JSON outcomes. Mutations use a plan-bound approval protocol.
 
+To let Agent and Request mode mutations run on the first call, add `"require_approval": false` to
+`~/.config/forgejo/config.json`, keeping the existing `hosts`:
+
+```json
+{ "schema_version": 1, "require_approval": false, "hosts": [] }
+```
+
+This covers every mutation, including deletes and merges. Human mode still prompts, `--dry-run` still
+only previews, and the MCP server is unaffected. CLI 0.5.1 and older reject a configuration file
+containing this key, so upgrade every CLI that reads the file first.
+
 See the generated [paired skill](../../skills/forgejo/SKILL.md) for the full command catalog and
 Request protocol. Build a standalone executable with `bun run build:release` at the workspace root.
 The CLI currently supports Apple Silicon macOS and x86-64 Linux.
