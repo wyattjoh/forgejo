@@ -5,6 +5,7 @@ import { TaskDatabase } from "./store";
 import { readConfig } from "./config";
 import { ClerkAuth } from "./clerk-auth";
 import { createApp } from "./app";
+import { ForgejoEvents } from "./events";
 
 const config = readConfig();
 const directory = dirname(config.databasePath);
@@ -21,7 +22,14 @@ try {
 }
 const store = new TaskDatabase(config.databasePath, config.encryptionKey);
 await chmod(config.databasePath, 0o600);
-const handler = createApp(config, new ClerkAuth(config), store.tasks);
+const events = config.webhookSecret
+  ? new ForgejoEvents({
+      forgejoHost: config.forgejoHost,
+      webhookSecret: config.webhookSecret,
+      log: store.events,
+    })
+  : undefined;
+const handler = createApp(config, new ClerkAuth(config), store.tasks, undefined, events);
 const server = Bun.serve({
   hostname: config.listenHost,
   port: config.port,
@@ -36,7 +44,9 @@ const stop = async () => {
   if (stopping) return;
   stopping = true;
   clearInterval(cleanup);
-  await server.stop();
+  const stopped = server.stop();
+  events?.close();
+  await stopped;
   store.close();
 };
 process.on("SIGTERM", stop);

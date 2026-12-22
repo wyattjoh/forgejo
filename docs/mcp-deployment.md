@@ -59,7 +59,8 @@ Compose binds the server on loopback port 3000 and persists CI tasks in a named 
 Put an HTTPS reverse proxy in front of it. Forward the original public `Host` header; the server
 validates it against `MCP_PUBLIC_URL`. Do not cache metadata or MCP responses. Apply proxy request
 timeouts appropriate to the `run watch` and `pr checks` durations you use. MCP requests use JSON
-responses, so SSE buffering settings are not required. The server needs outbound HTTPS to the
+responses, except `events/stream` when [events](#forgejo-webhook-and-mcp-events) are on: the proxy
+must not buffer that SSE response, and its idle timeout must exceed the 30-second heartbeat. The server needs outbound HTTPS to the
 Clerk Frontend API and to Forgejo.
 
 Example Caddy configuration:
@@ -105,6 +106,29 @@ The local test suite exercises the protocol against a fake Clerk and a fake Forg
 that checks the exchange wire contract. Before wider
 use, connect your target MCP client, confirm the step-up to `forgejo:write` works, and verify the
 intended read/write policy.
+
+### Forgejo webhook and MCP events
+
+Events are off until `FORGEJO_WEBHOOK_SECRET` is set (at least 16 characters; generate one with
+`openssl rand -hex 32`). Then create a webhook of type Forgejo in Forgejo, on a repository, an
+organization or, as an administrator, the whole instance:
+
+- Target URL: `https://YOUR-MCP-HOST/webhooks/forgejo`
+- HTTP method `POST`, content type `application/json`
+- Secret: the value of `FORGEJO_WEBHOOK_SECRET`
+- Trigger on custom events: Success, Failure, Cancelled and Skipped under "Workflow run events", and
+  the pull request "Modification" event for `pull_request.closed`. Add Waiting, Blocked and Running
+  only if subscribers ask for those statuses. The older "action run" events are ignored.
+
+The workflow run events were checked against Forgejo 17.0.2. If the MCP host resolves to a private
+address, add it to Forgejo's `[webhook] ALLOWED_HOST_LIST`. The Test Delivery button sends a push
+event, which the server verifies and ignores with a 204; a 401 means the secrets differ.
+
+Forgejo does not retry a failed delivery, so events sent while this server is down are lost unless
+you redeliver them from the webhook's Recent Deliveries. Received events are encrypted in the task
+database for 24 hours. In Claude Code, events need v2.1.345 or later and
+`CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1`. See the
+[MCP package README](../packages/forgejo-mcp/README.md#events) for the event types.
 
 ## Native Nix packaging
 

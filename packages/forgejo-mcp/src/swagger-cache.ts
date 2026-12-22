@@ -1,4 +1,4 @@
-import type { FetchAdapter } from "@wyattjoh/forgejo";
+import { connectForgejo, type FetchAdapter } from "@wyattjoh/forgejo";
 
 /**
  * Serves a host's swagger document from memory for a while, so each tasks/get poll does not
@@ -26,3 +26,9 @@ export function cacheSwagger(
     return respond(text, type);
   };
 }
+
+/** One swagger cache for the process, since each HTTP request builds a new server. */
+const swaggerFetch = cacheSwagger(fetch);
+/** `connectForgejo` over the shared swagger cache. */
+export const connectCached: typeof connectForgejo = (options) =>
+  connectForgejo({ fetch: swaggerFetch, ...options });
