@@ -1,5 +1,5 @@
 {
-  "lockHash": "c2c0a32ef9c9e1fddba6d28c5a4ca1b00bf0442ba90c010db592f694836176fc",
+  "lockHash": "67a87e2df7b3414e7fe33125dad9d4795abe3cf0332c0d2db85f1d4fecd1f215",
   "workspaces": [
     {
       "path": "packages/forgejo",
@@ -27,13 +27,18 @@
     },
     {
       "location": "@modelcontextprotocol/core",
-      "url": "https://registry.npmjs.org/@modelcontextprotocol/core/-/core-2.4.0.tgz",
-      "hash": "sha512-z8QBKqdfXLPzkLQuG4xp8hrVEMm1PZ1IgxMN2sMbJiFiAKOWXnAzogXn2W4aqIBlP1ea6U5yiqVquvUNM1Cj6Q=="
+      "url": "https://registry.npmjs.org/@modelcontextprotocol/core/-/core-2.6.0.tgz",
+      "hash": "sha512-FQ6rdYfD52Nn+wQCUYi+QpHNvFfiBobEcWyUYsWCo4gbmwHoaDwaTTjRQccRW7d4MtfQgdG1JlNlkGh5OzR5bA=="
     },
     {
       "location": "@modelcontextprotocol/server",
-      "url": "https://registry.npmjs.org/@modelcontextprotocol/server/-/server-2.4.0.tgz",
-      "hash": "sha512-rgR9yxSaAJ+bcsi/XroT/S2AfPiIWloXAnrdfYSCms9ivVju0ishu/wW0J21Ho6+ZOR1r7RyeRbjiRuF87ix5Q=="
+      "url": "https://registry.npmjs.org/@modelcontextprotocol/server/-/server-2.6.0.tgz",
+      "hash": "sha512-pNAHpwuJ7EhB70XxG3EQOiRSe7/LMA70OaHzK38xnoUaSl/tVxTlqE2OR3fHDcwJsPyS6wNqLMlT4pvWiG7iFg=="
+    },
+    {
+      "location": "@opentelemetry/api",
+      "url": "https://registry.npmjs.org/@opentelemetry/api/-/api-1.9.1.tgz",
+      "hash": "sha512-gLyJlPHPZYdAk1JENA9LeHejZe1Ti77/pTeFm/nMXmQH/HFZlcS/O2XJB+L8fkbrNSqhdtlvjBVjxwUYanNH5Q=="
     },
     {
       "location": "commander",

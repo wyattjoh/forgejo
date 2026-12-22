@@ -7,8 +7,11 @@ import {
 } from "@modelcontextprotocol/server";
 import type { McpConfig } from "./config";
 import { AuthFailure, type AuthenticatedUser, type McpAuth } from "./auth";
+import type { EventsExtension } from "@modelcontextprotocol/server/ext/events";
+import type { ForgejoEvents } from "./events";
 import type { TaskStore } from "./tasks";
 import { createMcpServer, mutationToolNames } from "./tools";
+import { webhookBodyLimit, webhookPath } from "./webhook";
 
 /**
  * Whether a JSON-RPC body (single message or batch) calls one of the mutation tools.
@@ -30,11 +33,41 @@ function callsMutation(body: Uint8Array, mutations: Set<string>): boolean {
   });
 }
 
+/** Reads a request body, giving up with undefined once it passes `limit` bytes. */
+async function readBody(
+  request: Request,
+  limit: number,
+): Promise<Uint8Array<ArrayBuffer> | undefined> {
+  const reader = request.body?.getReader();
+  let size = 0;
+  const chunks: Uint8Array[] = [];
+  if (reader) {
+    while (true) {
+      const next = await reader.read();
+      if (next.done) break;
+      size += next.value.byteLength;
+      if (size > limit) {
+        await reader.cancel();
+        return undefined;
+      }
+      chunks.push(next.value);
+    }
+  }
+  const body = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return body;
+}
+
 export type ServerFactory = (
   config: McpConfig,
   user: AuthenticatedUser,
   signal: AbortSignal,
   tasks: TaskStore | undefined,
+  events: EventsExtension | undefined,
 ) => Server;
 
 /** Fetch handler separated from the listening socket for protocol-level integration tests. */
@@ -42,8 +75,9 @@ export function createApp(
   config: McpConfig,
   auth: McpAuth,
   tasks?: TaskStore,
-  serverFactory: ServerFactory = (options, user, signal, tasks) =>
-    createMcpServer(options, user, signal, { tasks }),
+  serverFactory: ServerFactory = (options, user, signal, tasks, events) =>
+    createMcpServer(options, user, signal, { tasks, events }),
+  events?: ForgejoEvents,
 ) {
   const mutations = mutationToolNames(config);
   // No per-peer limit on /mcp: behind the Funnel sidecar every client shares one socket peer.
@@ -51,7 +85,7 @@ export function createApp(
   // Forgejo token exchange, is limited per user inside ClerkAuth.
   // 2026-07-28 traffic goes through the SDK entry, which builds a fresh server per request and
   // owns discovery, envelope and routing-header validation. JSON responses keep each call a
-  // single exchange.
+  // single exchange; only events/stream is answered over SSE.
   const modern = createMcpHandler(
     ({ authInfo, requestInfo }) =>
       serverFactory(
@@ -59,13 +93,14 @@ export function createApp(
         authInfo!.extra!.user as AuthenticatedUser,
         requestInfo?.signal ?? new AbortController().signal,
         tasks,
+        events?.extension,
       ),
     { legacy: "reject", responseMode: "json" },
   );
   // 2025-era clients keep the stateless JSON wiring they had before; the SDK's own legacy
   // fallback would answer them over SSE.
   const legacy = async (request: Request, user: AuthenticatedUser, authInfo: AuthInfo) => {
-    const server = serverFactory(config, user, request.signal, tasks);
+    const server = serverFactory(config, user, request.signal, tasks, undefined);
     const transport = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true });
     try {
       await server.connect(transport);
@@ -108,30 +143,24 @@ export function createApp(
         }),
       );
     if (url.pathname === "/healthz") return respond(Response.json({ status: "ok" }));
+    // Forgejo authenticates with the webhook signature rather than a bearer token.
+    if (events && url.pathname === webhookPath) {
+      if (request.method !== "POST")
+        return respond(
+          new Response("Method not allowed", { status: 405, headers: { Allow: "POST" } }),
+        );
+      const body = await readBody(request, webhookBodyLimit);
+      return respond(
+        body
+          ? events.receive(request.headers, body)
+          : new Response("Request too large", { status: 413 }),
+      );
+    }
     let write = false;
     if (request.method === "POST") {
       // Reading the bounded body here also protects the SDK's JSON parser.
-      const reader = request.body?.getReader();
-      let size = 0;
-      const chunks: Uint8Array[] = [];
-      if (reader) {
-        while (true) {
-          const next = await reader.read();
-          if (next.done) break;
-          size += next.value.byteLength;
-          if (size > 1024 * 1024) {
-            await reader.cancel();
-            return respond(new Response("Request too large", { status: 413 }));
-          }
-          chunks.push(next.value);
-        }
-      }
-      const body = new Uint8Array(size);
-      let offset = 0;
-      for (const chunk of chunks) {
-        body.set(chunk, offset);
-        offset += chunk.byteLength;
-      }
+      const body = await readBody(request, 1024 * 1024);
+      if (!body) return respond(new Response("Request too large", { status: 413 }));
       request = new Request(request, { method: "POST", body, signal: request.signal });
       write = callsMutation(body, mutations);
     }
@@ -156,10 +185,22 @@ export function createApp(
       scopes: user.scopes,
       extra: { user },
     };
+    if (await isLegacyRequest(request)) return respond(await legacy(request, user, authInfo));
+    if (!events) return respond(await modern.fetch(request, { authInfo }));
+    const ended = new AbortController();
+    const original = request;
+    const streamed = new Request(request, {
+      signal: AbortSignal.any([request.signal, ended.signal, events.signal]),
+    });
     return respond(
-      (await isLegacyRequest(request))
-        ? await legacy(request, user, authInfo)
-        : await modern.fetch(request, { authInfo }),
+      await events.serve(
+        {
+          user,
+          refresh: () => auth.authenticate(original, { write: false }),
+          close: () => ended.abort(),
+        },
+        () => modern.fetch(streamed, { authInfo }),
+      ),
     );
   };
 }

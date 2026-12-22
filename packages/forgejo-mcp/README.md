@@ -104,3 +104,31 @@ consent and command execution approval are separate decisions.
 
 See [deployment and proxy setup](../../docs/mcp-deployment.md). Browser clients may require their
 origin to be added to `MCP_ALLOWED_ORIGINS`. CLI and desktop MCP clients normally omit Origin.
+
+## Events
+
+With `FORGEJO_WEBHOOK_SECRET` set, the server receives Forgejo webhooks at `/webhooks/forgejo` and
+offers them through the MCP Events extension (`io.modelcontextprotocol/events`, protocol 2026-07-28)
+by poll and push. Webhook delivery to clients is not offered.
+
+| Event                           | Arguments                               | Sent when                                                           |
+| ------------------------------- | --------------------------------------- | ------------------------------------------------------------------- |
+| `workflow_run.status_changed`   | `repo`, `pr?`, `workflow?`, `statuses?` | A run reaches one of `statuses`                                     |
+| `pull_request.checks_completed` | `repo`, `pr`                            | Every status on the pull request's head commit has finished         |
+| `pull_request.closed`           | `repo`, `pr?`                           | A pull request is merged (`merged: true`) or closed without merging |
+
+`statuses` defaults to `success`, `failure`, `cancelled` and `skipped`; `waiting`, `blocked` and
+`running` can be asked for. `pr` on `workflow_run.status_changed` matches runs that a pull request
+event triggered, not runs of a push to its branch.
+
+`pull_request.checks_completed` has `outcome` `success` or `failure`, and `failed` naming the failed
+checks. As in `watch_pr`, a cancelled run counts as a failure, because Forgejo records it as one. The
+checks are read with the subscriber's token whenever a Forgejo Actions run for that commit finishes,
+so a status that an external CI system reports last does not trigger it.
+
+Every delivery's `X-Forgejo-Signature` is verified. Subscribing requires that the caller's own Forgejo
+account can read the repository and its runs or pull requests; this is checked again at least every
+minute, and losing access terminates the subscription. A stream closes when the caller's access token
+expires, and the client resumes from its cursor. Events are kept for 24 hours; a cursor older than
+that is answered with `truncated: true`. Titles and branch names in payloads are written by
+contributors, so treat them as untrusted input.

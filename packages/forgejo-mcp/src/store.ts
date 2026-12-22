@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import type { EventFilter, EventLog, EventPosition, ForgejoEvent, StoredEvent } from "./event-log";
 import type { NewTask, TaskChange, TaskOwner, TaskRecord, TaskStatus, TaskStore } from "./tasks";
 
 /** AES-256-GCM with the row identity as associated data, so ciphertext cannot be moved between rows. */
@@ -20,10 +21,15 @@ function unseal<T>(key: Buffer, aad: string, sealed: string): T {
   ) as T;
 }
 
-/** Persistent SQLite storage for encrypted MCP tasks. */
+/** How long received events stay available to subscribers that resume from a cursor. */
+const eventRetentionMs = 24 * 60 * 60_000;
+
+/** Persistent SQLite storage for encrypted MCP tasks and received Forgejo events. */
 export class TaskDatabase {
   private readonly db: Database;
   readonly tasks: TaskStore;
+  readonly events: EventLog;
+  private readonly eventLog: SqliteEventLog;
   constructor(path: string, encryptionKey: string) {
     const key = Buffer.from(encryptionKey, "base64");
     if (key.length !== 32)
@@ -60,6 +66,8 @@ export class TaskDatabase {
           .run(seal(key, "metadata:key-check", { ok: true }));
       }
       this.tasks = new SqliteTaskStore(this.db, key);
+      this.eventLog = new SqliteEventLog(this.db, key);
+      this.events = this.eventLog;
     } catch (error) {
       this.db.close();
       throw error;
@@ -68,6 +76,7 @@ export class TaskDatabase {
 
   prune(): void {
     this.db.query("DELETE FROM ci_tasks WHERE expires_at <= ?").run(Date.now());
+    this.eventLog.prune(Date.now() - eventRetentionMs);
   }
   close(): void {
     this.db.close();
@@ -161,3 +170,131 @@ class SqliteTaskStore implements TaskStore {
 }
 const aad = (field: string, id: string, owner: TaskOwner) =>
   `ci_tasks:${field}:${id}:${owner.identityId}:${owner.clientId}`;
+
+type EventRow = {
+  seq: number;
+  id: string;
+  kind: ForgejoEvent["kind"];
+  repo_id: number;
+  pr: number | null;
+  sha: string | null;
+  workflow: string | null;
+  status: string | null;
+  occurred_at: string;
+  received_at: number;
+  data: string;
+};
+
+/** The `forgejo_events` table: an append-only log whose payloads are encrypted. */
+class SqliteEventLog implements EventLog {
+  /** Names this database in cursors, so one from a replaced database is recognized. */
+  private readonly origin: string;
+  constructor(
+    private readonly db: Database,
+    private readonly key: Buffer,
+  ) {
+    // AUTOINCREMENT never reuses a position, even after every row has been pruned.
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS forgejo_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, repo_id INTEGER NOT NULL, pr INTEGER, sha TEXT, workflow TEXT, status TEXT, occurred_at TEXT NOT NULL, received_at INTEGER NOT NULL, data TEXT NOT NULL)",
+    );
+    db.exec(
+      "CREATE INDEX IF NOT EXISTS forgejo_events_subject ON forgejo_events (repo_id, kind, seq)",
+    );
+    db.query("INSERT OR IGNORE INTO task_metadata VALUES ('events-origin', ?)").run(
+      randomBytes(6).toString("base64url"),
+    );
+    this.origin = this.metadata("events-origin")!;
+  }
+  append(event: ForgejoEvent, now = Date.now()): boolean {
+    return (
+      this.db
+        .query(
+          "INSERT INTO forgejo_events (id, kind, repo_id, pr, sha, workflow, status, occurred_at, received_at, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
+        )
+        .run(
+          event.id,
+          event.kind,
+          event.repoId,
+          event.pr,
+          event.sha,
+          event.workflow,
+          event.status,
+          event.occurredAt,
+          now,
+          seal(this.key, eventAad(event.id), event.data),
+        ).changes > 0
+    );
+  }
+  read({ kind, repoId, after, limit, pr, workflow, statuses }: EventFilter): StoredEvent[] {
+    const clauses = ["repo_id = ?", "kind = ?", "seq > ?"];
+    const values: (string | number)[] = [repoId, kind, after];
+    if (pr !== undefined) {
+      clauses.push("pr = ?");
+      values.push(pr);
+    }
+    if (workflow !== undefined) {
+      clauses.push("workflow = ?");
+      values.push(workflow);
+    }
+    if (statuses) {
+      clauses.push(`status IN (${statuses.map(() => "?").join(", ")})`);
+      values.push(...statuses);
+    }
+    return this.db
+      .query<EventRow, (string | number)[]>(
+        `SELECT * FROM forgejo_events WHERE ${clauses.join(" AND ")} ORDER BY seq LIMIT ?`,
+      )
+      .all(...values, limit)
+      .map((row) => ({
+        seq: row.seq,
+        id: row.id,
+        kind: row.kind,
+        repoId: row.repo_id,
+        pr: row.pr,
+        sha: row.sha,
+        workflow: row.workflow,
+        status: row.status,
+        occurredAt: row.occurred_at,
+        receivedAt: row.received_at,
+        data: unseal(this.key, eventAad(row.id), row.data),
+      }));
+  }
+  locate(cursor: string | null): EventPosition {
+    const head =
+      this.db
+        .query<{ seq: number }, []>("SELECT seq FROM sqlite_sequence WHERE name = 'forgejo_events'")
+        .get()?.seq ?? 0;
+    if (cursor === null) return { after: head, head, truncated: false };
+    const [origin, position = "", extra] = cursor.split(".");
+    const after = /^\d{1,15}$/.test(position) ? Number(position) : Number.NaN;
+    if (origin !== this.origin || extra !== undefined || !(after <= head))
+      return { after: head, head, truncated: true };
+    const pruned = Number(this.metadata("events-pruned") ?? 0);
+    return after < pruned
+      ? { after: pruned, head, truncated: true }
+      : { after, head, truncated: false };
+  }
+  cursor(seq: number): string {
+    return `${this.origin}.${seq}`;
+  }
+  prune(before: number): void {
+    this.db.transaction(() => {
+      const last = this.db
+        .query<{ seq: number | null }, [number]>(
+          "SELECT MAX(seq) AS seq FROM forgejo_events WHERE received_at <= ?",
+        )
+        .get(before)?.seq;
+      if (!last) return;
+      this.db.query("DELETE FROM forgejo_events WHERE seq <= ?").run(last);
+      this.db
+        .query("INSERT OR REPLACE INTO task_metadata VALUES ('events-pruned', ?)")
+        .run(String(last));
+    })();
+  }
+  private metadata(key: string): string | undefined {
+    return this.db
+      .query<{ value: string }, [string]>("SELECT value FROM task_metadata WHERE key = ?")
+      .get(key)?.value;
+  }
+}
+const eventAad = (id: string) => `forgejo_events:data:${id}`;

@@ -30,6 +30,10 @@ export type McpConfig = {
   approvalKey: string;
   encryptionKey: string;
   databasePath: string;
+  /**
+   * Secret of the Forgejo webhook feeding MCP events; without it events are off.
+   */
+  webhookSecret?: string | undefined;
   listenHost: string;
   port: number;
   allowedOrigins: string[];
@@ -74,6 +78,9 @@ export function readConfig(
   const approvalKey = required("MCP_APPROVAL_KEY");
   if (Buffer.from(approvalKey, "base64").byteLength < 32)
     throw new Error("MCP_APPROVAL_KEY must be at least 32 base64-encoded bytes");
+  const webhookSecret = environment.FORGEJO_WEBHOOK_SECRET || undefined;
+  if (webhookSecret !== undefined && webhookSecret.length < 16)
+    throw new Error("FORGEJO_WEBHOOK_SECRET must be at least 16 characters");
   const port = Number(environment.MCP_PORT ?? "3000");
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid MCP_PORT");
   const allowedOrigins = [
@@ -96,6 +103,7 @@ export function readConfig(
     approvalKey,
     encryptionKey: required("MCP_ENCRYPTION_KEY"),
     databasePath: resolve(environment.MCP_DATABASE_PATH ?? "data/oauth.sqlite"),
+    webhookSecret,
     listenHost: environment.MCP_LISTEN_HOST ?? "127.0.0.1",
     port,
     allowedOrigins,

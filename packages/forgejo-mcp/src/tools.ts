@@ -1,14 +1,20 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import {
-  connectForgejo,
+  type connectForgejo,
   createCommandCatalog,
   type ForgejoClient,
   type CommandDefinition,
 } from "@wyattjoh/forgejo";
-import { Server, type CallToolResult, type Tool } from "@modelcontextprotocol/server";
+import {
+  McpServer,
+  type CallToolResult,
+  type Server,
+  type Tool,
+} from "@modelcontextprotocol/server";
+import type { EventsExtension } from "@modelcontextprotocol/server/ext/events";
 import { z } from "zod";
 import type { AuthenticatedUser } from "./auth";
-import { cacheSwagger } from "./swagger-cache";
+import { connectCached } from "./swagger-cache";
 import { exploreTools, toolResult } from "./explore";
 import type { McpConfig } from "./config";
 import packageJson from "../package.json";
@@ -126,10 +132,6 @@ const failedRequest: CallToolResult = {
   isError: true,
 };
 const minute = 60_000;
-/** One swagger cache for the process, since each HTTP request builds a new server. */
-const swaggerFetch = cacheSwagger(fetch);
-const connectCached: typeof connectForgejo = (options) =>
-  connectForgejo({ fetch: swaggerFetch, ...options });
 /** Finished watches stay readable for an hour past their deadline. */
 const retentionMinutes = 60;
 
@@ -137,6 +139,8 @@ export type McpServerOptions = {
   connect?: typeof connectForgejo;
   /** Enables the tasks extension and watch_pr; without it neither is offered. */
   tasks?: TaskStore | undefined;
+  /** Enables the events extension; without it no event types are offered. */
+  events?: EventsExtension | undefined;
 };
 
 /** A fresh server per HTTP request; tool schemas derive from the shared command catalog. */
@@ -144,12 +148,14 @@ export function createMcpServer(
   config: McpConfig,
   user: AuthenticatedUser,
   signal: AbortSignal,
-  { connect = connectCached, tasks }: McpServerOptions = {},
+  { connect = connectCached, tasks, events }: McpServerOptions = {},
 ): Server {
-  const server = new Server(
+  // Extensions install on McpServer; the tools keep their own handlers on the underlying server.
+  const { server } = new McpServer(
     { name: "forgejo", version: packageJson.version },
     {
       capabilities: tasks ? { tools: {}, extensions: { [TASKS_EXTENSION]: {} } } : { tools: {} },
+      extensions: events ? [events] : [],
     },
   );
   let client: Promise<ForgejoClient> | undefined;

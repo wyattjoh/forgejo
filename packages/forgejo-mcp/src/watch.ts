@@ -30,7 +30,14 @@ export type WatchInput = z.output<typeof watchPrSchema>;
 /** What a watch task stores: its inputs plus the head commit pinned at call time. */
 export type WatchPayload = WatchInput & { sha: string; last?: CiSnapshot };
 export type WatchTimes = { createdAt: number; deadline: number; now: number };
-export type Observation = { error: CommandOutcome } | { sha: string; evaluation: CiEvaluation };
+export type Observation =
+  | { error: CommandOutcome }
+  | {
+      sha: string;
+      evaluation: CiEvaluation;
+      /** Forgejo's ids of the statuses read, which change whenever a check reports again. */
+      statusIds: unknown[];
+    };
 
 export const watchPrDescription =
   "Watch a pull request's CI on its current head commit. Answers as an MCP task that completes when every considered status check has finished (all statuses, or only the base branch's required contexts with requiredOnly; with failFast, on the first failure or error), or directly when CI has already finished. A red CI is a normal result with outcome failure. requiredOnly with nothing required succeeds at once. A push to the pull request ends the watch as superseded, no status within min(10, timeoutMinutes) minutes as no_checks, and the deadline as timeout";
@@ -80,6 +87,7 @@ export async function observeWatch(
   });
   return {
     sha,
+    statusIds: statuses.map((status) => field(status, "id")),
     evaluation: evaluation.terminal
       ? { ...evaluation, result: echo(evaluation.result) }
       : { ...evaluation, snapshot: echo(evaluation.snapshot) },
