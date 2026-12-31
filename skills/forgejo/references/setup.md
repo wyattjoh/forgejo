@@ -25,8 +25,8 @@ Read this when `forgejo` is not on `PATH`, when the keyring fails, or when a Hos
 Substitute this prefix for `forgejo` in every command in this skill:
 
 ```sh
-bunx -p @wyattjoh/forgejo-cli@0.7.0 forgejo --version --agent
-bunx --no-install -p @wyattjoh/forgejo-cli@0.7.0 forgejo <family> <leaf> --agent ...
+bunx -p @wyattjoh/forgejo-cli@0.8.0 forgejo --version --agent
+bunx --no-install -p @wyattjoh/forgejo-cli@0.8.0 forgejo <family> <leaf> --agent ...
 ```
 
 Always pin the exact version shown. An exact version runs the supported release

@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.8.0](https://github.com/wyattjoh/forgejo/compare/v0.7.0...v0.8.0) (2026-12-31)
+
+
+### Features
+
+* **mcp:** add pull request review and activity events ([#34](https://github.com/wyattjoh/forgejo/issues/34)) ([94c624f](https://github.com/wyattjoh/forgejo/commit/94c624f43a25419ede5bdb95bcc5db04bc393618))
+
+
+### Bug Fixes
+
+* **skill:** move rarely needed detail out of SKILL.md into references ([#32](https://github.com/wyattjoh/forgejo/issues/32)) ([ccccdce](https://github.com/wyattjoh/forgejo/commit/ccccdcef795e1402c0c74c6cfdeb4a148ca82b77))
+
 ## [0.7.0](https://github.com/wyattjoh/forgejo/compare/v0.6.0...v0.7.0) (2026-12-22)
 
 
