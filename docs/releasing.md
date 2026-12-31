@@ -44,3 +44,22 @@ an unlocked Secret Service provider. CLI login configures Git's osxkeychain help
 Linux it leaves Git credential configuration alone.
 
 The MCP server stores encrypted CI watch tasks, as described in [MCP deployment](mcp-deployment.md).
+
+## Maintaining the paired skill
+
+The routing, safety, and workflow sections are hand-written policy in
+`skills/forgejo/SKILL.template.md` and the files in
+`skills/forgejo/references/`. The compatibility statement and the command
+reference are generated from `package.json` and the Command catalog. Never edit
+`SKILL.md` or `references/commands.md` directly; `check:paired-skill` fails as soon as it drifts from its
+template. An agent carries `SKILL.md` for a whole session, so keep it to what every
+call needs and put the rest in a reference.
+
+After an intentional catalog or version change, run
+`bun run generate:paired-skill`, review the resulting reference, and require both
+`bun run check:paired-skill` and `bun test test/request-fixtures.test.ts` in
+validation. The fixture suite derives one schema-valid Request sample for every
+exact leaf and exercises its success, invalid-input, typed-failure,
+cancellation, and, for mutations, approval path. It includes partial-effect
+outcomes only for leaves whose Mutation plan contains multiple Effects, so it
+never invents partial work for a read-only or single-effect command.
