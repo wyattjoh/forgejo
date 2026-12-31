@@ -9,25 +9,41 @@ import {
 import { schemaVersion } from "../packages/forgejo/src/runtime";
 import { cliVersion } from "../packages/forgejo-cli/src/version";
 
-const templatePath = new URL("../skills/forgejo/SKILL.template.md", import.meta.url);
-const outputPath = new URL("../skills/forgejo/SKILL.md", import.meta.url);
-const referenceMarker = "<!-- GENERATED_COMMAND_REFERENCE -->";
-const versionMarker = "<!-- GENERATED_VERSION_SUPPORT -->";
-const bunxMarker = "<!-- GENERATED_BUNX_COMMAND -->";
+const skillRoot = new URL("../skills/forgejo/", import.meta.url);
 const catalog = createCommandCatalog();
 
-const template = await readFile(templatePath, "utf8");
-for (const marker of [referenceMarker, versionMarker, bunxMarker])
-  if (!template.includes(marker)) throw new Error(`paired_skill.template_marker_missing:${marker}`);
-const output = template
-  .replace(versionMarker, renderPairedVersionSupport(cliVersion, schemaVersion))
-  .replace(bunxMarker, renderPairedBunxCommand(cliVersion))
-  .replace(referenceMarker, renderPairedCommandReference(catalog));
-const existing = await readFile(outputPath, "utf8").catch(() => undefined);
-if (process.argv.includes("--check")) {
-  if (existing !== output) throw new Error("paired_skill.generated_artifact_out_of_date");
-} else if (existing !== output) {
-  await writeFile(outputPath, output, "utf8");
+/** Each generated file, its template, and what replaces the marker the template must hold. */
+const artifacts = [
+  {
+    output: "SKILL.md",
+    template: "SKILL.template.md",
+    marker: "<!-- GENERATED_VERSION_SUPPORT -->",
+    content: renderPairedVersionSupport(cliVersion, schemaVersion),
+  },
+  {
+    output: "references/commands.md",
+    template: "references/commands.template.md",
+    marker: "<!-- GENERATED_COMMAND_REFERENCE -->",
+    content: renderPairedCommandReference(catalog),
+  },
+  {
+    output: "references/setup.md",
+    template: "references/setup.template.md",
+    marker: "<!-- GENERATED_BUNX_COMMAND -->",
+    content: renderPairedBunxCommand(cliVersion),
+  },
+];
+
+for (const { output, template, marker, content } of artifacts) {
+  const source = await readFile(new URL(template, skillRoot), "utf8");
+  if (!source.includes(marker)) throw new Error(`paired_skill.template_marker_missing:${marker}`);
+  const rendered = source.replace(marker, content);
+  const outputPath = new URL(output, skillRoot);
+  const existing = await readFile(outputPath, "utf8").catch(() => undefined);
+  if (existing === rendered) continue;
+  if (process.argv.includes("--check"))
+    throw new Error(`paired_skill.generated_artifact_out_of_date:${output}`);
+  await writeFile(outputPath, rendered, "utf8");
 }
 
 console.log(
