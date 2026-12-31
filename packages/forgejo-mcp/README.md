@@ -111,11 +111,29 @@ With `FORGEJO_WEBHOOK_SECRET` set, the server receives Forgejo webhooks at `/web
 offers them through the MCP Events extension (`io.modelcontextprotocol/events`, protocol 2026-07-28)
 by poll and push. Webhook delivery to clients is not offered.
 
-| Event                           | Arguments                               | Sent when                                                           |
-| ------------------------------- | --------------------------------------- | ------------------------------------------------------------------- |
-| `workflow_run.status_changed`   | `repo`, `pr?`, `workflow?`, `statuses?` | A run reaches one of `statuses`                                     |
-| `pull_request.checks_completed` | `repo`, `pr`                            | Every status on the pull request's head commit has finished         |
-| `pull_request.closed`           | `repo`, `pr?`                           | A pull request is merged (`merged: true`) or closed without merging |
+| Event                           | Arguments                               | Sent when                                                                |
+| ------------------------------- | --------------------------------------- | ------------------------------------------------------------------------ |
+| `workflow_run.status_changed`   | `repo`, `pr?`, `workflow?`, `statuses?` | A run reaches one of `statuses`                                          |
+| `pull_request.checks_completed` | `repo`, `pr`                            | Every status on the pull request's head commit has finished              |
+| `pull_request.closed`           | `repo`, `pr?`                           | A pull request is merged (`merged: true`) or closed without merging      |
+| `pull_request.review_submitted` | `repo`, `pr?`                           | A review approves, requests changes or comments                          |
+| `pull_request.activity`         | `repo`, `pr`                            | A run finishes, a review or comment is added, or the pull request closes |
+
+`pull_request.activity` is the one subscription for following a pull request. Its `type` tells the
+events apart, and the other fields depend on it:
+
+- `workflow_run`: one CI run finished, as in `workflow_run.status_changed`. Runs of a push to the
+  pull request's branch are included when they ran on its current head commit. For one overall result,
+  subscribe to `pull_request.checks_completed`. Runs are left out when the caller cannot read the
+  repository's Actions.
+- `review`: as in `pull_request.review_submitted`, with `state` `approved`, `changes_requested` or
+  `commented`. Comments on the diff arrive as one review; Forgejo does not send their text or a review
+  id, so read the pull request's reviews for them.
+- `comment`: a comment or a reply in a review thread was added. Edits and deletions are not sent.
+- `closed`: as in `pull_request.closed`.
+
+Reviews and comments carry the `author` and up to 2000 characters of `body`, with `body_truncated`
+set when there was more.
 
 `statuses` defaults to `success`, `failure`, `cancelled` and `skipped`; `waiting`, `blocked` and
 `running` can be asked for. `pr` on `workflow_run.status_changed` matches runs that a pull request
@@ -130,5 +148,5 @@ Every delivery's `X-Forgejo-Signature` is verified. Subscribing requires that th
 account can read the repository and its runs or pull requests; this is checked again at least every
 minute, and losing access terminates the subscription. A stream closes when the caller's access token
 expires, and the client resumes from its cursor. Events are kept for 24 hours; a cursor older than
-that is answered with `truncated: true`. Titles and branch names in payloads are written by
-contributors, so treat them as untrusted input.
+that is answered with `truncated: true`. Titles, branch names, reviews and comments in payloads are
+written by contributors, so treat them as untrusted input.

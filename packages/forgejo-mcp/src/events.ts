@@ -9,11 +9,17 @@ import {
 } from "@modelcontextprotocol/server/ext/events";
 import { z } from "zod";
 import { AuthFailure, type AuthenticatedUser } from "./auth";
-import type { EventFilter, EventLog, StoredEvent } from "./event-log";
+import type { EventFilter, EventLog, ForgejoEventKind, StoredEvent } from "./event-log";
 import { field, get, repoPath, selector } from "./explore";
 import { connectCached } from "./swagger-cache";
 import { observeWatch } from "./watch";
-import { finishedStatuses, parseDelivery, runStatuses, validSignature } from "./webhook";
+import {
+  finishedStatuses,
+  parseDelivery,
+  reviewStateNames,
+  runStatuses,
+  validSignature,
+} from "./webhook";
 
 const minute = 60_000;
 /** How long a successful access check is trusted; also bounds delivery after access is revoked. */
@@ -24,6 +30,7 @@ const accessTtlMs = minute;
  */
 const statusLagMs = 30_000;
 const nextPollMs = 10_000;
+const runsProbe = "/actions/runs?limit=1";
 const defaultMaxEvents = 100;
 
 /** The caller behind an events request, available to every callback the request starts. */
@@ -72,7 +79,7 @@ const runPayload = z.object({
   sha: z.string(),
   url: z.string(),
 });
-const closedArguments = z
+const pullsArguments = z
   .object({ repo: selector, pr: pr.optional().describe("Only this pull request") })
   .strict();
 const closedPayload = z.object({
@@ -86,6 +93,27 @@ const closedPayload = z.object({
   sha: z.string(),
   url: z.string(),
 });
+const reviewPayload = z.object({
+  repo: z.string(),
+  pr: z.number().int(),
+  title: z.string(),
+  state: z.enum(reviewStateNames),
+  author: nullableText,
+  body: z.string(),
+  body_truncated: z.boolean(),
+  sha: z.string(),
+  url: z.string(),
+});
+const commentPayload = z.object({
+  repo: z.string(),
+  pr: z.number().int(),
+  title: z.string(),
+  comment_id: z.number().int(),
+  author: nullableText,
+  body: z.string(),
+  body_truncated: z.boolean(),
+  url: z.string(),
+});
 const checksArguments = z
   .object({ repo: selector, pr: pr.describe("Pull request number") })
   .strict();
@@ -96,6 +124,28 @@ const checksPayload = z.object({
   outcome: z.enum(["success", "failure"]),
   total: z.number().int(),
   failed: z.array(z.string()),
+});
+
+/** What each stored kind is called in `pull_request.activity`. */
+const activityTypes = {
+  workflow_run: "workflow_run",
+  pull_request_closed: "closed",
+  pull_request_review: "review",
+  pull_request_comment: "comment",
+} as const satisfies Record<ForgejoEventKind, string>;
+const activityPayload = z.discriminatedUnion("type", [
+  runPayload.extend({ type: z.literal("workflow_run") }),
+  closedPayload.extend({ type: z.literal("closed") }),
+  reviewPayload.extend({ type: z.literal("review") }),
+  commentPayload.extend({ type: z.literal("comment") }),
+]);
+
+const pullsProbe = (number: number | undefined) =>
+  number ? `/pulls/${number}` : "/pulls?state=all&limit=1";
+const delivered = <P>(event: StoredEvent, data: P) => ({
+  eventId: event.id,
+  timestamp: event.occurredAt,
+  data,
 });
 
 /**
@@ -128,8 +178,8 @@ export class ForgejoEvents {
       payloadSchema: runPayload,
       check: async (ctx, args, cursor) =>
         this.replay(ctx, cursor, {
-          kind: "workflow_run",
-          repoId: await this.authorize(ctx, args.repo, "/actions/runs?limit=1"),
+          kinds: ["workflow_run"],
+          repoId: await this.authorize(ctx, args.repo, runsProbe),
           pr: args.pr,
           workflow: args.workflow,
           statuses: args.statuses,
@@ -144,18 +194,33 @@ export class ForgejoEvents {
     });
     this.extension.registerEvent("pull_request.closed", {
       description: "A pull request was closed, either merged or without merging",
-      inputSchema: closedArguments,
+      inputSchema: pullsArguments,
       payloadSchema: closedPayload,
       check: async (ctx, args, cursor) =>
         this.replay(ctx, cursor, {
-          kind: "pull_request_closed",
-          repoId: await this.authorize(
-            ctx,
-            args.repo,
-            args.pr ? `/pulls/${args.pr}` : "/pulls?state=all&limit=1",
-          ),
+          kinds: ["pull_request_closed"],
+          repoId: await this.authorize(ctx, args.repo, pullsProbe(args.pr)),
           pr: args.pr,
         }),
+    });
+    this.extension.registerEvent("pull_request.review_submitted", {
+      description:
+        "A review was submitted on a pull request: approved, changes requested, or commented, which includes comments on the diff",
+      inputSchema: pullsArguments,
+      payloadSchema: reviewPayload,
+      check: async (ctx, args, cursor) =>
+        this.replay(ctx, cursor, {
+          kinds: ["pull_request_review"],
+          repoId: await this.authorize(ctx, args.repo, pullsProbe(args.pr)),
+          pr: args.pr,
+        }),
+    });
+    this.extension.registerEvent("pull_request.activity", {
+      description:
+        "Anything to react to on one pull request, told apart by `type`: a CI workflow run finished (workflow_run), a review was submitted (review), a comment was added (comment), or it was merged or closed (closed)",
+      inputSchema: checksArguments,
+      payloadSchema: activityPayload,
+      check: (ctx, args, cursor) => this.activity(ctx, args, cursor),
     });
   }
 
@@ -190,6 +255,16 @@ export class ForgejoEvents {
     cursor: string | null,
     filter: Omit<EventFilter, "after" | "limit">,
   ): EventResult<P> {
+    const { page, ...position } = this.page(ctx, cursor, filter);
+    return { ...position, events: page.map((event) => delivered(event, event.data as P)) };
+  }
+
+  /** The next stored events matching `filter`, and where the subscription continues after them. */
+  private page(
+    ctx: CheckContext,
+    cursor: string | null,
+    filter: Omit<EventFilter, "after" | "limit">,
+  ) {
     const { log } = this.options;
     const { after, head, truncated } = log.locate(cursor);
     const max = ctx.maxEvents ?? defaultMaxEvents;
@@ -197,16 +272,78 @@ export class ForgejoEvents {
     const page = found.slice(0, max);
     const hasMore = found.length > max;
     return {
-      events: page.map((event) => ({
-        eventId: event.id,
-        timestamp: event.occurredAt,
-        data: event.data as P,
-      })),
+      page,
       cursor: log.cursor(hasMore ? page.at(-1)!.seq : head),
       truncated,
       hasMore,
       nextPollMs,
     };
+  }
+
+  /** Everything stored about one pull request, in the order it arrived. */
+  private async activity(
+    ctx: CheckContext,
+    args: z.output<typeof checksArguments>,
+    cursor: string | null,
+  ): Promise<EventResult<z.input<typeof activityPayload>>> {
+    const repoId = await this.authorize(ctx, args.repo, pullsProbe(args.pr));
+    const { page, ...position } = this.page(ctx, cursor, {
+      kinds: [
+        "pull_request_closed",
+        "pull_request_review",
+        "pull_request_comment",
+        ...((await this.readsRuns(ctx, args.repo)) ? (["workflow_run"] as const) : []),
+      ],
+      repoId,
+      pr: args.pr,
+      unattributed: true,
+      statuses: finishedStatuses,
+    });
+    // A run of a push to the pull request's branch does not name it, but shares its head commit.
+    const head = page.some((event) => event.pr === null)
+      ? await this.headCommit(ctx, args)
+      : undefined;
+    return {
+      ...position,
+      events: page
+        .filter((event) => event.pr !== null || event.sha === head)
+        .map((event) =>
+          delivered(event, {
+            ...event.data,
+            type: activityTypes[event.kind],
+            pr: args.pr,
+          } as z.input<typeof activityPayload>),
+        ),
+    };
+  }
+
+  private async headCommit(
+    ctx: CheckContext,
+    { repo, pr }: z.output<typeof checksArguments>,
+  ): Promise<string> {
+    const pull = await this.readable(await this.client(ctx), `${repoPath(repo)}${pullsProbe(pr)}`);
+    const sha = field(field(pull, "head"), "sha");
+    if (typeof sha !== "string") throw new Error("Forgejo did not name the head commit");
+    return sha;
+  }
+
+  /**
+   * Whether the subscriber can read workflow runs. A repository can have Actions turned off, or
+   * keep them from someone who can read its pull requests, which leaves the other activity.
+   */
+  private async readsRuns(ctx: CheckContext, repo: string): Promise<boolean> {
+    const key = JSON.stringify([ctx.principal, repo.toLowerCase(), "no-runs"]);
+    const now = Date.now();
+    const denied = this.access.get(key);
+    if (denied && denied.expiresAt > now) return false;
+    try {
+      await this.authorize(ctx, repo, runsProbe);
+      return true;
+    } catch (error) {
+      if (!(error instanceof EventsError)) throw error;
+      this.access.set(key, { repoId: 0, expiresAt: now + accessTtlMs });
+      return false;
+    }
   }
 
   /**
@@ -219,7 +356,7 @@ export class ForgejoEvents {
     cursor: string | null,
   ): Promise<EventResult<z.input<typeof checksPayload>>> {
     const { log } = this.options;
-    const repoId = await this.authorize(ctx, args.repo, `/pulls/${args.pr}`);
+    const repoId = await this.authorize(ctx, args.repo, pullsProbe(args.pr));
     const { after, head, truncated } = log.locate(cursor);
     const nothing = { events: [], cursor: log.cursor(head), truncated, nextPollMs };
     if (cursor === null) return nothing;
@@ -274,7 +411,7 @@ export class ForgejoEvents {
     const runs: StoredEvent[] = [];
     for (;;) {
       const page = this.options.log.read({
-        kind: "workflow_run",
+        kinds: ["workflow_run"],
         repoId,
         after: runs.at(-1)?.seq ?? after,
         statuses: finishedStatuses,

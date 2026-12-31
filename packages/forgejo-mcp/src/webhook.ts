@@ -52,6 +52,41 @@ const pullDelivery = z.object({
   }),
   repository,
 });
+const person = z.object({ login: z.string() }).nullish();
+/** How a review's `type` in the payload reads to subscribers. */
+const reviewStates = {
+  pull_request_review_approved: "approved",
+  pull_request_review_rejected: "changes_requested",
+  pull_request_review_comment: "commented",
+} as const;
+export const reviewStateNames = ["approved", "changes_requested", "commented"] as const;
+const reviewDelivery = z.object({
+  number: z.number().int(),
+  pull_request: z.object({ title: z.string(), html_url: z.string(), head: branch }),
+  review: z.object({
+    type: z.enum([
+      "pull_request_review_approved",
+      "pull_request_review_rejected",
+      "pull_request_review_comment",
+    ]),
+    content: z.string(),
+  }),
+  repository,
+  sender: person,
+});
+const commentDelivery = z.object({
+  issue: z.object({ number: z.number().int(), title: z.string() }),
+  comment: z.object({
+    id: z.number().int(),
+    html_url: z.string(),
+    body: z.string(),
+    created_at: z.string().nullish(),
+    user: person,
+  }),
+  repository,
+});
+/** The `X-Forgejo-Event` names of a submitted review; plain comments arrive as issue_comment. */
+const reviewEvents = ["pull_request_approved", "pull_request_rejected", "pull_request_comment"];
 /** The part of a run's triggering payload that names its pull request. */
 const triggeringPull = z.object({
   number: z.number().int(),
@@ -81,14 +116,22 @@ export function validSignature(
  */
 export function parseDelivery(name: string | null, body: Uint8Array): ForgejoEvent | undefined {
   // The older action_run_* events also report cancelled and skipped runs as failures.
-  const isRun = name?.startsWith("workflow_run_");
-  if (!isRun && name !== "pull_request") return undefined;
+  const reduce = name?.startsWith("workflow_run_")
+    ? runEvent
+    : name === "pull_request"
+      ? closedEvent
+      : name === "issue_comment"
+        ? commentEvent
+        : name && reviewEvents.includes(name)
+          ? reviewEvent
+          : undefined;
+  if (!reduce) return undefined;
   const json: unknown = JSON.parse(new TextDecoder().decode(body));
-  const id = createHash("sha256").update(body).digest("base64url");
-  return isRun ? runEvent(id, runDelivery.parse(json)) : closedEvent(id, json);
+  return reduce(createHash("sha256").update(body).digest("base64url"), json);
 }
 
-function runEvent(id: string, { action, run }: z.output<typeof runDelivery>): ForgejoEvent {
+function runEvent(id: string, json: unknown): ForgejoEvent {
+  const { action, run } = runDelivery.parse(json);
   const pull = pullOf(run);
   const sha = pull?.sha ?? run.commit_sha;
   return {
@@ -162,6 +205,62 @@ function closedEvent(id: string, json: unknown): ForgejoEvent | undefined {
   };
 }
 
+function reviewEvent(id: string, json: unknown): ForgejoEvent {
+  const { number, pull_request: pull, review, repository, sender } = reviewDelivery.parse(json);
+  return {
+    id,
+    kind: "pull_request_review",
+    repoId: repository.id,
+    pr: number,
+    sha: pull.head.sha,
+    workflow: null,
+    status: null,
+    // The payload does not say when the review was submitted.
+    occurredAt: instant(undefined),
+    data: {
+      repo: repository.full_name,
+      pr: number,
+      title: title(pull.title),
+      state: reviewStates[review.type],
+      author: sender?.login ?? null,
+      ...excerpt(review.content),
+      sha: pull.head.sha,
+      url: pull.html_url,
+    },
+  };
+}
+
+/** A comment added to a pull request, including a reply in a review thread. */
+function commentEvent(id: string, json: unknown): ForgejoEvent | undefined {
+  const { action, is_pull } = (json ?? {}) as { action?: unknown; is_pull?: unknown };
+  if (action !== "created" || is_pull !== true) return undefined;
+  const { issue, comment, repository } = commentDelivery.parse(json);
+  return {
+    id,
+    kind: "pull_request_comment",
+    repoId: repository.id,
+    pr: issue.number,
+    sha: null,
+    workflow: null,
+    status: null,
+    occurredAt: instant(comment.created_at),
+    data: {
+      repo: repository.full_name,
+      pr: issue.number,
+      title: title(issue.title),
+      comment_id: comment.id,
+      author: comment.user?.login ?? null,
+      ...excerpt(comment.body),
+      url: comment.html_url,
+    },
+  };
+}
+
+const bodyLimit = 2_000;
+const excerpt = (body: string) => ({
+  body: body.slice(0, bodyLimit),
+  body_truncated: body.length > bodyLimit,
+});
 /** Titles are written by contributors; keep them short in what reaches an agent. */
 const title = (value: string) => value.slice(0, 200);
 function instant(value: string | null | undefined): string {
