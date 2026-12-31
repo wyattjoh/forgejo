@@ -58,6 +58,7 @@ function fixture({ path = ":memory:", configured = true, publicUrl = config.publ
     head: "head-1",
     statuses: [] as Status[],
     down: false,
+    actions: true,
     reads: [] as string[],
     failure: undefined as AuthFailureKind | undefined,
   };
@@ -73,7 +74,7 @@ function fixture({ path = ":memory:", configured = true, publicUrl = config.publ
     if (!state.readers.includes(login) || !url.pathname.startsWith(base))
       return Response.json({ message: "not found" }, { status: 404 });
     if (url.pathname === base) return Response.json({ id: 42, full_name: "alice/demo" });
-    if (url.pathname === `${base}/actions/runs`)
+    if (state.actions && url.pathname === `${base}/actions/runs`)
       return Response.json({ workflow_runs: [], total_count: 0 });
     if (url.pathname === `${base}/pulls`) return Response.json([]);
     if (url.pathname === `${base}/pulls/7`)
@@ -243,6 +244,37 @@ function closed(merged: boolean, action = "closed") {
     repository,
   };
 }
+const pullUrl = "https://forgejo.example/alice/demo/pulls/7";
+/** A submitted review as Forgejo 17 sends it, under X-Forgejo-Event pull_request_approved and so on. */
+function review(kind: "approved" | "rejected" | "comment", content = "Looks good") {
+  return {
+    ...closed(false, "reviewed"),
+    requested_reviewer: { login: "bob" },
+    sender: { login: "bob" },
+    commit_id: "",
+    review: { type: `pull_request_review_${kind}`, content },
+  };
+}
+/** An issue_comment delivery, which Forgejo sends for issues and pull requests alike. */
+function comment(overrides: Json = {}) {
+  return {
+    action: "created",
+    issue: { number: 7, title: "Add feature" },
+    comment: {
+      id: 55,
+      html_url: `${pullUrl}#issuecomment-55`,
+      body: "Please rebase",
+      created_at: "2026-12-22T10:30:00Z",
+      user: { login: "carol" },
+    },
+    repository,
+    sender: { login: "carol" },
+    is_pull: true,
+    ...overrides,
+  };
+}
+const reviews = "pull_request.review_submitted";
+const activity = "pull_request.activity";
 const runs = "workflow_run.status_changed";
 const checks = "pull_request.checks_completed";
 const repo = "alice/demo";
@@ -258,6 +290,8 @@ test("events and the webhook route exist only when a webhook secret is configure
     [runs, ["poll", "push"]],
     [checks, ["poll", "push"]],
     ["pull_request.closed", ["poll", "push"]],
+    [reviews, ["poll", "push"]],
+    [activity, ["poll", "push"]],
   ]);
   const off = fixture({ configured: false });
   expect((await off.rpc("server/discover")).result.capabilities.extensions).not.toHaveProperty([
@@ -350,6 +384,86 @@ test("closing a pull request reports whether it was merged", async () => {
   expect(events[0].timestamp).toBe("2026-12-22T11:00:00.000Z");
 });
 
+test("submitted reviews report their state, author and a bounded body", async () => {
+  const f = fixture();
+  const { cursor } = await f.poll(reviews, { repo });
+  await f.deliver("pull_request_approved", review("approved"));
+  await f.deliver("pull_request_rejected", review("rejected", "x".repeat(3_000)));
+  await f.deliver("pull_request_comment", review("comment", ""));
+  await f.deliver("issue_comment", comment());
+  const { events } = await f.poll(reviews, { repo }, cursor);
+  expect(events.map(({ data }: Json) => data.state)).toEqual([
+    "approved",
+    "changes_requested",
+    "commented",
+  ]);
+  expect(events[0].data).toEqual({
+    repo,
+    pr: 7,
+    title: "Add feature",
+    state: "approved",
+    author: "bob",
+    body: "Looks good",
+    body_truncated: false,
+    sha: "head-1",
+    url: pullUrl,
+  });
+  expect([events[1].data.body.length, events[1].data.body_truncated]).toEqual([2_000, true]);
+  await f.deliver("pull_request_approved", { ...review("approved"), number: 8 });
+  expect((await f.poll(reviews, { repo, pr: 7 }, cursor)).events).toHaveLength(3);
+  expect((await f.poll(reviews, { repo }, cursor)).events).toHaveLength(4);
+  expect((await f.deliver("pull_request_approved", { review: {} })).status).toBe(422);
+});
+
+test("activity reports finished runs, reviews, comments and closing in one feed", async () => {
+  const f = fixture();
+  const { cursor } = await f.poll(activity, { repo, pr: 7 });
+  await f.deliver("workflow_run_running", run("running"));
+  await f.deliver("workflow_run_failure", run("failure"));
+  // A push run names no pull request: the one on the head commit counts, the other does not.
+  await f.deliver("workflow_run_success", run("success", { ...pushed, workflow_id: "push.yml" }));
+  await f.deliver("workflow_run_success", run("success", { ...pushed, commit_sha: "elsewhere" }));
+  await f.deliver("pull_request_comment", review("comment"));
+  await f.deliver("issue_comment", comment());
+  await f.deliver("issue_comment", comment({ action: "edited" }));
+  await f.deliver("issue_comment", comment({ is_pull: false }));
+  await f.deliver("issue_comment", comment({ issue: { number: 8, title: "Other" } }));
+  await f.deliver("pull_request", closed(true));
+  const { events } = await f.poll(activity, { repo, pr: 7 }, cursor);
+  expect(events.map(({ data }: Json) => [data.type, data.pr])).toEqual([
+    ["workflow_run", 7],
+    ["workflow_run", 7],
+    ["review", 7],
+    ["comment", 7],
+    ["closed", 7],
+  ]);
+  expect(events[1].data).toMatchObject({ workflow: "push.yml", status: "success" });
+  expect(events[3]).toMatchObject({
+    timestamp: "2026-12-22T10:30:00.000Z",
+    data: { comment_id: 55, author: "carol", body: "Please rebase", body_truncated: false },
+  });
+  // Paging one stored event at a time reaches the same events, even past the skipped run.
+  const paged: string[] = [];
+  let page = await f.poll(activity, { repo, pr: 7 }, cursor, { maxEvents: 1 });
+  for (; ; page = await f.poll(activity, { repo, pr: 7 }, page.cursor, { maxEvents: 1 })) {
+    paged.push(...page.events.map((event: Json) => event.eventId));
+    if (!page.hasMore) break;
+  }
+  expect(paged).toEqual(events.map((event: Json) => event.eventId));
+});
+
+test("activity leaves out runs when the subscriber cannot read Actions", async () => {
+  const f = fixture();
+  f.state.actions = false;
+  const { cursor } = await f.poll(activity, { repo, pr: 7 });
+  await f.deliver("workflow_run_success", run("success"));
+  await f.deliver("issue_comment", comment());
+  const reads = f.state.reads.length;
+  const { events } = await f.poll(activity, { repo, pr: 7 }, cursor);
+  expect(events.map(({ data }: Json) => data.type)).toEqual(["comment"]);
+  expect(f.state.reads.length).toBe(reads);
+});
+
 test("a pull request's checks are summarized once all have finished", async () => {
   const f = fixture();
   const start = await f.poll(checks, { repo, pr: 7 });
@@ -414,6 +528,8 @@ test("subscribing needs access to the repository, and invalid arguments are refu
     [runs, { repo }],
     [checks, { repo, pr: 7 }],
     ["pull_request.closed", { repo }],
+    [reviews, { repo }],
+    [activity, { repo, pr: 7 }],
   ] as const) {
     const poll = await f.rpc("events/poll", { name, arguments: args, cursor: null }, "eve");
     expect(poll.error.code).toBe(-32024);
@@ -425,6 +541,7 @@ test("subscribing needs access to the repository, and invalid arguments are refu
   expect(await code(runs, { repo: "demo" })).toBe(-32602);
   expect(await code(runs, { repo, statuses: ["exploded"] })).toBe(-32602);
   expect(await code(checks, { repo })).toBe(-32602);
+  expect(await code(activity, { repo })).toBe(-32602);
   expect(await code("nope", { repo })).toBe(-32023);
   f.state.down = true;
   expect([-32024, undefined]).not.toContain(await code(runs, { repo }));

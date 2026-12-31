@@ -1,5 +1,9 @@
 /** What a stored event is about; each kind feeds one or more MCP event types. */
-export type ForgejoEventKind = "workflow_run" | "pull_request_closed";
+export type ForgejoEventKind =
+  | "workflow_run"
+  | "pull_request_closed"
+  | "pull_request_review"
+  | "pull_request_comment";
 
 /** One Forgejo webhook delivery reduced to what subscribers may filter on and receive. */
 export type ForgejoEvent = {
@@ -20,12 +24,15 @@ export type ForgejoEvent = {
 };
 export type StoredEvent = ForgejoEvent & { seq: number; receivedAt: number };
 export type EventFilter = {
-  kind: ForgejoEventKind;
+  kinds: readonly ForgejoEventKind[];
   repoId: number;
   after: number;
   limit: number;
   pr?: number | undefined;
+  /** With `pr`, also keeps runs no pull request triggered, for the caller to match by commit. */
+  unattributed?: boolean | undefined;
   workflow?: string | undefined;
+  /** Only runs carry a status; events of other kinds are kept. */
   statuses?: readonly string[] | undefined;
 };
 /** Where a subscription resumes, and the newest position it can move to. */

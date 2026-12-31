@@ -117,10 +117,13 @@ organization or, as an administrator, the whole instance:
 - HTTP method `POST`, content type `application/json`
 - Secret: the value of `FORGEJO_WEBHOOK_SECRET`
 - Trigger on custom events: Success, Failure, Cancelled and Skipped under "Workflow run events", and
-  the pull request "Modification" event for `pull_request.closed`. Add Waiting, Blocked and Running
+  under "Pull request events", Modification for `pull_request.closed`, Reviews for
+  `pull_request.review_submitted`, and all of these plus Comments for `pull_request.activity`. An
+  event type whose trigger is off is still offered but stays silent. Add Waiting, Blocked and Running
   only if subscribers ask for those statuses. The older "action run" events are ignored.
 
-The workflow run events were checked against Forgejo 17.0.2. If the MCP host resolves to a private
+The workflow run events were checked against Forgejo 17.0.2, and the review and comment payloads
+against its source. If the MCP host resolves to a private
 address, add it to Forgejo's `[webhook] ALLOWED_HOST_LIST`. The Test Delivery button sends a push
 event, which the server verifies and ignores with a 204; a 401 means the secrets differ.
 

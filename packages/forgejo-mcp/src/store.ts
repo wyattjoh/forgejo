@@ -225,11 +225,12 @@ class SqliteEventLog implements EventLog {
         ).changes > 0
     );
   }
-  read({ kind, repoId, after, limit, pr, workflow, statuses }: EventFilter): StoredEvent[] {
-    const clauses = ["repo_id = ?", "kind = ?", "seq > ?"];
-    const values: (string | number)[] = [repoId, kind, after];
+  read(filter: EventFilter): StoredEvent[] {
+    const { kinds, repoId, after, limit, pr, unattributed, workflow, statuses } = filter;
+    const clauses = ["repo_id = ?", `kind IN (${kinds.map(() => "?").join(", ")})`, "seq > ?"];
+    const values: (string | number)[] = [repoId, ...kinds, after];
     if (pr !== undefined) {
-      clauses.push("pr = ?");
+      clauses.push(unattributed ? "(pr = ? OR pr IS NULL)" : "pr = ?");
       values.push(pr);
     }
     if (workflow !== undefined) {
@@ -237,7 +238,7 @@ class SqliteEventLog implements EventLog {
       values.push(workflow);
     }
     if (statuses) {
-      clauses.push(`status IN (${statuses.map(() => "?").join(", ")})`);
+      clauses.push(`(status IS NULL OR status IN (${statuses.map(() => "?").join(", ")}))`);
       values.push(...statuses);
     }
     return this.db
